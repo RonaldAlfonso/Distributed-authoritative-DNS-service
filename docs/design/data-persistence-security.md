@@ -1,0 +1,391 @@
+# Data model, persistence and administrative security
+
+| Field | Value |
+|-------|-------|
+| Status | **Draft** for team review |
+| Issue | DS-03 |
+| Depends on | DS-01 ([ADR 0001](../adr/0001-replication-and-failure-model.md), proposed), DS-02 ([semantics](semantics.md), draft) |
+| Date | 2026-11-15 |
+| Author | Camilo Humberto Pérez Fleita |
+| Reviewer | Pending (pull request review) |
+
+This document closes the technical details that the architecture needs: what a zone is in memory, what an administrative operation and a log entry look like, how the zone version relates to the SOA serial, what is written to disk and how a node recovers, and how the administrative interface is protected. Every format here is language-neutral, so the Python code of the first delivery and the Go code of the second can read each other's files and pass the same tests.
+
+## 1. Sources and conventions
+
+- **Tags.** `[ADR]` is ADR 0001 and `[DS-02]` is the semantics document. `Rn` is a requirement of the [requirements document](../requirements/requirements-and-scope.md). `[D2 E1]`, `[D3 E2]` and similar tags point to entries of the [state-of-the-art surveys](../state-of-the-art/README.md). `[S1 §x]` is a published source from the list at the end. `[inferred]` marks our own reasoning. `[proposal]` marks a value or choice to be confirmed by tests or by the team.
+- **Constraint from the build rules.** Besides Ray, the first delivery uses only the Python standard library. Every mechanism below uses only `hashlib`, `hmac`, `zlib`, `json`, `os`, `http.server` and similar. The same mechanisms exist in the Go standard library.
+- **What is decided here.** The ADR and DS-02 left these open: the form of the zone version (Q12), the history kept for catch-up and the snapshot policy (Q3), the protocol and the security of the administrative interface (Q8, Q10), and the hash that detects divergence (Q14). Each has a proposal in the sections below, and section 10 lists what is still open.
+
+## 2. Data model
+
+### 2.1 Names, record sets and zones
+
+| Concept | Definition |
+|---------|------------|
+| Name | A sequence of labels, compared without regard to case and stored with the case the administrator wrote (R3.6). At most 255 bytes in wire form, labels of at most 63 bytes [S2 §3.1] |
+| Record set (RRset) | All records with the same owner name, type and class IN. It has **one TTL** [S3 §5.2] and a set of rdata values with no duplicates. The order of the values is not significant and is not preserved |
+| Rdata | Stored in **wire form without compression**, as the codec produces it, with the case of names kept as written. Two rdata values are equal when their canonical forms are equal (section 5.1) |
+| Zone | A name (the apex), a version, and a map from (owner, type) to record set. The SOA and the NS records of the apex are ordinary record sets at the apex name |
+| Node state | A table of zones, the deduplication table (section 4.3), `clock_hi` (section 4.3) and the index of the last applied entry |
+
+A zone is an **immutable value**. Applying an operation builds a new zone value from the old one and replaces the reference to it in one step, so a query never sees part of a change (R5.3). Record sets that did not change are shared between the old and the new value [D1; D2 E1: atomic switch].
+
+### 2.2 Validity rules
+
+The function that applies an operation checks these rules. A failed check rejects the whole operation, with the same result on every node (R1.5).
+
+| Code | Rule |
+|------|------|
+| `zone_exists`, `no_such_zone` | `create_zone` needs a zone that does not exist. Every other operation needs one that does |
+| `no_such_rrset` | `delete_rrset` needs the record set to exist |
+| `name_outside_zone` | Every owner name is the apex or a subdomain of it |
+| `cname_conflict` | A name with a CNAME has no other type, and a CNAME is the only value of its set [S3 §10.1] |
+| `apex_cname` | The apex has no CNAME |
+| `soa_invalid` | The apex SOA exists, has exactly one value, and cannot be deleted by `delete_rrset` (use `delete_zone`) |
+| `last_apex_ns` | The apex keeps at least one NS record |
+| `ns_below_apex` | NS records exist only at the apex (no delegation, R1.5) |
+| `wildcard_name` | No owner name has the label `*` (R1.5) |
+| `invalid_rdata` | The rdata does not parse for its type, or a TXT string is longer than 255 bytes |
+| `version_mismatch` | The operation carried `if_version` and the zone has another version |
+| `limit_exceeded` | A limit of section 2.3 would be passed |
+| `id_reused` | The operation ID was used by another operation (section 4.3) |
+
+### 2.3 Limits [proposal]
+
+Limits keep entries, snapshots and applying time bounded. They are checked when applying, so every node agrees.
+
+| Limit | Value |
+|-------|-------|
+| Zones in the group | 64 |
+| Records in a zone | 10 000 (the scale target of RQ-01) |
+| Values in a record set | 64 |
+| Operations in a batch | 100 |
+| Size of one log entry | 1 MiB |
+| Size of an administrative request body | 256 KiB |
+
+## 3. Zone version and SOA serial (Q12)
+
+**Proposal.** The **version of a zone is the index of the last log entry that changed it.** The SOA serial the nodes publish is the **version modulo 2³²**. Neither is chosen by the administrator. A serial in an SOA value that the administrator sends is ignored when applying.
+
+| Option | Consecutive | Same on all nodes | Never reused | Needs extra state |
+|--------|-------------|-------------------|--------------|-------------------|
+| A. Per-zone counter, +1 per change | Yes | Yes | No: delete and create restarts it | One counter per zone |
+| B. Date-based serial (YYYYMMDDnn) | No | Only if the leader chooses it | No | The date, which is a nondeterministic input |
+| **C. Log index of the last change (chosen)** | No (gaps) | Yes, by the log matching property [D4 E1] | **Yes** | None |
+
+- **Why C.** It is deterministic and needs no state of its own. It never goes back, even when a zone is deleted and created again, so a resolver that cached an SOA never sees an old serial return. A no-op operation occupies a log index but does not change the zone, so the version stays [DS-02 4.1].
+- **Gaps.** Operations that were rejected, duplicated or did not change the zone consume indexes. A serial may advance by any amount up to 2³¹ − 1 [S1 §3.1], so DNS does not need consecutive serials. The metrics show the lag in entries, not in serial values.
+- **Wrap-around.** A log index is a 64-bit number. The serial uses its low 32 bits and follows serial number arithmetic [S1 §3]. A serial is correctly ordered as long as fewer than 2³¹ entries pass between two observations, which a deployment of this size never reaches.
+- **Other SOA fields.** MNAME, RNAME, REFRESH, RETRY, EXPIRE and MINIMUM are data that the administrator edits. They do not drive the replication of P18 [DS-02 section 7, Q5]. MINIMUM is the TTL of negative answers (R2.2).
+
+## 4. Operations and log entries
+
+### 4.1 Operation kinds
+
+An **operation** is one request of the administrator. Every operation has a client-chosen **ID** (1 to 64 characters from `A-Z a-z 0-9 - _`; UUIDs are the recommendation) and may carry `if_version`, a precondition on the version of its zone. If the version is different when the operation is applied, it is rejected with `version_mismatch`. This is optimistic concurrency, which gives two administrators a clear error instead of a silent overwrite (R9.3; A15 of the synthesis).
+
+| Kind | Fields | Effect |
+|------|--------|--------|
+| `create_zone` | zone, SOA fields, at least one apex NS | Creates the zone with its SOA and NS (R1.1) |
+| `delete_zone` | zone | Deletes the zone with all its records (R1.3) |
+| `put_rrset` | zone, name, type, ttl, rdata list | Replaces the whole record set. Creates it if missing (R1.2) |
+| `delete_rrset` | zone, name, type | Removes the record set (R1.2) |
+| `batch` | zone, list of `put_rrset` and `delete_rrset` | Applies the items in order to a working copy. Either all succeed and the zone changes once, or the batch is rejected and says which item failed (R5.3) |
+
+`create_zone` and `delete_zone` are not allowed inside a batch.
+
+**Presentation form against stored form.** The administrative interface accepts rdata in text form (`10.0.0.9`, `mail.example.test.`). The administrative core converts it to the wire form and normalizes names **before** the leader appends the operation. The log therefore holds validated, typed content, and applying an entry never depends on a parser that may change between versions or languages.
+
+### 4.2 Outcomes and where each is produced
+
+| Outcome | Produced | Codes |
+|---------|----------|-------|
+| Accepted | When applying: committed, and it changed the zone (`applied`) or left it as it was (`no_change`) | `applied`, `no_change` |
+| Rejected | When applying: committed, and a rule of section 2.2 failed | The codes of section 2.2 |
+| Refused | Before appending, on the node that received the request | `unauthenticated`, `forbidden`, `bad_time`, `malformed`, `too_large`, `id_reused`, `not_leader`, `no_leader`, `not_ready`, `rate_limited` |
+| Unknown | The administrator's client did not get an answer | None. It retries with the same ID |
+
+These are the four outcomes of DS-02 section 4.1. `no_change` happens only when a `put_rrset` writes exactly the current record set, or a batch changes nothing.
+
+### 4.3 Operation ID and the deduplication table
+
+The deduplication table is **part of the replicated state**. It maps an operation ID to a record: the principal, the digest of the content, the outcome and code, the resulting version and the index of the entry. So every leader and every recovered node knows what was done [DS-02 4.2].
+
+- **Digest of the content.** SHA-256 of the canonical JSON (section 5.1) of the operation as it is logged, without its ID and principal. Two requests that mean the same thing in different spelling, such as an IPv6 address written two ways, have the same digest because the stored form is normalized.
+- **Rule at the leader, before appending.** Look up the ID in the table and in the operations appended but not committed. A match with the same principal and digest returns the recorded outcome, or Unknown if it is not committed yet. A match with another principal or digest is Refused (`id_reused`). No match means a new operation [DS-02 4.2].
+- **Rule when applying.** The leader's check is not enough: after a leader change a retry can reach the new leader while the first copy is still in its log, so two entries with the same ID can both be committed. The apply function looks up the ID in the table. If the ID is present with the same principal and digest, the entry changes nothing and its outcome is that of the first one. If the ID is present with another principal or digest, the entry is **Rejected** with `id_reused`. Both decisions are the same on every node.
+- **Eviction.** Entries carry the time at which the leader received the request (`at`, section 4.4). The state keeps `clock_hi`, the highest `at` it has applied, which never goes down even when a new leader's clock is behind. A record is dropped when its `at` is older than `clock_hi` minus **D_retain = 24 hours**, or when the table has more than **100 000** records (oldest first). The rule uses only values from the log, so it is deterministic. D_retain must be larger than the replay window of section 8.4 and than W of DS-02, with a wide margin [proposal].
+
+### 4.4 Log entry
+
+One log for the group (ADR 4.2). An entry has these fields:
+
+| Field | Meaning |
+|-------|---------|
+| `i` | Index, from 1, consecutive |
+| `t` | Term of the leader that created it |
+| `k` | `"op"` for an operation, `"noop"` for the empty entry a new leader appends at the start of its term [ADR 4.3] |
+| `id` | Operation ID (operations only) |
+| `p` | The principal (identity) that authenticated the request |
+| `at` | Leader wall-clock time in milliseconds when the request was received. **Informational and for eviction only.** Applying never compares it with the clock of the node |
+| `op` | The normalized operation: kind, zone, `if_version`, and the typed content |
+
+The leader adds `at` before appending. It is the only nondeterministic input an operation carries, together with the serial, which is derived from the index [ADR 4.2; D4 §5].
+
+## 5. Canonical encodings
+
+### 5.1 Canonical JSON
+
+Every JSON document that is stored, hashed or compared is encoded as **canonical JSON**: UTF-8, keys sorted by their code points, no spaces, integers only (no floating-point numbers), and no escaping except what JSON requires. Binary values such as rdata are lowercase hexadecimal strings. Python (`json.dumps` with `sort_keys`, `separators`, `ensure_ascii=False`) and Go (`encoding/json` over ordered maps) can produce the same bytes [inferred]. A golden test in each language checks this (TS-01).
+
+### 5.2 Zone hash (Q14)
+
+The hash of a zone detects divergence (DS-02 4.5). It does not depend on JSON. It is SHA-256 over this byte sequence, built in the canonical form of DNS security [S4 §6.1 to §6.3]:
+
+```
+"P18-ZH1"
+zone apex name, wire form, lowercase
+for each record set, ordered by owner name (canonical name order) and then by type:
+    owner name, wire form, lowercase
+    type (2 bytes), class (2 bytes, IN), TTL (4 bytes), number of values (2 bytes)
+    for each value, ordered as unsigned byte strings of its canonical form:
+        length (2 bytes), canonical rdata
+```
+
+The canonical rdata has the names inside NS, CNAME, MX and SOA lowercased [S4 §6.2]. The SOA serial is the derived one, so two nodes at different versions have different hashes. The leader sends, with its messages, a list of (zone, version, hash). A follower compares only the zones where its version equals the leader's.
+
+**Cost.** The hash is computed again when a zone changes. For zones of a few thousand records this is a fraction of a second. A Merkle tree [D4 E5] would give a cheaper check and the ability to find which record differs. It is not needed at this scale and is left out [proposal].
+
+## 6. Persistence
+
+### 6.1 What is stored
+
+One directory per node, outside the directory of the Ray session, because a killed actor loses its memory and a session directory may be removed [architecture prototype results]:
+
+```
+node-<id>/
+  meta                 format version, node ID, group ID                         written once
+  hardstate            current term and vote                                     atomic replace, fsync
+  hint                 time of last confirmation, highest known commit index    atomic replace, fsync at most once per τ
+  log/<first-index>.seg   append-only segments of log entries                    fsync before acknowledging
+  snapshots/<index>.snap  complete state at an index                             atomic replace, fsync
+  audit.log            audit records of requests handled by this node            append, hash chain
+```
+
+### 6.2 File formats
+
+**Record.** Every file except snapshots is a sequence of records:
+
+```
+length: 4 bytes, big-endian        payload size, at most 1 MiB + 4 KiB
+crc:    4 bytes, big-endian        CRC-32 (IEEE) of the length bytes and the payload
+payload: length bytes              canonical JSON
+```
+
+The CRC covers the length so a damaged length is detected. A length above the limit is treated as damage and nothing is allocated. CRC-32 IEEE exists in the Python `zlib` and the Go `hash/crc32` modules.
+
+- **Segment.** Records with log entries (section 4.4). Indexes are consecutive across records and segments. A segment is closed and a new one started at 8 MiB. The file name is the index of its first entry.
+- **`hardstate`.** One record `{"term", "voted_for"}`. It is replaced as a whole, and the new value is durable before the node replies to any message [ADR 4.3; S5 Figure 2].
+- **`hint`.** One record `{"last_current_ms", "commit"}`. `last_current_ms` is the wall-clock time in milliseconds of the end of the last freshness lease [DS-02 4.4]. `commit` is the highest commit index the node has learned. It is rewritten at most every τ (1 s) while the node is fresh and when the node stops being fresh.
+- **Snapshot.** `"P18SNAP1"`, an 8-byte length, the body as canonical JSON, and a SHA-256 of everything before it. The body has the index, the term of that entry, `clock_hi`, every zone (version and record sets) with its hash of section 5.2, and the deduplication table.
+
+### 6.3 Write discipline
+
+| Step | Rule | Why |
+|------|------|-----|
+| Appending entries | Write, `fsync`, then acknowledge or count toward the majority. Several entries may share one `fsync` | A committed entry must not be lost [ADR 4.3] |
+| Term and vote | Replace `hardstate` and `fsync` the file and its directory before replying to any message | A node that forgets a vote can vote twice in a term [S5 Figure 2] |
+| Snapshot | Write to a `.tmp` name, `fsync`, rename, `fsync` the directory. Delete older files only after that | A crash leaves either the old or the new snapshot, never half of one |
+| `hint` | Replace and `fsync` at most once per τ | A crash can lose at most the last τ. An older `last_current_ms` makes the node believe it has been away longer, which errs toward not answering [DS-02 4.4]. An older `commit` makes it replay a little less, and its data is at most τ behind what it had [inferred] |
+
+**The `hint` file goes beyond Raft.** In Raft the commit index can restart from zero and the state machine is rebuilt only when a leader announces what is committed [S6 §3.8]. That would leave a restarted node with nothing to answer from, even in the stale window of DS-02. The `commit` hint lets it replay the entries that it already knew were committed, and serve them stale. Entries after the hint are never applied until a leader announces them.
+
+### 6.4 Snapshots, history and compaction (Q3)
+
+| Rule | Value [proposal] |
+|------|------------------|
+| A node takes a snapshot of its applied state when | 1000 entries have been applied since the last one, or the log since then exceeds 8 MiB |
+| Snapshots kept | The latest two |
+| Log kept | Whole segments that contain any entry from `latest snapshot index − 1000` onward |
+| A follower whose next needed entry is no longer in the leader's log | The leader sends its latest snapshot in chunks, then the following entries (R8.4) |
+| Installing a snapshot | Verify its SHA-256, recompute each zone hash and compare with the snapshot, build the whole state, then swap it in one step [D3 E1; D4 E1] |
+
+Zones are small, so the leader sends a snapshot as a whole. Each node takes snapshots on its own, at its own applied index. Two snapshots of the same index are identical because the state and the canonical encoding are deterministic.
+
+### 6.5 Recovery procedure (R8.1, R8.2)
+
+On start, in order:
+
+1. Delete `*.tmp` files.
+2. Read `meta`. An unknown format version stops the start with a clear error.
+3. Read `hardstate`. If it is missing and there is no log or snapshot, the node is new (term 0, no vote). If it is missing or damaged while a log or snapshot exists, **stop** (`damaged_hardstate`): a node that cannot prove its vote must not vote [S6 §3.8].
+4. Pick the newest snapshot whose SHA-256 matches. A damaged one is skipped and the previous one is used, or the log is replayed from entry 1 if the log starts there.
+5. Read the segments after the snapshot index. Check that the indexes are consecutive.
+6. Read `hint`. If missing or damaged, `last_current_ms` is unknown and the node is Expired, and the commit hint is zero.
+7. Load the snapshot and apply every entry up to the commit hint, in order. Build each zone as one value.
+8. Enter the Starting regime of DS-02, and leave it as DS-02 5.1 says.
+
+| Situation on disk | Treatment |
+|-------------------|-----------|
+| The last record of the last segment is cut short, or its CRC fails, and nothing valid follows | **Torn tail.** The write was interrupted before it was acknowledged. Truncate the file there and log it. Safe, because entries are acknowledged only after `fsync` |
+| A bad record or a gap in the indexes with valid records after it | **Corruption in the middle.** Stop (`damaged_log`). Dropping entries that may have been committed is not safe. Detection and stopping is what the ADR promises for N4 |
+| All snapshots damaged and the log does not start at 1 | Stop (`damaged_snapshot`) |
+| A `.tmp` snapshot | Ignore and delete. It never became the snapshot |
+| An entry that fails to apply because of a bug (the state machine raises) | Stop the node. Applying must never throw for a committed entry |
+
+A node that stopped for damage is reported by the status view with the reason (R7). To return it to service, an operator wipes its directory and starts it with the same identity. **This is not safe in general**, because the node may have voted before the wipe [S6 §3.8]. The procedure for adding a node back with a new identity belongs to membership changes, which are out of scope in both deliveries [ADR N7]. In the first delivery the supported response to damage is to stop and report.
+
+## 7. The administrative interface (Q10)
+
+### 7.1 Protocol [proposal]
+
+HTTP/1.1 with JSON bodies. Both the Python `http.server` and the Go `net/http` modules provide it. It works with `curl` and with a test client of a few lines. The interface is a separate endpoint from the DNS port, so queries keep working when administration is down [A14 of the synthesis].
+
+| Request | Meaning | Answered by |
+|---------|---------|-------------|
+| `POST /v1/ops` | Submit an operation (section 4.1) | The leader. Others answer `not_leader` with the leader's identity when known |
+| `GET /v1/ops/{id}` | State of an operation: accepted, rejected, or not found, with version and index. This is how an administrator resolves an Unknown (R5.1) | Any node, from its deduplication table. It may be behind |
+| `GET /v1/zones` and `GET /v1/zones/{zone}` | The zones and the content and version of one (R1.4) | Any node, with its regime |
+| `GET /v1/status` | Role, regime, applied index, zone versions and the zone states of DS-02 4.5, with reasons (R7.1, R10.3) | Any node, in every regime |
+
+| Outcome | HTTP status |
+|---------|-------------|
+| Accepted | 200 |
+| Rejected | 409, with the code and the item that failed |
+| Refused: `malformed`, `too_large` | 400 and 413 |
+| Refused: `unauthenticated`, `bad_time` | 401 |
+| Refused: `forbidden` | 403 |
+| Refused: `id_reused` | 409 |
+| Refused: `not_leader` | 421, with the leader's identity in the body |
+| Refused: `no_leader`, `not_ready` | 503 |
+| Refused: `rate_limited` | 429 |
+
+A request that has no answer before the write timeout is Unknown. The client reads `GET /v1/ops/{id}` on any node, or sends the same operation again.
+
+## 8. Security of the administrative interface (Q8)
+
+### 8.1 What is protected, and against whom
+
+| Threat | Covered |
+|--------|---------|
+| A host on the network that is not an administrator sends operations | Yes: authentication (8.2) |
+| An administrator tries to change a zone it does not own | Yes: authorization (8.3) |
+| An attacker records a valid request and sends it again | Yes: replay protection (8.4) |
+| An attacker modifies a request in transit | Yes: the signature covers the method, the path and the body |
+| An attacker forges an answer, such as a false Accepted | Yes: signed responses (8.2) |
+| Someone later asks who changed a record | Yes: audit (8.5) |
+| An attacker reads the traffic | **No.** Requests carry no secret and zone data is published by DNS itself. Optional TLS can be added by the deployment |
+| A compromised node | **No.** Out of the model [ADR N1]. Every node holds every administrator key, so a compromised node can forge requests |
+| Overload and denial of service | Only bounded sizes and a limit on failed requests (8.6) [ADR N8] |
+
+### 8.2 Authentication: signed requests
+
+**Choice.** Every request is signed with HMAC-SHA256 under a secret that only the administrator and the nodes know. This follows the design of the DNS transaction signature (TSIG): a key name, a signed time and a tolerance, and a signature over the content [S7 §5.1, §5.2]. It is not TSIG on the wire, because the interface is HTTP.
+
+| Header | Content |
+|--------|---------|
+| `X-P18-Key` | The key ID of the administrator identity |
+| `X-P18-Time` | Time of the request in seconds since the Unix epoch |
+| `X-P18-Signature` | Hexadecimal HMAC-SHA256, under the key, of the string `METHOD \n path-and-query \n time \n key-id \n hex(SHA-256(body))` [S8] |
+
+The node checks, in this order: the body is within the size limit; the key ID is known; the signature is correct, compared in constant time (`hmac.compare_digest` in Python, `hmac.Equal` in Go); the time is within the window (8.4). Any failure is Refused (`unauthenticated` or `bad_time`) with no detail about which check failed beyond the time case, and it is audited.
+
+**Signed responses.** The answer carries `X-P18-Response-Signature`, the HMAC of the request signature, the status and the hash of the response body. A client that verifies it knows the answer came from a node that holds the key [S7 §5.3 does the same for answers].
+
+| Option | Needs outside software | Replay | Notes |
+|--------|------------------------|--------|-------|
+| Static bearer token | No | Open to replay, leaks through logs | Rejected: fails R4.3 |
+| Mutual TLS with client certificates | Yes: a tool to make certificates. The Python standard library cannot create them | Covered by TLS | Strong, but the setup is heavy and conflicts with the build-from-scratch rule for delivery 1. May be added as a transport option |
+| **HMAC-signed requests (chosen)** | No | Time window and operation IDs (8.4) | Every node must know every key |
+| Public-key signatures (Ed25519) | Not in Python's standard library. Yes in Go's | Same as above | The best fit for delivery 2: a node would hold only public keys |
+
+### 8.3 Authorization
+
+Each identity has a **key** and a list of **grants**. A grant names a zone or `*` and a set of permissions:
+
+| Permission | Allows |
+|------------|--------|
+| `read` | `GET` requests for the zone (and `status`, which needs `read` on any zone or `*`) |
+| `write` | `put_rrset`, `delete_rrset` and `batch` in the zone |
+| `zone_admin` | `create_zone` and `delete_zone` for the zone |
+
+The check happens **at the leader, before appending** [R4.2]. It uses the identity from the signature, and the leader writes the principal into the entry. Applying an entry never checks permissions, so the result does not depend on the key file of the node that applies it. Changing a permission affects the next requests and never an entry that is already in the log.
+
+The identities live in a file that every node reads, `admin-keys.json`, with the same content on every node and permission 0600 (owner only). A key is 32 random bytes from `secrets` or the operating system. Replacing a key means editing the file on every node and asking each to re-read it. Storing identities in the replicated state is possible but not done here: it makes the first administrator a bootstrap problem [proposal].
+
+### 8.4 Replay protection
+
+- **Time window.** The leader rejects a request whose time differs from its own clock by more than **F = 300 seconds**, the value RFC 8945 recommends [S7 §10]. A larger value helps replay, and a smaller one fails when clocks differ [S7 §10]. This check is made by the leader on the request, never when applying.
+- **Operation IDs.** Inside the window, a replayed operation has the same ID and content, and the deduplication table returns the recorded outcome without a second change (section 4.3). After the window the signature is stale. D_retain (24 hours) is far larger than 2 × F, so a replay can never meet an evicted record.
+- **We do not keep the latest time per key.** RFC 8945 suggests caching it, and says this can reject valid requests that arrive out of order [S7 §5.2.3]. The operation ID makes it unnecessary.
+- **Residual risk.** A request that was Refused before being appended (for example `not_leader`) can be replayed within the window and then applied, because it was never recorded. The `if_version` precondition limits the effect. A node that checks time needs its clock within F of the administrators' clocks.
+- **Reads** can be replayed within the window. They return zone data that DNS publishes anyway and status data that is not secret.
+
+### 8.5 Audit (R4.4)
+
+Each node writes one record for every request it handles, including the ones it refuses or does not authenticate. The record is written, with `fsync`, **before the reply**.
+
+| Field | Content |
+|-------|---------|
+| `seq`, `time_ms` | Sequence number and local wall-clock time |
+| `node`, `remote` | The node and the address of the sender |
+| `key`, `principal` | The key ID that was claimed and the identity, if it authenticated |
+| `request` | Method, path, operation ID, kind and zone |
+| `outcome`, `code`, `version`, `index` | As in section 4.2 |
+| `prev` | SHA-256 of the previous record |
+
+The `prev` field **chains** the records, so removing or editing one is detected by checking the chain. The chain is not signed, so someone who controls the node can rebuild it, and it only shows a casual change. Beyond that, every operation that was accepted or rejected carries its principal in the log entry, so any node can say who did it, until log compaction removes the entry. The deduplication table keeps the principal for 24 hours. The audit file is the lasting record.
+
+### 8.6 Limits on failed requests [Could]
+
+A node counts failed authentications per remote address. After 20 failures in one minute it answers `rate_limited` to that address for the next minute without checking signatures. This bounds the cost of guessing and of flooding with bad signatures.
+
+### 8.7 Messages between nodes (R4.5)
+
+In the first delivery the nodes are Ray actors and the messages travel on Ray's own channel, whose security we do not rely on [assumption: a trusted cluster network]. The transport port of AR-01 carries messages with the sender, a sequence number and an HMAC under one cluster key, so the second delivery can authenticate frames on real sockets. The mechanism is the one of 8.2.
+
+## 9. Coverage of the requirements
+
+| Requirement | Where |
+|-------------|-------|
+| R1.1 to R1.5 | Sections 2.2, 4.1 |
+| R1.4 | `GET /v1/zones/{zone}` (7.1) |
+| R2.1, R2.2 | Section 2.1 and the SOA rule of section 3 |
+| R4.1 | 8.2 |
+| R4.2 | 8.3 |
+| R4.3 | 8.2, 8.4 |
+| R4.4 | 8.5 |
+| R4.5 | 8.7 (design only in delivery 1) |
+| R5.1, R5.3 | 4.2, 7.1; 2.1 (immutable zone value) |
+| R7.1 | `GET /v1/status` (7.1) |
+| R8.1 to R8.4 | 6.3 to 6.5 |
+| R9.1, R9.2, R9.3 | 4.1 (`if_version`), 4.3 |
+| R10.2 | The operation ID in the entry and in the audit record |
+
+## 10. Open questions
+
+| ID | Question | Issue |
+|----|----------|-------|
+| Q17 | Returning a damaged node to service. A wiped node that may have voted needs a safe way back, which in Raft is a membership change with a new identity. Delivery 1 only stops and reports | ADR N7, team |
+| Q18 | Where the identities and keys live and how a key is rotated. The file model needs an edit on every node. A replicated model needs a bootstrap rule | AR-01 |
+| Q19 | Authentication of messages between nodes while they are Ray actors, and whether Ray's own channel is a sufficient trust boundary. Not evaluated | AR-01 |
+| Q20 | Whether TLS is an option offered to the deployment, and how it is tested without outside certificate tools | AR-01, TS-01 |
+| Q21 | Whether the system must also expose the zone through DNS zone transfer (AXFR). The requirements leave it out | RQ-01 |
+| Q22 | Whether the canonical JSON and the zone hash agree between Python and Go. Golden vectors must be created | TS-01 |
+
+Q3, Q12 and Q14 of earlier documents have a proposal here. Q8 and Q10 have a proposal and are not closed until the team confirms the HMAC choice.
+
+## Sources
+
+All accessed 2026-11-15.
+
+- [S1] R. Elz, R. Bush, "Serial Number Arithmetic", RFC 1982, 1996. Sections 3, 3.1. https://www.rfc-editor.org/rfc/rfc1982.txt
+- [S2] P. Mockapetris, "Domain Names - Implementation and Specification", RFC 1035, 1987. Section 3.1 (name limits). https://www.rfc-editor.org/rfc/rfc1035.txt
+- [S3] R. Elz, R. Bush, "Clarifications to the DNS Specification", RFC 2181, 1997. Sections 5.2 (one TTL per RRset) and 10.1 (CNAME). https://www.rfc-editor.org/rfc/rfc2181.txt
+- [S4] R. Arends et al., "Resource Records for the DNS Security Extensions", RFC 4034, 2005. Section 6 (canonical name order, canonical RR form, ordering within an RRset). Used for the canonical encoding only, not for DNSSEC. https://www.rfc-editor.org/rfc/rfc4034.txt
+- [S5] D. Ongaro, J. Ousterhout, "In Search of an Understandable Consensus Algorithm (Extended Version)", 2014. Figure 2 (persistent state). https://raft.github.io/raft.pdf
+- [S6] D. Ongaro, "Consensus: Bridging Theory and Practice", PhD dissertation, Stanford University, 2014. Section 3.8 (persisted state and server restarts). https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf
+- [S7] D. Eastlake, M. Andrews, "Secret Key Transaction Authentication for DNS (TSIG)", RFC 8945, 2020. Sections 5.1, 5.2, 5.2.3, 5.3, 10. https://www.rfc-editor.org/rfc/rfc8945.txt
+- [S8] H. Krawczyk, M. Bellare, R. Canetti, "HMAC: Keyed-Hashing for Message Authentication", RFC 2104, 1997. https://www.rfc-editor.org/rfc/rfc2104.txt
+- Internal: [ADR 0001](../adr/0001-replication-and-failure-model.md), [semantics](semantics.md), the [synthesis](../state-of-the-art/README.md), the [requirements](../requirements/requirements-and-scope.md) and the [prototype results](../architecture/prototype-results.md).
