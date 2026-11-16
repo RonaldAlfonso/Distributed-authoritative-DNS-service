@@ -1,0 +1,304 @@
+import random
+import unittest
+
+from p18.core.codec import (
+    A, AAAA, CLASS_IN, MX, SOA, TXT, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_PTR,
+    TYPE_SOA, TYPE_TXT, Header, Message, NameData, Question, Raw, ResourceRecord, decode_message,
+    encode_message,
+)
+from p18.core.names import make_name, parse_name
+
+
+def n(text):
+    name, err = parse_name(text)
+    assert err is None, err
+    return name
+
+
+def decode_ok(data):
+    message, err = decode_message(data)
+    assert err is None, err
+    return message
+
+
+def encode_ok(message, compress=True):
+    data, err = encode_message(message, compress)
+    assert err is None, err
+    return data
+
+
+# What `dig example.com A +noedns` sends, with id 0x1234.
+QUERY = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+
+# A response with one A record. The answer owner is a pointer to the question name at offset 12.
+RESPONSE = (
+    b"\x12\x34\x85\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+    b"\x07example\x03com\x00\x00\x01\x00\x01"
+    b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04\x5d\xb8\xd8\x22"
+)
+
+
+class HeaderTest(unittest.TestCase):
+    def test_flags_decode(self):
+        message = decode_ok(RESPONSE)
+        self.assertEqual(
+            message.header,
+            Header(id=0x1234, qr=True, opcode=0, aa=True, tc=False, rd=True, ra=True, z=0, rcode=0),
+        )
+
+    def test_every_flag_round_trips(self):
+        for bit in range(16):
+            data = b"\x00\x01" + (1 << bit).to_bytes(2, "big") + b"\x00" * 8
+            message = decode_ok(data)
+            self.assertEqual(encode_ok(message), data, "flag bit %d" % bit)
+
+    def test_opcode_and_rcode_values(self):
+        data = b"\xab\xcd" + (0x2000 | 0x0003).to_bytes(2, "big") + b"\x00" * 8  # opcode 4, rcode 3
+        header = decode_ok(data).header
+        self.assertEqual((header.opcode, header.rcode, header.id), (4, 3, 0xABCD))
+
+
+class KnownMessagesTest(unittest.TestCase):
+    def test_query_decodes_and_re_encodes_to_the_same_bytes(self):
+        message = decode_ok(QUERY)
+        self.assertEqual(message.header, Header(id=0x1234, rd=True))
+        self.assertEqual(message.questions, (Question(n("example.com"), TYPE_A, CLASS_IN),))
+        self.assertEqual(encode_ok(message), QUERY)
+
+    def test_response_with_pointer(self):
+        message = decode_ok(RESPONSE)
+        record = message.answers[0]
+        self.assertEqual(record.name, n("example.com"))
+        self.assertEqual((record.rtype, record.rclass, record.ttl), (TYPE_A, CLASS_IN, 300))
+        self.assertEqual(record.rdata, A(b"\x5d\xb8\xd8\x22"))
+
+    def test_encoder_produces_the_pointer(self):
+        message = decode_ok(RESPONSE)
+        self.assertEqual(encode_ok(message), RESPONSE)
+
+    def test_rfc1035_compression_example(self):
+        # RFC 1035 section 4.1.4: F.ISI.ARPA, FOO.F.ISI.ARPA and ARPA share their tails.
+        message = Message(
+            questions=(
+                Question(n("F.ISI.ARPA"), TYPE_A),
+                Question(n("FOO.F.ISI.ARPA"), TYPE_A),
+                Question(n("ARPA"), TYPE_A),
+            )
+        )
+        data = encode_ok(message)
+        self.assertEqual(data[12:24], b"\x01F\x03ISI\x04ARPA\x00")
+        self.assertEqual(data[28:34], b"\x03FOO\xc0\x0c")  # pointer to F.ISI.ARPA at offset 12
+        self.assertEqual(data[38:40], b"\xc0\x12")  # pointer to ARPA at offset 18
+        self.assertEqual(decode_ok(data), message)
+
+    def test_uncompressed_encoding_has_no_pointers(self):
+        data = encode_ok(decode_ok(RESPONSE), compress=False)
+        self.assertNotIn(b"\xc0\x0c", data)
+        self.assertEqual(decode_ok(data), decode_ok(RESPONSE))
+
+    def test_trailing_bytes_are_ignored(self):
+        self.assertEqual(decode_ok(QUERY + b"junk"), decode_ok(QUERY))
+
+
+class RecordTypesTest(unittest.TestCase):
+    def test_all_supported_types_round_trip(self):
+        origin = n("example.com")
+        records = (
+            ResourceRecord(origin, TYPE_SOA, CLASS_IN, 3600,
+                           SOA(n("ns1.example.com"), n("hostmaster.example.com"), 2026110101, 7200, 900, 1209600, 300)),
+            ResourceRecord(origin, TYPE_NS, CLASS_IN, 3600, NameData(n("ns1.example.com"))),
+            ResourceRecord(n("ns1.example.com"), TYPE_A, CLASS_IN, 3600, A(b"\x0a\x00\x00\x01")),
+            ResourceRecord(n("ns1.example.com"), TYPE_AAAA, CLASS_IN, 3600, AAAA(bytes(range(16)))),
+            ResourceRecord(origin, TYPE_MX, CLASS_IN, 3600, MX(10, n("mail.example.com"))),
+            ResourceRecord(n("www.example.com"), TYPE_CNAME, CLASS_IN, 300, NameData(origin)),
+            ResourceRecord(n("1.0.0.10.in-addr.arpa"), TYPE_PTR, CLASS_IN, 300, NameData(n("ns1.example.com"))),
+            ResourceRecord(origin, TYPE_TXT, CLASS_IN, 60, TXT((b"v=spf1 -all", b"", b"x" * 255))),
+            ResourceRecord(origin, 65280, CLASS_IN, 60, Raw(b"\x01\x02\x03")),
+            ResourceRecord(origin, TYPE_TXT, CLASS_IN, 60, TXT(())),
+        )
+        message = Message(Header(id=7, qr=True, aa=True), (Question(origin, TYPE_SOA),), records[:5], records[5:8], records[8:])
+        for compress in (True, False):
+            self.assertEqual(decode_ok(encode_ok(message, compress)), message)
+
+    def test_names_inside_rdata_use_compression(self):
+        origin = n("example.com")
+        message = Message(answers=(ResourceRecord(origin, TYPE_NS, CLASS_IN, 1, NameData(n("ns1.example.com"))),))
+        compressed = encode_ok(message)
+        plain = encode_ok(message, compress=False)
+        self.assertLess(len(compressed), len(plain))
+        self.assertEqual(decode_ok(compressed), message)
+
+    def test_root_owner_name(self):
+        message = Message(answers=(ResourceRecord(n("."), TYPE_NS, CLASS_IN, 1, NameData(n("a.root-servers.net"))),))
+        self.assertEqual(decode_ok(encode_ok(message)), message)
+
+    def test_case_is_kept_for_a_name_that_is_not_repeated(self):
+        message = Message(questions=(Question(n("WwW.ExAmPlE.com"), TYPE_A),))
+        data = encode_ok(message)
+        self.assertIn(b"\x03WwW\x07ExAmPlE", data)
+        self.assertEqual(decode_ok(data).questions[0].name.labels[0], b"WwW")
+
+
+class MalformedInputTest(unittest.TestCase):
+    def assert_rejected(self, data, fragment=None):
+        message, err = decode_message(data)
+        self.assertIsNone(message)
+        self.assertIsNotNone(err)
+        if fragment:
+            self.assertIn(fragment, err)
+
+    def header(self, qd=1, an=0, ns=0, ar=0):
+        return b"\x00\x01\x00\x00" + b"".join(c.to_bytes(2, "big") for c in (qd, an, ns, ar))
+
+    def test_short_messages(self):
+        self.assert_rejected(b"")
+        self.assert_rejected(QUERY[:11], "header")
+        self.assert_rejected(QUERY[:-1])
+        self.assert_rejected(QUERY[:20])
+
+    def test_counts_larger_than_the_message(self):
+        self.assert_rejected(self.header(qd=1), "counts")
+        self.assert_rejected(self.header(qd=0xFFFF, an=0xFFFF), "counts")
+
+    def test_count_without_records(self):
+        self.assert_rejected(RESPONSE[:6] + b"\x00\x02" + RESPONSE[8:])
+
+    def test_pointer_to_itself(self):
+        self.assert_rejected(self.header() + b"\xc0\x0c\x00\x01\x00\x01", "backwards")
+
+    def test_forward_pointer(self):
+        self.assert_rejected(self.header() + b"\xc0\x30\x00\x01\x00\x01", "backwards")
+
+    def test_pointer_loop_between_labels_is_cut_by_the_length_limit(self):
+        # offset 12: a 49 octet label, then a pointer back to offset 12 at offset 62.
+        data = self.header() + bytes([49]) + b"a" * 49 + b"\xc0\x0c" + b"\x00\x01\x00\x01"
+        self.assert_rejected(data, "255")
+
+    def test_reserved_label_types(self):
+        self.assert_rejected(self.header() + b"\x40abc\x00\x00\x01\x00\x01", "reserved")
+        self.assert_rejected(self.header() + b"\x80abc\x00\x00\x01\x00\x01", "reserved")
+
+    def test_label_past_the_end(self):
+        self.assert_rejected(self.header() + b"\x3fabc")
+
+    def test_name_longer_than_255_octets(self):
+        name = (bytes([63]) + b"a" * 63) * 5 + b"\x00"
+        self.assert_rejected(self.header() + name + b"\x00\x01\x00\x01", "255")
+
+    def test_pointer_cut_in_half(self):
+        self.assert_rejected(self.header() + b"\xc0")
+
+    def test_rdata_length_past_the_end(self):
+        data = RESPONSE[:-6] + b"\x00\xff" + RESPONSE[-4:]
+        self.assert_rejected(data)
+
+    def test_a_record_with_wrong_length(self):
+        data = RESPONSE[:-6] + b"\x00\x03" + RESPONSE[-4:-1]
+        self.assert_rejected(data, "A RDATA")
+
+    def test_rdata_length_that_disagrees_with_content(self):
+        # NS RDATA declares 5 octets but its name takes 3 (one label of one octet plus the root).
+        data = self.header(qd=0, an=1) + b"\x00\x00\x02\x00\x01\x00\x00\x00\x01\x00\x05\x01a\x00\x00\x00"
+        self.assert_rejected(data, "length")
+
+    def test_txt_string_past_the_rdata(self):
+        data = self.header(qd=0, an=1) + b"\x00\x00\x10\x00\x01\x00\x00\x00\x01\x00\x03\x05ab"
+        self.assert_rejected(data)
+
+
+class EncodeValidationTest(unittest.TestCase):
+    def assert_not_encoded(self, message):
+        data, err = encode_message(message)
+        self.assertIsNone(data)
+        self.assertIsNotNone(err)
+
+    def test_out_of_range_numbers(self):
+        origin = n("example.com")
+        self.assert_not_encoded(Message(Header(id=0x10000)))
+        self.assert_not_encoded(Message(Header(opcode=16)))
+        self.assert_not_encoded(Message(Header(z=8)))
+        self.assert_not_encoded(Message(Header(rcode=16)))
+        self.assert_not_encoded(Message(questions=(Question(origin, 70000),)))
+        self.assert_not_encoded(Message(answers=(ResourceRecord(origin, TYPE_A, CLASS_IN, 2**32, A(b"\x01\x02\x03\x04")),)))
+        self.assert_not_encoded(Message(answers=(ResourceRecord(origin, TYPE_A, CLASS_IN, -1, A(b"\x01\x02\x03\x04")),)))
+
+    def test_bad_rdata(self):
+        origin = n("example.com")
+        for rtype, rdata in (
+            (TYPE_A, A(b"\x01\x02\x03")),
+            (TYPE_AAAA, AAAA(b"\x01" * 15)),
+            (TYPE_A, Raw(b"\x01\x02\x03\x04")),  # supported type needs typed RDATA
+            (TYPE_NS, A(b"\x01\x02\x03\x04")),
+            (65280, A(b"\x01\x02\x03\x04")),  # unknown type needs Raw
+            (TYPE_TXT, TXT((b"x" * 256,))),
+            (65280, Raw(b"x" * 65536)),
+        ):
+            self.assert_not_encoded(Message(answers=(ResourceRecord(origin, rtype, CLASS_IN, 1, rdata),)))
+
+
+def random_name(rng):
+    labels = [bytes(rng.choice(b"abcXYZ-019") for _ in range(rng.randint(1, 8))) for _ in range(rng.randint(0, 4))]
+    name, err = make_name(labels)
+    assert err is None
+    return name
+
+
+def random_record(rng):
+    owner = random_name(rng)
+    rtype = rng.choice((TYPE_A, TYPE_AAAA, TYPE_NS, TYPE_CNAME, TYPE_PTR, TYPE_MX, TYPE_SOA, TYPE_TXT, 4242))
+    if rtype == TYPE_A:
+        rdata = A(bytes(rng.randrange(256) for _ in range(4)))
+    elif rtype == TYPE_AAAA:
+        rdata = AAAA(bytes(rng.randrange(256) for _ in range(16)))
+    elif rtype in (TYPE_NS, TYPE_CNAME, TYPE_PTR):
+        rdata = NameData(random_name(rng))
+    elif rtype == TYPE_MX:
+        rdata = MX(rng.randrange(65536), random_name(rng))
+    elif rtype == TYPE_SOA:
+        rdata = SOA(random_name(rng), random_name(rng), *(rng.randrange(2**32) for _ in range(5)))
+    elif rtype == TYPE_TXT:
+        rdata = TXT(tuple(bytes(rng.randrange(256) for _ in range(rng.randint(0, 20))) for _ in range(rng.randint(0, 3))))
+    else:
+        rdata = Raw(bytes(rng.randrange(256) for _ in range(rng.randint(0, 30))))
+    return ResourceRecord(owner, rtype, rng.choice((1, 3, 255)), rng.randrange(2**32), rdata)
+
+
+def random_message(rng):
+    header = Header(
+        id=rng.randrange(65536), qr=rng.random() < 0.5, opcode=rng.randrange(16), aa=rng.random() < 0.5,
+        tc=rng.random() < 0.5, rd=rng.random() < 0.5, ra=rng.random() < 0.5, z=rng.randrange(8), rcode=rng.randrange(16),
+    )
+    questions = tuple(Question(random_name(rng), rng.randrange(65536), rng.randrange(65536)) for _ in range(rng.randint(0, 2)))
+    sections = [tuple(random_record(rng) for _ in range(rng.randint(0, 4))) for _ in range(3)]
+    return Message(header, questions, *sections)
+
+
+class FuzzTest(unittest.TestCase):
+    def test_random_messages_round_trip(self):
+        rng = random.Random(1035)
+        for _ in range(400):
+            message = random_message(rng)
+            for compress in (True, False):
+                self.assertEqual(decode_ok(encode_ok(message, compress)), message)
+
+    def test_random_bytes_never_raise(self):
+        rng = random.Random(2181)
+        for _ in range(3000):
+            data = bytes(rng.randrange(256) for _ in range(rng.randint(0, 80)))
+            message, err = decode_message(data)
+            self.assertTrue((message is None) != (err is None))
+
+    def test_corrupted_valid_messages_never_raise(self):
+        rng = random.Random(1982)
+        for _ in range(300):
+            data = bytearray(encode_ok(random_message(rng)))
+            for _ in range(rng.randint(1, 4)):
+                if data:
+                    data[rng.randrange(len(data))] = rng.randrange(256)
+            for cut in (len(data), rng.randrange(len(data) + 1)):
+                message, err = decode_message(bytes(data[:cut]))
+                self.assertTrue((message is None) != (err is None))
+
+
+if __name__ == "__main__":
+    unittest.main()
