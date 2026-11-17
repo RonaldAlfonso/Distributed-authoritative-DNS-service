@@ -1,0 +1,404 @@
+# Architecture, interfaces and inter-node protocol
+
+| Field | Value |
+|-------|-------|
+| Status | **Draft** for team review |
+| Issue | AR-01 |
+| Depends on | [ADR 0001](../adr/0001-replication-and-failure-model.md), [semantics](../design/semantics.md) (DS-02), [data, persistence and security](../design/data-persistence-security.md) (DS-03), [ADR 0002](../adr/0002-language-and-tooling.md), the [replication spike](raft-spike-results.md) |
+| Date | 2026-11-17 |
+| Author | Camilo Humberto Pérez Fleita |
+| Reviewer | Pending (pull request review) |
+
+This document fixes the modules, the interfaces between them, the messages between nodes and the way a node runs, so that the team can build and test the parts independently. It starts from the [component map](component-map.md), which lists the components C1 to C8, A1 to A6 and T1 to T6, and it only repeats what has changed or was open there.
+
+## 1. Conventions and decisions
+
+- **Tags.** `[ADR]`, `[DS-02]` and `[DS-03]` are the documents above. `Rn` is a requirement of the [requirements document](../requirements/requirements-and-scope.md). `[measured]` was observed in an experiment described here or in the spike. `[assumption]` is something about Ray that nobody has checked. `[proposal]` is a choice for the team to confirm.
+- **Language of the interfaces.** Interfaces are written as typed Python signatures. They contain nothing that Go cannot express: no exceptions for control flow, plain records, `bytes` across every adapter boundary (rules P3, P7, P8 and P9 of ADR 0002).
+
+### 1.1 Decisions of this document
+
+| ID | Decision | Closes |
+|----|----------|--------|
+| AD1 | **Replication is ours from the first delivery.** The log, elections, leases and recovery are the portable core. Ray hosts the processes, finds them, and carries the messages | D1 of the component map |
+| AD2 | **Persistence is in the first delivery.** A Ray actor that dies restarts with empty state [measured: prototype results], so the disk is the only memory of a node | D3 |
+| AD3 | **One node is one process with one thread that owns the core.** Every other thread only does input and output, and reads an immutable published view (section 2.2) | Rule P9 |
+| AD4 | **Queries do not enter the core's thread.** They are answered from the published view, so a slow disk or an election never blocks DNS (R3.12) | |
+| AD5 | **Inter-node transport in the first delivery is Ray actor calls** that carry our own frames, behind the transport port. The fault injector is a wrapper around that port | D2. Refines P10 |
+| AD6 | **Messages are a binary envelope with a canonical JSON body**, with field names that are never reused or repurposed (section 4) | P2, P4 |
+| AD7 | **A node publishes `fresh_until` and `last_current`** and every query derives its regime from the clock (section 3.3). This replaces the `is_fresh(now)` method of the spike | |
+
+## 2. Architecture
+
+### 2.1 Modules and dependencies
+
+Dependencies point down. The portable core imports only the standard library and the ports. A test checks that it never imports Ray, sockets, threads, time or random (rule P1).
+
+```
+   adapters (runtime, not portable)         ┌───────────────────────────────────────────┐
+   ray_node  ray_cluster  dns_frontend      │ A2 ray_node: a Ray actor, hosts one node  │
+   admin_http  storage_fs  observability    │ A3 ray_cluster: starts and kills nodes    │
+   simcluster (tests)                       │ A1 dns_frontend, A4 admin_http: sockets   │
+        │                                   │ A5 storage_fs, A6 observability           │
+        ▼ implement ports, call the core    └───────────────────────────────────────────┘
+   ports   clock  rand  transport  filestore  raft_storage  sink
+        ▲ used by
+   core
+     node ─────── composes ──────────────► raft (C5)     admin (C7)
+       │                                      │             │
+       │ publishes View                       ▼             ▼
+       ▼                                   store (C6)    msg (C8)
+     resolver (C3) ◄── zone (C2) ◄── codec (C1) ◄── names
+```
+
+| Module | Component | What it holds | State |
+|--------|-----------|---------------|-------|
+| `core/names.py`, `core/codec.py` | C1 | Names and DNS messages | Done, 43 tests |
+| `core/zone.py` | C2 | Zone value, record sets, validity rules, the apply function of DS-03 section 2.2, zone hash | WP1.2 |
+| `core/resolver.py` | C3 | `resolve(view, now, query) -> response` | WP1.3 |
+| `core/raft.py` | C5 | Terms, elections, log, commit, step-down, lease | Spike done, to be wrapped by `node` |
+| `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2 |
+| `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
+| `core/admin.py` | C7 | Request checking, signing, authorization, audit record of DS-03 section 8 | Layer L5 |
+| `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
+| `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` done |
+| `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator | Done (spike) |
+| `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
+| `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | Layers L1 to L5 |
+
+### 2.2 One node at run time
+
+```
+ UDP 53xx ─► [udp reader] ─► bounded queue ─► [dns worker ×N] ─┐
+ TCP 53xx ─► [tcp acceptor + per-connection reader] ───────────┤  read-only
+                                                               ▼
+                                     ┌──────────────────  View (immutable) ◄─────────┐
+ HTTP 88xx ─► [admin thread] ─────────────────────────┐                              │ publish
+              checks size, signature, time, rights    │ AdminRequest                 │
+                                                      ▼                              │
+ Ray call deliver(frame) ─► [inbox] ─► bounded queue ─► [NODE LOOP: one thread] ─────┘
+ timer ─────────────────────────────► Tick every 10 ms        │  owns the core: raft, zones, dedup,
+                                                              │  admin audit, node status
+                                       ports used by the loop ▼
+                                       transport.send   filestore (fsync before any ack)   sink
+```
+
+- **The loop is the only writer of the core's state.** The core has no threads and no locks (P9). The loop takes one event at a time, calls `core.handle(event)`, and executes the actions it returns.
+- **The view is a value.** It holds the zones, `fresh_until`, `last_current` and the list of divergent zones. The loop builds a new one when any of them changes and replaces one reference. Readers take the reference once per query. In Python this is an attribute assignment, in Go an atomic pointer. A reader never sees part of a change (R5.3).
+- **Storage is synchronous inside the loop.** An entry is written and flushed before the loop sends any message that depends on it [ADR 4.3]. A slow disk slows replication, never queries.
+- **What can stop what.** A query waits for nothing but the CPU. An administrative request waits for a majority. A replication message waits for the disk. This is the answer to R3.12.
+
+### 2.3 Owner of each piece of state
+
+| State | Owner | Persisted by |
+|-------|-------|--------------|
+| Zone values and versions | `zone`, held by `node` | Log and snapshots (C6) |
+| Log, term, vote, commit index, role | `raft` | `raft_storage` port, implemented by C6 on `filestore` |
+| Dedup table, `clock_hi` | `node` (replicated state machine) | Snapshots, and the log by replay |
+| Node regime and `last_current` | `node`, published in the view | The `hint` file (DS-03 6.2) |
+| Audit trail | `admin` | `audit.log` |
+| Which nodes exist and where they run | A3 in the first delivery [assumption]; our own membership in the second | |
+
+### 2.4 Ray in the first delivery
+
+| Concern | Ray | Ours |
+|---------|-----|------|
+| Process per node | An actor. It is killed with `kill -9` in tests | Everything inside the actor |
+| Finding a peer | Named actors, found with `ray.get_actor` when first needed [assumption] | The list of node names, in the configuration |
+| Sending a frame | `peer.deliver.remote(frame)`, which returns at once | Frame format, retries, queue bounds, fault injection |
+| Restart | An actor with `max_restarts` restarts as a new process, with its constructor arguments and no state [measured] | Reading the disk and catching up. The constructor receives only the node name, the data directory and the configuration |
+| Threads | Actor threads are ordinary Python threads [assumption] | The thread layout of section 2.2 |
+
+The actor class is thin: it starts the loop and the I/O threads in its constructor, and exposes `deliver(frame)`, `fault(command)` for tests and `status()`.
+
+## 3. Interfaces
+
+### 3.1 Ports
+
+All durations are integers in milliseconds unless the name ends in `_us`. Every port call is synchronous and returns a value. A failure that the core must handle is a returned error value, and a failure it cannot handle stops the node (P7).
+
+| Port | Signature | Meaning |
+|------|-----------|---------|
+| `Clock` | `now_ms() -> int` | Monotonic time of this process. Only differences mean anything. Restarts with the process |
+| | `wall_ms() -> int` | Wall-clock time. Used for `last_current` in the `hint` file, for the `at` field of entries, and for signature windows. Never to order changes |
+| `Rand` | `randint(low, high) -> int` | Used for election timeouts and key material of tests. A seeded source in the simulator |
+| `Transport` | `send(dst: str, frame: bytes) -> None` | Best effort. May drop, delay, duplicate or reorder. Never blocks. Inbound frames arrive as events, not by a call |
+| `FileStore` | `read(path) -> bytes or None`, `append(path, data) -> None`, `flush(path) -> None`, `replace(path, data) -> None` (atomic and durable, directory included), `list(prefix) -> [str]`, `remove(path) -> None`, `truncate(path, size) -> None` | Files under the node's data directory. `flush` returns after `fsync` |
+| `RaftStorage` | `load()`, `save_hard_state(term, voted_for)`, `replace_log_suffix(from_index, entries)` | Already in `ports/raft.py`. Durable when the call returns. C6 implements it on `FileStore` |
+| `Sink` | `log(record)`, `metric(name, value, labels)` | Structured logs and metrics. The core never formats or ships them (R10) |
+
+### 3.2 Events in and actions out
+
+The core is a function from an event to a list of actions.
+
+```python
+class NodeCore:
+    def start(self, now_ms, wall_ms) -> list[Action]       # recovery of DS-03 6.5, then Starting
+    def handle(self, event: Event) -> list[Action]
+    def view(self) -> View                                  # the current published value
+```
+
+| Event | Fields | Source |
+|-------|--------|--------|
+| `Tick` | `now_ms` | Timer of the loop, every 10 ms |
+| `Frame` | `now_ms`, `frame: bytes` | The inbox. The sender is inside the frame |
+| `AdminRequest` | `now_ms`, `req_id`, `principal`, `op`, `op_id` | The admin thread, after authentication and authorization |
+| `AdminRead` | `now_ms`, `req_id`, `principal`, `what` | Status and zone reads that need the loop's state |
+
+| Action | Meaning |
+|--------|---------|
+| `Send(dst, frame)` | Give the frame to the transport |
+| `AdminReply(req_id, outcome)` | Accepted, Rejected, Refused or an answer to a read (DS-03 4.2) |
+| `Publish(view)` | Replace the view. Executed by the loop right after the event, before the next |
+| `Stop(reason)` | A fault the node cannot survive: `damaged_log`, `damaged_hardstate` and similar (DS-03 6.5) |
+
+Log and metric records go straight to the `Sink` port and are not actions, so they never wait for the loop.
+
+### 3.3 The view and the query path
+
+```python
+@dataclass(frozen=True)
+class View:
+    zones: Mapping[Name, Zone]      # immutable zone values
+    fresh_until: int                # monotonic ms: the node proves it is current until this time
+    last_current: int               # monotonic ms: the last time it was fresh
+    stale_window_ms: int            # W
+    divergent: frozenset[Name]      # zones that failed the hash check
+    starting: bool
+
+def regime(view, now_ms) -> Regime  # FRESH if now < fresh_until
+                                    # STALE if now - last_current <= W
+                                    # else EXPIRED (STARTING if view.starting)
+def resolve(view, now_ms, query: bytes) -> bytes
+```
+
+- **Why `fresh_until`.** A follower is fresh while its lease lasts, the leader was ready and it has applied the announced commit. That is a time, not a flag, so a query thread can decide with the clock alone. A leader is fresh until the time at which fewer than a majority would have acknowledged it within S, which is the `(quorum−1)`-th newest acknowledgement time plus S. When a condition stops holding earlier (the node falls behind, steps down or sees a higher term) the loop publishes a view with `fresh_until` set to now.
+- **`last_current`** is the end of the last time the node was fresh, as in DS-02 4.4. The loop raises it on every tick while fresh. A query thread computes the regime from the pair, without a lock.
+- **`resolve`** is a pure function of the view, the time and the query. It applies the table of DS-02 section 6, and it works for all five query kinds and the three regimes. It is the same function in the simulator, the golden vectors and the frontend (T1).
+
+### 3.4 The administrative path
+
+1. The admin thread reads the request, enforces the size limit, checks the key, the signature and the time window, applies the rate limit, and checks the grant of the identity for the zone and the kind (DS-03 8.2 to 8.4). It needs only the static key file, so no state of the loop.
+2. It builds the normalized operation (DS-03 4.1) and posts `AdminRequest` to the loop. If the loop's queue of pending requests holds 256, it answers `rate_limited` at once.
+3. The loop, if it is the leader, looks the ID up in the dedup table and in the uncommitted entries, appends, replicates, and keeps `req_id` in a table of waiting replies. If it is not the leader it answers `not_leader` with the leader's name.
+4. When the entry is applied, the loop emits `AdminReply`. If 5 s pass without it, the loop emits Unknown, and the entry stays in the log (DS-02 4.1). 5 s is longer than E_max plus a round trip [proposal].
+5. The admin thread writes the audit record and the signed response.
+
+## 4. Inter-node protocol
+
+### 4.1 Frame
+
+```
+offset  size  field
+0       4     magic  "P18N"
+4       1     version = 1
+5       1     type (section 4.2)
+6       2     flags: bit 0 = a MAC follows the body
+8       4     body length, unsigned, big-endian, at most 1 MiB + 64 KiB
+12      N     body: canonical JSON object (DS-03 5.1)
+12+N    32    MAC, if flag bit 0: HMAC-SHA256 of bytes 0 to 12+N−1 under the cluster key
+```
+
+Every body starts with four fields that the receiver reads first.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `cluster` | string | The group ID. A frame of another group is dropped |
+| `from` | string | The sender's node name |
+| `boot` | integer | The sender's start time, `wall_ms`. A larger value is a newer process |
+| `seq` | integer | A counter that starts at 1 in each boot of the sender |
+
+**Receiver rules.** Drop and count a frame whose magic, version, length, MAC or cluster is wrong, or whose type is unknown. Ignore fields it does not know. A frame whose `boot` is older than the latest `boot` seen from that sender is dropped. A heartbeat with a `seq` not above the highest seen from that sender in the same boot is processed but **does not extend the lease**, so a duplicate or reordered old heartbeat cannot lengthen a lease [proposal, to be tested in the simulator].
+
+**Authentication** (R4.5) is optional in the first delivery. With the flag set, all nodes hold one cluster key from the configuration file (the mechanism of DS-03 8.2). While the nodes are Ray actors the channel is Ray's, and the MAC is built into the format so the second delivery can use it on sockets.
+
+**Versioning** (P4). Names of fields are never reused for another meaning and never removed once released. A new field is added with a default that keeps old behavior. A change that cannot do that raises `version`.
+
+### 4.2 Messages
+
+Integers are exact (P5). Times between nodes are integers in microseconds, with the suffix `_us`, because canonical JSON has no floating-point numbers.
+
+| Type | Name | Fields besides the four | Sent when |
+|------|------|--------------------------|-----------|
+| 1 | `PreVote` | `term`, `candidate`, `last_log_index`, `last_log_term` | The election timeout fires |
+| 2 | `PreVoteReply` | `term`, `for_term`, `granted` | On receiving a PreVote, unless a leader was heard within E_min |
+| 3 | `RequestVote` | `term`, `candidate`, `last_log_index`, `last_log_term` | A majority granted the PreVote |
+| 4 | `VoteReply` | `term`, `granted` | On receiving a RequestVote. The vote is durable before the reply |
+| 5 | `AppendEntries` | `term`, `leader`, `prev_index`, `prev_term`, `entries`, `commit`, `ready`, `sent_us`, `digests` | Every H ms to each follower, and at once when entries are appended or a reply shows the follower is behind |
+| 6 | `AppendReply` | `term`, `success`, `match_index`, `sent_us`, `hint` | On every AppendEntries. `sent_us` echoes the leader's value so the leader dates the acknowledgement |
+| 7 | `InstallSnapshot` | `term`, `leader`, `index`, `snap_term`, `total`, `sha256`, `offset`, `data`, `done` | The follower needs entries the leader no longer holds (DS-03 6.4) |
+| 8 | `SnapshotReply` | `term`, `index`, `next_offset`, `ok` | On each chunk |
+
+- `entries` is a list of log entries in the form of DS-03 4.4, so the log file and the wire hold the same record. A message carries at most 64 entries and at most 1 MiB.
+- `digests` is a list of `{zone, version, hash}` with the zone hash of DS-03 5.2. It is sent in heartbeats, at most 64 zones. A follower checks the zones where it has the same version.
+- `data` in `InstallSnapshot` is base64 of at most 256 KiB of the snapshot file. Other binary fields are lowercase hexadecimal.
+- A message needs no reply to be correct. All of them are idempotent, and the spike ran with duplicates and reordering [measured: spike results].
+
+### 4.3 Timers, timeouts and retries
+
+There is **no retry at the transport**. Reliability comes from the protocol, which resends state every H ms.
+
+| What | Value [proposal] | Behavior on expiry |
+|------|------------------|--------------------|
+| Tick | 10 ms | The loop checks all deadlines |
+| Heartbeat H | 100 ms | The leader resends `AppendEntries` from `next_index`. This is also the retry of lost entries |
+| Election timeout | 1000 to 2000 ms, random | PreVote. The timeout is drawn again each time |
+| Lease L and step-down S | 300 ms each | DS-02 section 3 |
+| Snapshot chunk | 1000 ms without `SnapshotReply` | The leader sends the same chunk again |
+| Admin write | 5 s | Unknown (section 3.4) |
+| Backlog catch-up | 64 entries per message | The leader sends the next batch as soon as a reply arrives |
+
+**Bounds** (R3.12, Conference 3: no unbounded queue). The inbox of the loop holds 1024 frames and drops the newest when it is full. A per-peer outbound queue holds 64 frames, and a new `AppendEntries` replaces an older one for the same peer. The DNS work queue holds 1024 queries (section 6). Every drop increments a counter in the sink.
+
+### 4.4 Ray as the transport [measured]
+
+Experiment: [ray_transport_experiment.py](experiments/ray-transport/ray_transport_experiment.py). Three actors on one machine exchange 200-byte frames with `peer.deliver.remote(frame)`. Ray 2.60.0, Python 3.10, a loaded machine, four CPUs given to Ray.
+
+| Case | Result |
+|------|--------|
+| 10 messages per second per pair, 40 s (heartbeat rate), 2406 messages | One-way delay p50 2.5 ms, p99 4.2 ms, max 5.7 ms. The `.remote()` call returned in 0.7 ms (p50) |
+| 200 messages per second per pair, 15 s, 18 012 messages | p50 1.1 ms, p99 2.5 ms, max 6.5 ms. No message above 100 ms |
+| `kill -9` of one actor while two peers kept sending | The `.remote()` calls kept returning in about 0.4 ms. Ray restarted the actor as a new process (it was unavailable for about 1.1 s in the earlier test of the [prototype results](prototype-results.md)), the peers' handles still worked without re-wiring, and 340 messages reached it. None arrived late: the largest delay was 4 ms |
+
+Consequences:
+
+- The delay between nodes is far below the margin μ = 200 ms of DS-02 on this machine, so the lease assumption holds with a factor of about 30.
+- Frames sent to a dead actor are lost, not held until its restart. That is what the protocol assumes of the network.
+- A restarted actor must read its own state from disk. The peer handles survive.
+- **Not measured:** more than one machine, large messages (snapshots), many actors on few CPUs, and the sender blocking when a receiver is slow. The simulator covers the protocol, and the first Ray scenarios in TS-01 must check these.
+
+## 5. Sequences
+
+`L` is the leader, `F` a follower, `Adm` the administrator's client, `Q` a DNS client. Times follow DS-02 and DS-03.
+
+### 5.1 Successful change
+
+```
+Adm ─ POST /v1/ops {op X} ─► admin thread (L)   checks signature, window, grant
+                               │ AdminRequest
+                               ▼
+                             loop (L): dedup lookup: new. Append entry i. Write and fsync
+                               │ AppendEntries(i) to each F at once
+                               ▼
+                      F: write and fsync entry i ─► AppendReply(match i)
+                               │
+                             loop (L): majority has i ─► commit i, apply: zone version = i
+                               │ publish View; AdminReply(Accepted, version i)
+Adm ◄─ 200 Accepted ─────────┘ audit record first
+                               │ next heartbeat carries commit i
+                      F: apply i, publish View ─► visible on F
+Q ─ dig www ─► F: resolve(view) ─► the new answer, AA
+```
+
+### 5.2 A node returns after a crash
+
+```
+node C: process starts (Ray restarts the actor with the same arguments)
+  C: recovery (DS-03 6.5): snapshot, log, `hint`. Replay up to the commit hint
+  C: View published: STARTING, then STALE if now − last_current ≤ W, else EXPIRED
+Q ─ dig ─► C: STALE: answers with AA from the replayed version; EXPIRED: SERVFAIL, EDE 24
+L ─ AppendEntries(prev p, ready) ─► C
+  C: log check fails ─► AppendReply(success=false, hint=h)
+L ─ AppendEntries from h ... ─► C        (or InstallSnapshot if h is no longer in L's log)
+  C: appends, fsync, applies up to the announced commit; lease granted since `ready`
+  C: View published with fresh_until = now + L ─► FRESH. Visible on C.
+```
+
+### 5.3 A duplicate operation
+
+```
+Adm ─ X (id k) ─► L: committed and applied. Reply lost.      Adm: timeout, outcome Unknown
+Adm ─ GET /v1/ops/k ─► any node: found: Accepted (version i)   [or: not found, then resend]
+Adm ─ X (id k) again ─► L: dedup table has k, same principal and digest
+                          ─► AdminReply(Accepted, version i, duplicate). The log is not extended
+Adm ─ Y (id k) ─► L: same id, other digest ─► Refused id_reused
+
+After a leader change, X reaches the new leader L2 while the first copy is in its log, uncommitted:
+  L2 appends a second entry for k. Both commit.
+  Apply of the second finds k in the table: no change, outcome of the first (DS-03 4.3).
+```
+
+### 5.4 The leader crashes
+
+```
+L stops (kill -9). Its last heartbeat reached F1 and F2 at t = −40.
+t = 260:  leases of F1 and F2 end. Both publish fresh_until in the past: STALE. Queries keep AA.
+t = 1260: F1 election timeout. PreVote to F2: granted (no leader heard for more than E_min)
+          F1: term + 1, durable vote for itself. RequestVote ─► F2: durable vote ─► granted
+t = 1268: F1 leader: appends no-op, AppendEntries. F2 acknowledges. F1 commits the no-op
+          F1 is FRESH (ready and acknowledged by a majority)
+t = 1368: first heartbeat marked ready ─► F2 FRESH
+Adm ─ POST ─► F2 (before t = 1368): Refused not_leader or no_leader. Resend finds F1
+L restarts later: STARTING, recovers, hears F1's heartbeat, steps to follower, catches up (5.2)
+```
+
+## 6. DNS frontend and limits
+
+| Rule | Value [proposal] |
+|------|------------------|
+| UDP | One reader thread per socket. The reader parses only the header, puts the datagram in a work queue of 1024 and a pool of 4 workers answers. If the queue is full the reader answers REFUSED at once (R3.12). The reply leaves from the address the query was sent to (R3.11) |
+| TCP | An acceptor and one thread per connection, at most 64 at once. A message is read with its two-octet length (R3.1). An idle connection closes after 10 s. Beyond the limit new connections are closed |
+| Query path | `resolve(view, now, bytes)`, with no lock and no access to the core's thread (AD4) |
+| Load | Zone loading and replication run in the node loop and in their own threads, so they cannot block UDP service (R3.12) |
+| Ports in tests | Node i listens for DNS on `127.0.0.1:5300+i` (UDP and TCP) and for administration on `127.0.0.1:8800+i` |
+
+## 7. Test topologies and hooks
+
+Three levels, from cheap to realistic. Each higher level re-uses the core unchanged.
+
+| Level | What runs | Used for | Faults |
+|-------|-----------|----------|--------|
+| 1. Pure | One module with golden vectors (query bytes to response bytes) | Codec, zone, resolver (T1). Conformance with `dig` (T2) on a one-node frontend | None |
+| 2. Simulator | 3 or 5 cores in one process with simulated clock, network and storage (`simcluster`) | Protocol safety and liveness, the scenarios of TS-01 as data, thousands of seeds | Loss, delay, duplication, reordering, partition, crash and restart, drift |
+| 3. Ray local | 3 nodes by default, 5 for some scenarios, each an actor with its own data directory, driven by A3 | The real adapters, real sockets for DNS and administration, `dig` and the admin client as black-box oracles | Same list, through the hooks below, and `kill -9` |
+
+**Hooks for fault injection.** The fault injector is **not a UDP/TCP proxy** for the traffic between nodes, because that traffic travels on Ray calls and a proxy cannot see it. It is a wrapper around each port, set in the actor with `fault(command)` and in the simulator directly. For the traffic between DNS clients and a node, an external proxy remains possible, as ADR 0002 P10 says. This refines P10.
+
+| Wrapper | Commands |
+|---------|----------|
+| `Transport` | `partition(groups)`, `loss(p)`, `delay(lo, hi)`, `duplicate(p)`, `isolate(node)`, `heal()` |
+| `FileStore` | `slow(ms)`, `fail_after(n_writes)`, `crash_at(point)` for a crash between the write and the flush |
+| `Clock` | `drift(rate)`, `pause(ms)` (a stalled process) |
+| Process | `kill(node)`, `restart(node)` through A3 |
+
+A scenario is a data file: a list of timed commands, the client actions, and the expected observations. TS-01 defines its format. The same file must run on levels 2 and 3 (rule P10).
+
+## 8. Coverage of the requirements
+
+| Requirement | Where it is met |
+|-------------|-----------------|
+| R1, R2, R3 | C1 to C3 and A1 (sections 3.3, 6) |
+| R3.12 | The thread layout of 2.2 and the bounds of 4.3 and 6 |
+| R4 | A4 and C7 (section 3.4), frame MAC (4.1) |
+| R5 | Sections 3.4 and 5.1, and the published view |
+| R6, R7 | `regime` and `resolve` over the view (3.3), the status view of DS-03 7.1 |
+| R8 | Sequence 5.2, `InstallSnapshot` |
+| R9 | Sequence 5.3 |
+| R10 | `Sink` port, `digests`, status view |
+
+## 9. What is built next
+
+| Order | Piece | Why now |
+|-------|-------|---------|
+| 1 | C2 `zone` with the apply function and the zone hash (WP1.2) | The state machine of the replication, and the DNS lane need it |
+| 2 | C3 `resolver` and A1 (WP1.3, WP1.4) | Lane A, independent of replication |
+| 3 | `node` around the spike's `raft`: dedup table, view, `fresh_until`, no-op ready rule | Turns the spike into component C4 and C5 |
+| 4 | C8 `msg` and the frame codec, with golden vectors | Both lanes need a stable wire format |
+| 5 | C6 `store` and A5 | Layer L2 |
+| 6 | A2, A3 on Ray and the level-3 topology | Layer L3 |
+
+The two members can work in parallel: lane A takes 1 and 2, lane B takes 3 to 5. The interface they agree before starting is the `View` and `regime` of section 3.3.
+
+## 10. Open questions
+
+| ID | Question | Where |
+|----|----------|-------|
+| Q23 | Whether a heartbeat delayed by more than μ can occur on the Ray channel. The experiment saw at most 6.5 ms and no late delivery after a kill, on one machine. The rule that a duplicate does not extend the lease (4.1) helps but does not remove the assumption | TS-01 |
+| Q24 | Whether Ray actors may hold background threads and sockets as section 2.2 needs, and how `max_concurrency` affects them | First task of layer L3 |
+| Q25 | The named-actor lookup for peers (2.4) and what happens to calls to a restarting actor beyond the one observation made | Layer L3 |
+| Q26 | Sizes of the queues and the thread counts of section 6. They are first values | TS-01 |
+| Q27 | Whether to keep the 64-entry and 1 MiB limits per message when a node is far behind and the snapshot is large | Layer L2 |
+
+## Sources
+
+Internal: [component map](component-map.md), [ADR 0001](../adr/0001-replication-and-failure-model.md), [ADR 0002](../adr/0002-language-and-tooling.md), [semantics](../design/semantics.md), [data, persistence and security](../design/data-persistence-security.md), [spike results](raft-spike-results.md), [prototype results](prototype-results.md), the [requirements](../requirements/requirements-and-scope.md), Conferences 2 and 3 of the course (bounded queues, observability from the start).

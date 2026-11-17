@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team discussion. Not the AR-01 deliverable |
+| Status | **Draft** for team discussion. Input of AR-01. The deliverable is [architecture](architecture.md) |
 | Scope | First delivery (Python with Ray). Second delivery (Go) only as a delta |
 | Author | Camilo Humberto Pérez Fleita |
 | Reviewer | Pending |
@@ -167,9 +167,9 @@ Before parallel work starts, the two lanes must agree the interface between C3 a
 
 | ID | Decision | Affects |
 |----|----------|---------|
-| D1 | Does replication and consensus have to be ours already in delivery 1, or may Ray carry part of it? | C5, A3, L3, L4 |
-| D2 | Inter-node transport in delivery 1: Ray remote calls or our sockets. If Ray calls, an external UDP/TCP proxy cannot see inter-node traffic, so the fault injector for that traffic must be a wrapper around the transport port. This refines rule P10 of the ADR | T4, A2, rule P10 |
-| D3 | Must delivery 1 include persistence and recovery? | L2 |
+| D1 | Does replication and consensus have to be ours already in delivery 1, or may Ray carry part of it? Proposed in [architecture](architecture.md) AD1: ours | C5, A3, L3, L4 |
+| D2 | Inter-node transport in delivery 1: Ray remote calls or our sockets. If Ray calls, an external UDP/TCP proxy cannot see inter-node traffic, so the fault injector for that traffic must be a wrapper around the transport port. This refines rule P10 of the ADR. Proposed in [architecture](architecture.md) AD5: Ray calls, with the wrapper | T4, A2, rule P10 |
+| D3 | Must delivery 1 include persistence and recovery? Proposed in [architecture](architecture.md) AD2: yes | L2 |
 | D4 | The DNS subset: record types, EDNS(0), wildcards, delegation (RQ-01) | C1, C3 |
 | D5 | The official P18 bullets | Whole map |
 | D6 | Dates, and what delivery 1 must demonstrate | L0 to L5 |
