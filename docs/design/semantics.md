@@ -14,7 +14,7 @@ This document defines the words the rest of the design and the tests use: what a
 ## 1. Sources and conventions
 
 - **Tags.** `[ADR]` is ADR 0001. `Rn` is a requirement of the [requirements document](../requirements/requirements-and-scope.md). `[D2 E1: measured X3]` is scenario X3 in entry 1 of the [servers survey](../state-of-the-art/servers.md), and the other `Dn En` tags follow the [synthesis](../state-of-the-art/README.md). `[S1 §4.25]` is section 4.25 of source 1 in the list at the end. `[inferred]` marks our own reasoning, and `[proposal]` marks a parameter value that is an initial proposal to be tuned by tests.
-- **Dependence on the ADR.** The group, the leader, the log and the freshness lease come from the ADR, which is still proposed. If its validation spike fails and plan B is adopted, these definitions stay valid: plan B keeps the same log, the same leases and the same regimes. Only the election changes.
+- **Dependence on the ADR.** The group, the leader, the log and the freshness lease come from the ADR, which is still proposed. Its validation spike met its criteria, so plan B is not needed. If plan B were adopted, these definitions would stay valid: it keeps the same log, the same leases and the same regimes, and only the election changes.
 - **What is decided here.** The ADR left these open: the behavior in the stale and expired regimes (Q1), the lease timing constraint (Q2), the clock used for the last confirmation (Q4) and whether a node may override timers (Q5). This document proposes a decision for each. They are proposed in section 7.
 
 ## 2. Terms
@@ -49,6 +49,9 @@ Constraints:
 1. **S + L + μ < E_min.** A follower that can reach only a deposed leader stops answering as current before another leader can commit a newer change [ADR 4.5]. With the values above, 300 + 300 + 200 = 800 ms < 1000 ms.
 2. **L ≥ 2 × H.** A lease must survive the loss of one heartbeat, or nodes would flap between states.
 3. **W ≥ 3 × E_max.** A normal leader election must not by itself expire any node.
+4. **Message delay below μ.** A follower counts its lease from the time it receives a heartbeat. A heartbeat delayed by more than μ could extend a lease past the safe point [ADR 4.5].
+
+The spike ran these values with drift up to 2% and delays up to 60 ms and found no stale answer from a fresh node. Breaking constraint 1 on purpose produced failures only when the sum clearly passed E_min, so the constraint is on the safe side and not tight. Keep the margin [measured: [spike results](../architecture/raft-spike-results.md)].
 
 ## 4. Definitions
 
@@ -99,11 +102,12 @@ The regime applies to the whole node, because there is one log. It is the ADR's 
 | Regime | Condition | Meaning |
 |--------|-----------|---------|
 | **Starting** | The process is loading and verifying its disk state | Not ready |
-| **Fresh** | The node holds a valid lease and has applied every entry up to the commit index announced by the leader | The node proves it is current. Visibility is within P of acceptance |
+| **Fresh** | The node holds a valid lease, the leader that gave it was ready, and the node has applied every entry up to the commit index announced by that leader | The node proves it is current. Visibility is within P of acceptance |
 | **Stale** | It is not fresh and the time since `last_current` is at most W | The node cannot prove it is current. It answers from the last version it has applied |
 | **Expired** | The time since `last_current` is greater than W | The node must not answer from its data |
 
 - **Lease.** A node holds a lease for L after it receives a valid message from the leader of the current term whose log check it accepts [ADR 4.5]. A leader holds its own lease while a majority has acknowledged it within S. When it cannot, it steps down.
+- **Ready leader.** A new leader does not know the true commit index until the no-op entry of its term commits. Until then its heartbeats are marked *not ready*, a node that receives them is not fresh, and the leader itself is not fresh. Without this rule the spike found followers that were fresh while an entry from an earlier term had been committed [measured: [spike results](../architecture/raft-spike-results.md)].
 - **Catching up.** A node with a valid lease but behind the announced commit index is not fresh: it is stale, with reason catching up, until it has applied the commit index.
 - **`last_current`.** It is the end of the last lease during which the node was fresh. While the node is fresh it is persisted at least every τ and when the node stops being fresh [ADR 4.3].
 - **Restart.** After a restart the node is Starting while it loads. Then its regime follows from the persisted `last_current`: the age is the current wall-clock time minus that value, never negative. If the age is at most W the node is Stale, otherwise Expired. It becomes Fresh only after it hears a leader and catches up. This is what BIND did: the expiry time survived a restart and a restart did not extend staleness [D2 E1: measured X7]. Because the persisted value is at most τ older than the truth, a restart can only overestimate the age, which errs on the side of not answering.
@@ -238,10 +242,11 @@ Definitions: stale, reasons.
 
 1. t=0: A crashes. Its last heartbeat reached B and C at t=−40.
 2. t=260: the leases of B and C end. Both become **Stale** (reason: no leader). Their answers still carry AA 1. The status view says so.
-3. t=1260: B's election timeout, drawn at 1300 ms from its last contact, fires. B starts term 4 and asks for votes. C votes at t=1262, because it has not heard a leader for more than E_min.
-4. t=1264: B has a majority and is the leader. It appends a no-op entry and sends it. C acknowledges.
-5. t=1266: C receives the message with commit index 41, which it has applied. C is **Fresh**. B is Fresh at t=1270, when a majority acknowledges.
-6. B and C answered stale for about 1.0 s. Administrative writes sent to them in that time were Refused (no leader) or Unknown.
+3. t=1260: B's election timeout, drawn at 1300 ms from its last contact, fires. B asks C whether it would vote for it (Pre-Vote). C says yes at t=1262, because it has not heard a leader for more than E_min. B then starts term 4 and C votes at t=1266.
+4. t=1268: B has a majority and is the leader. It appends a no-op entry and sends it. C acknowledges at t=1272.
+5. t=1274: B commits the no-op. B is **Fresh**, because it is ready and a majority has acknowledged it. Its heartbeat at t=1368 is the first marked *ready*.
+6. t=1370: C receives that heartbeat, which announces commit index 41, already applied. C is **Fresh**.
+7. B and C answered stale for about 1.1 s. Administrative writes sent to them in that time were Refused (no leader) or Unknown. A leader could send a heartbeat as soon as it commits the no-op and shorten the stale time of the followers by about one heartbeat. The spike did not do this.
 
 ### T4. Unreachable zone: a node is cut off
 
