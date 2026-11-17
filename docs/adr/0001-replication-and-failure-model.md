@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Proposed**. Needs team review and a validation spike (section 8) |
+| Status | **Proposed**. Needs team review. The validation spike met its criteria (section 8.1) |
 | Date | 2026-11-15 |
 | Issue | DS-01 |
 | Depends on | SA-06 ([synthesis](../state-of-the-art/README.md)) |
@@ -87,21 +87,23 @@ Choose option **C**: a replicated log with a single leader and majority commit, 
 - **Leader heartbeats and randomized election timeouts.** A follower that hears nothing from a leader for its election timeout starts an election. The timeouts are randomized to avoid repeated split votes [D4 E1, E6; SA-06 A3].
 - **A candidate wins with a majority and a log at least as up to date as the voters'.** Every message carries the term, and stale terms are rejected [D4 E1].
 - **A node ignores a vote request while it has heard from a leader within the minimum election timeout**, so a partitioned or removed node cannot depose a healthy leader [D4 E1; D4 §4].
+- **A node asks before it raises its term (Pre-Vote).** Before a follower starts an election it asks the others whether they would vote for it, without changing any term. It starts the election only if a majority says yes. A node that was cut off then does not raise the term, and when it returns it does not depose a healthy leader [D4 §4]. The spike showed this is not needed for safety. It lowered the number of terms and the slowest recovery [measured: [spike results](../architecture/raft-spike-results.md)].
 - **A leader that cannot reach a majority within a timeout steps down** (SA-06 A6), as etcd does [D3 E3].
 - No separate failure detector is used at first [D4 §5].
 
 ### 4.5 Reads
 
 - **Every node answers queries from its latest applied, complete zone version, without consulting any other node** (R3, A4 of the synthesis).
-- **A node answers with authority only while it holds a freshness lease**: it has heard from a leader of the current term within a lease time. The time after which a leader steps down without a majority, plus the lease time, must be below the minimum election timeout, with a margin for message delay and clock drift. Then a lease expires before another leader can have been elected and committed a newer change. A follower that can reach only a deposed leader stops answering with authority within the lease [inferred: D4 E1, D4 E6 (leases); D3 E3 (step-down)]. This closes SA-06 question Q2 as a candidate rule.
-- **The lease needs bounded clock drift between nodes' own clocks.** It does not need synchronized clocks and it is never used to order changes. If the drift bound is violated, reads may be stale. Writes stay safe, because their safety does not depend on time [D4 E1 (C3: lease reads need bounded drift; safety does not depend on timing); D4 E6 (leases)].
+- **A node answers with authority only while it holds a freshness lease**: it has heard from a leader of the current term within a lease time, and that leader has committed an entry of its own term (see the next point). The time after which a leader steps down without a majority, plus the lease time, must be below the minimum election timeout, with a margin for message delay and clock drift. Then a lease expires before another leader can have been elected and committed a newer change. A follower that can reach only a deposed leader stops answering with authority within the lease [inferred: D4 E1, D4 E6 (leases); D3 E3 (step-down)]. This closes SA-06 question Q2 as a candidate rule.
+- **A leader is ready only after it commits an entry of its own term.** A new leader does not know the true commit index until the no-op entry of its term commits, so before that its heartbeats announce a number that may be behind. Heartbeats therefore carry a `ready` flag. A follower is fresh only if the leader was ready, and a leader serves as fresh only after it is ready. Without this rule the spike found followers that were fresh while an entry from an earlier term had been committed [measured: [spike results](../architecture/raft-spike-results.md)].
+- **The lease needs bounded clock drift between nodes' own clocks, and message delay below the margin.** It does not need synchronized clocks and it is never used to order changes. A follower counts its lease from the time it receives a heartbeat, so a heartbeat delayed for longer than the margin could extend the lease past the safe point. If the drift bound or the delay bound is violated, reads may be stale. Writes stay safe, because their safety does not depend on time [D4 E1 (C3: lease reads need bounded drift; safety does not depend on timing); D4 E6 (leases)].
 - **Freshness against availability is a knob that DS-02 must set.** If a node answered only while its lease is valid, every leader failover would stop reads for about an election time, because leases expire before a new leader exists. To keep answering, DS-02 may add a **stale window** after the lease, as BIND does until EXPIRE [D2 E1; D1]. In the window the node answers with authority from older data and marks the zone stale (R7.1). Beyond a final bound it answers SERVFAIL without AA (SA-06 A5, Q1).
 
 The three regimes of a node, for a zone:
 
 | Regime | Condition | What the node does | Decided in |
 |--------|-----------|--------------------|------------|
-| Fresh | Lease valid | Answers with authority from a version no older than the latest commit, under the drift bound | This ADR |
+| Fresh | Lease valid and the leader ready | Answers with authority from a version no older than the latest commit, under the drift bound | This ADR |
 | Stale | Lease expired, inside the stale window | Candidate behavior: answers with authority and reports the zone as stale | DS-02 |
 | Expired | Beyond the stale window, or not caught up after a restart | Answers SERVFAIL without AA | DS-02 |
 
@@ -164,7 +166,7 @@ These are the expected outcomes under this decision, for the eight scenarios of 
 **Negative and risks**
 
 - **Implementation risk.** A correct Raft-family implementation is hard to get right: commit rules after leader changes, stale reads, and rare events during elections are the usual bugs [D4 §4].
-- **Timing assumptions for reads.** The freshness lease depends on bounded drift. A violation shows up as stale reads and not as lost changes (F7, N6).
+- **Timing assumptions for reads.** The freshness lease depends on bounded drift and on message delay below the margin. A violation shows up as stale reads and not as lost changes (F7, N6).
 - **Reads can stop during failovers** unless DS-02 chooses a stale window. That is the main trade-off it must settle (section 4.5).
 - **Write availability needs a majority.** With one node of three alive, administration is impossible (N2).
 - **In the first delivery** the nodes are Ray actors. An actor that dies loses its memory (measured), so the log, the term and the vote must be on disk and restored by the runtime. The transport between nodes carries our own messages as bytes, and the fault injector wraps the transport port (decision D2 of the component map).
@@ -179,6 +181,8 @@ Before the team commits, build the replication core in the portable core and run
 2. **Liveness.** After the faults stop, a leader is elected and a write commits within a small number of election timeouts, in every run.
 3. **Lease.** In runs with drift inside the assumed bound, no node answers with authority from a version older than the latest commit.
 4. **Effort.** It fits in the time box, proposed as one work package of size L of the work plan. The date is for the team to set.
+
+**Result (2026-11-17).** The criteria were met. In 2000 seeded runs with 3 and 5 nodes and drift of 1% and 2%, no invariant failed, and a write committed on every node after the faults stopped within 2.8 s at most. The spike found the missing `ready` rule of section 4.5, and it showed that the timing rule is on the safe side and not tight. Plan B is not needed. Evidence, limits and how to repeat the runs are in the [spike results](../architecture/raft-spike-results.md).
 
 ### 8.2 Plan B
 
@@ -204,7 +208,7 @@ Option A, the classic DNS primary with asynchronous copies, is not used as plan 
 | ID | Question | Issue |
 |----|----------|-------|
 | Q1 | Default behavior in the stale and expired regimes, and the length of the stale window | DS-02 |
-| Q2 refined | The exact timing constraint between lease, step-down timer and election timeout, with margins for delay and drift. The derivation here is a sketch | DS-02, and the spike |
+| Q2 refined | The exact timing constraint between lease, step-down timer and election timeout, with margins for delay and drift. The derivation here is a sketch. The spike found it safe and not tight, with the settings of DS-02 (section 8.1) | DS-02 |
 | Q3 | History kept for catch-up and the snapshot policy | DS-03 |
 | Q4 | Where the time of the last confirmation is persisted and with which clock. A monotonic clock restarts with the process, so a node may have to be treated as not ready until it hears from a leader after a restart | DS-02, DS-03 |
 | Q5 | Whether a node may override the timers of the zone | DS-02 |
