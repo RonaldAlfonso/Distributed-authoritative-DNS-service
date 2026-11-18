@@ -99,7 +99,7 @@ class ScenarioTest(unittest.TestCase):
 class RestoredStateTest(unittest.TestCase):
     """The node reads its state back (DS-03 6.5) and gives it to Raft, which never reads the disk."""
 
-    LOG = (Entry(1, None), Entry(1, "c1"), Entry(2, None), Entry(2, "c2"))
+    LOG = (Entry(1, None), Entry(1, b'{"c":1}'), Entry(2, None), Entry(2, b'{"c":2}'))
 
     def node(self, restored=Restored()):
         self.applied = []

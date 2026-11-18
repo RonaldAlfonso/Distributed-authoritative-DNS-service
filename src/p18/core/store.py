@@ -1,7 +1,7 @@
 """Store core (C6): the on-disk formats of DS-03 section 6.
 
-This module holds the record framing, the first piece of C6. Segments, snapshots and the
-recovery procedure come next, in the same module.
+This module holds the record framing and the encoding of log entries. Segments,
+snapshots and the recovery procedure come next, in the same module.
 
 Every file of a node except snapshots is a sequence of records [DS-03 6.2]:
 
@@ -12,6 +12,10 @@ Every file of a node except snapshots is a sequence of records [DS-03 6.2]:
 The CRC covers the length, so a damaged length is detected, and a length above
 MAX_PAYLOAD is treated as damage without allocating anything. CRC-32 IEEE is `zlib.crc32`
 in Python and `hash/crc32` in Go.
+
+The payload of a log entry is one JSON object [DS-03 4.4]: the fields of the command,
+which the node writes (`id`, `p`, `at`, `op`), plus the index `i`, the term `t` and the
+kind `k` that the store adds. A no-op entry has only `i`, `t` and `k`.
 """
 import enum
 import re
@@ -20,12 +24,18 @@ import zlib
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from p18.core.canonical import decode_json, encode_json
+from p18.core.raft import Entry
+
 HEADER_SIZE = 8
 MAX_PAYLOAD = 1024 * 1024 + 4 * 1024  # one log entry (1 MiB) plus room for its fields
 
 _HEADER = struct.Struct(">II")
 _LENGTH = struct.Struct(">I")
 _NONZERO = re.compile(rb"[^\x00]")
+
+NOOP, OP = "noop", "op"
+_ENTRY_FIELDS = frozenset(("i", "t", "k"))  # added by the store, so a command cannot use them
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,3 +137,52 @@ def _valid_record_after(data: bytes, start: int) -> bool:
         if _record_at(data, q) is not None:
             return True
         q += 1
+
+
+def encode_entry(index: int, entry: Entry) -> Tuple[Optional[bytes], Optional[StoreError]]:
+    """The payload of the record of a log entry.
+
+    The command must be a canonical JSON object without the fields `i`, `t` and `k`.
+    The node builds it, so an error here is a bug in the node.
+    """
+    if entry.command is None:
+        fields: dict = {"k": NOOP}
+    else:
+        command, error = decode_json(entry.command)
+        if error is not None:
+            return None, StoreError("bad_command", error)
+        if not isinstance(command, dict):
+            return None, StoreError("bad_command", "the command is not a JSON object")
+        clash = sorted(_ENTRY_FIELDS.intersection(command))
+        if clash:
+            return None, StoreError("bad_command", "the command uses the entry fields %s" % ", ".join(clash))
+        fields = dict(command, k=OP)
+    fields.update(i=index, t=entry.term)
+    payload, error = encode_json(fields)
+    if error is not None:
+        return None, StoreError("bad_command", error)
+    return payload, None
+
+
+def decode_entry(payload: bytes) -> Tuple[Optional[Tuple[int, Entry]], Optional[StoreError]]:
+    """The index and the entry in the payload of a record, or why it is not a log entry."""
+    fields, error = decode_json(payload)
+    if error is not None:
+        return None, StoreError("bad_entry", error)
+    if not isinstance(fields, dict):
+        return None, StoreError("bad_entry", "not a JSON object")
+    index, term, kind = fields.pop("i", None), fields.pop("t", None), fields.pop("k", None)
+    if not (_is_int(index) and index >= 1 and _is_int(term) and term >= 1):
+        return None, StoreError("bad_entry", "the index and the term must be integers from 1")
+    if kind == NOOP:
+        if fields:
+            return None, StoreError("bad_entry", "a no-op entry has the fields %s" % ", ".join(sorted(fields)))
+        return (index, Entry(term, None)), None
+    if kind == OP:
+        command, _ = encode_json(fields)  # cannot fail: these fields were read as canonical JSON
+        return (index, Entry(term, command)), None
+    return None, StoreError("bad_entry", "unknown kind %r" % (kind,))
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)  # True is an int in Python

@@ -2,7 +2,10 @@ import struct
 import unittest
 import zlib
 
-from p18.core.store import HEADER_SIZE, MAX_PAYLOAD, Record, Scan, Tail, encode_record, read_records
+from p18.core.canonical import encode_json
+from p18.core.raft import Entry
+from p18.core.store import (HEADER_SIZE, MAX_PAYLOAD, Record, Scan, Tail, decode_entry, encode_entry, encode_record,
+                            read_records)
 
 
 def record(payload):
@@ -133,6 +136,45 @@ class ReadRecordsTest(unittest.TestCase):
         middle = offsets(payloads)[1000]
         scan = read_records(flip(data, middle + HEADER_SIZE + 1))
         self.assertEqual((len(scan.records), scan.end, scan.tail), (1000, middle, Tail.DAMAGED))
+
+
+def payload_of(index, entry):
+    payload, error = encode_entry(index, entry)
+    assert error is None, error
+    return payload
+
+
+class EntryTest(unittest.TestCase):
+    def test_golden_vectors(self):
+        # The store adds i, t and k to the fields of the command, in canonical key order.
+        self.assertEqual(payload_of(5, Entry(2, None)), b'{"i":5,"k":"noop","t":2}')
+        command = b'{"at":1,"id":"x","op":{},"p":"admin"}'
+        self.assertEqual(payload_of(7, Entry(2, command)), b'{"at":1,"i":7,"id":"x","k":"op","op":{},"p":"admin","t":2}')
+
+    def test_round_trip(self):
+        unicode_command, _ = encode_json({"zone": "caf" + chr(0xE9) + ".test.", "ttl": 300})
+        for index, entry in [(1, Entry(1, None)), (2, Entry(1, b'{"c":1}')), (3, Entry(4, b"{}")),
+                             (2 ** 40, Entry(9, unicode_command))]:
+            with self.subTest(index=index):
+                self.assertEqual(decode_entry(payload_of(index, entry)), ((index, entry), None))
+
+    def test_a_command_that_is_not_a_canonical_json_object_is_refused(self):
+        for command in (b"c1", b'{ "c": 1 }', b'{"b":1,"a":2}', b"[1]", b'"text"', b"null", b'{"i":3}',
+                        b'{"k":"noop","t":1}'):
+            with self.subTest(command=command):
+                payload, error = encode_entry(1, Entry(1, command))
+                self.assertIsNone(payload)
+                self.assertEqual(error.code, "bad_command")
+
+    def test_a_payload_that_is_not_a_log_entry_is_refused(self):
+        for payload in (b"", b"not json", b'{"t":1, "i":1,"k":"noop"}', b"[]", b'{"k":"noop","t":1}',
+                        b'{"i":1,"k":"noop"}', b'{"i":0,"k":"noop","t":1}', b'{"i":1,"k":"noop","t":0}',
+                        b'{"i":true,"k":"noop","t":1}', b'{"i":"1","k":"noop","t":1}', b'{"i":1,"t":1}',
+                        b'{"i":1,"k":"other","t":1}', b'{"c":1,"i":1,"k":"noop","t":1}'):
+            with self.subTest(payload=payload):
+                entry, error = decode_entry(payload)
+                self.assertIsNone(entry)
+                self.assertEqual(error.code, "bad_entry")
 
 
 if __name__ == "__main__":

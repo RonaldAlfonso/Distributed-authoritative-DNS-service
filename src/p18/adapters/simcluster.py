@@ -20,6 +20,11 @@ from p18.core.raft import Config, Entry, RaftNode, Restored
 TICK_MS = 10
 
 
+def command(number: int) -> bytes:
+    """The command of the n-th proposal: a canonical JSON object, as the node writes them."""
+    return b'{"c":%d}' % number
+
+
 class MemStorage:
     """In-memory stable storage. It survives a simulated crash, the node object does not.
 
@@ -148,7 +153,7 @@ class Sim:
         if not self.is_up(node_id):
             return None
         self.next_command += 1
-        index, out = self.nodes[node_id].propose(self.local(node_id), f"c{self.next_command}")
+        index, out = self.nodes[node_id].propose(self.local(node_id), command(self.next_command))
         if index is not None:
             self.proposals_accepted += 1
             self._send(node_id, out)
@@ -332,7 +337,7 @@ def run_chaos(seed, n=3, chaos_ms=30000, heal_ms=25000, config=Config(), drift=0
                 leaders = sim.leaders()
                 if leaders:
                     probe["index"] = sim.propose(leaders[0])
-                    probe["command"] = f"c{sim.next_command}"
+                    probe["command"] = command(sim.next_command)
                     probe["sent"] = sim.t
             elif all(sim.nodes[i].last_applied >= probe["index"] for i in sim.ids):
                 entry = sim.applied.get(probe["index"])
