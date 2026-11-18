@@ -1,8 +1,8 @@
 """Store core (C6): the on-disk formats of DS-03 section 6.
 
-This module holds the record framing, the encoding of log entries, and the `Store` that
-keeps the term, the vote and the log of Raft in files. Snapshots, the hint and the rest of
-the recovery procedure come next, in the same module.
+This module holds the record framing, the encoding of log entries and snapshots, and the
+`Store` that keeps the term, the vote, the log and the snapshots in files. The hint and
+the rest of the recovery procedure come next, in the same module.
 
 Every file of a node except snapshots is a sequence of records [DS-03 6.2]:
 
@@ -17,8 +17,19 @@ in Python and `hash/crc32` in Go.
 The payload of a log entry is one JSON object [DS-03 4.4]: the fields of the command,
 which the node writes (`id`, `p`, `at`, `op`), plus the index `i`, the term `t` and the
 kind `k` that the store adds. A no-op entry has only `i`, `t` and `k`.
+
+A snapshot is not a record [DS-03 6.2]:
+
+    magic    8 bytes               "P18SNAP1"
+    length   8 bytes, big-endian   size of the body
+    body     length bytes          canonical JSON
+    digest   32 bytes              SHA-256 of everything before it
+
+The body is the state the node writes (`clock_hi`, the zones and the deduplication table)
+plus the `index` and `term` of the last entry it includes, which the store adds.
 """
 import enum
+import hashlib
 import re
 import struct
 import zlib
@@ -43,6 +54,14 @@ HARDSTATE = "hardstate"
 LOG_DIR = "log/"
 SEGMENT_SIZE = 8 * 1024 * 1024  # a segment that reaches this size is closed [DS-03 6.2]
 _SEGMENT_NAME = re.compile(r"log/([0-9]{20})\.seg")
+
+SNAPSHOT_DIR = "snapshots/"
+SNAPSHOT_MAGIC = b"P18SNAP1"
+SNAPSHOTS_KEPT = 2  # DS-03 6.4
+_SNAPSHOT_LENGTH = struct.Struct(">Q")
+_DIGEST_SIZE = 32
+_SNAPSHOT_NAME = re.compile(r"snapshots/([0-9]{20})\.snap")
+_SNAPSHOT_FIELDS = frozenset(("index", "term"))  # added by the store, so the state cannot use them
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +214,70 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)  # True is an int in Python
 
 
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """The applied state of a node at an index [DS-03 6.4].
+
+    ``state`` is what the node builds, a canonical JSON object with `clock_hi`, the zones
+    and the deduplication table. The store never looks inside it.
+    """
+
+    index: int  # the last entry the state includes
+    term: int  # the term of that entry
+    state: bytes
+
+
+def encode_snapshot(snapshot: Snapshot) -> Tuple[Optional[bytes], Optional[StoreError]]:
+    """The content of a snapshot file. An error here is a bug in the node."""
+    if not (_is_int(snapshot.index) and snapshot.index >= 1 and _is_int(snapshot.term) and snapshot.term >= 1):
+        return None, StoreError("bad_state", "the index and the term must be integers from 1")
+    state, error = decode_json(snapshot.state)
+    if error is not None:
+        return None, StoreError("bad_state", error)
+    if not isinstance(state, dict):
+        return None, StoreError("bad_state", "the state is not a JSON object")
+    clash = sorted(_SNAPSHOT_FIELDS.intersection(state))
+    if clash:
+        return None, StoreError("bad_state", "the state uses the snapshot fields %s" % ", ".join(clash))
+    body, error = encode_json(dict(state, index=snapshot.index, term=snapshot.term))
+    if error is not None:
+        return None, StoreError("bad_state", error)
+    data = SNAPSHOT_MAGIC + _SNAPSHOT_LENGTH.pack(len(body)) + body
+    return data + hashlib.sha256(data).digest(), None
+
+
+def decode_snapshot(data: bytes) -> Tuple[Optional[Snapshot], Optional[StoreError]]:
+    """The snapshot in the content of a file, or why it is damaged."""
+    start = len(SNAPSHOT_MAGIC) + _SNAPSHOT_LENGTH.size
+    if len(data) < start + _DIGEST_SIZE or not data.startswith(SNAPSHOT_MAGIC):
+        return None, StoreError("bad_snapshot", "not a snapshot")
+    (length,) = _SNAPSHOT_LENGTH.unpack_from(data, len(SNAPSHOT_MAGIC))
+    if length != len(data) - start - _DIGEST_SIZE:
+        return None, StoreError("bad_snapshot", "the length does not match the size of the file")
+    if hashlib.sha256(data[:-_DIGEST_SIZE]).digest() != data[-_DIGEST_SIZE:]:
+        return None, StoreError("bad_snapshot", "the SHA-256 does not match")
+    body, error = decode_json(data[start:-_DIGEST_SIZE])
+    if error is not None:
+        return None, StoreError("bad_snapshot", error)
+    if not isinstance(body, dict):
+        return None, StoreError("bad_snapshot", "the body is not a JSON object")
+    index, term = body.pop("index", None), body.pop("term", None)
+    if not (_is_int(index) and index >= 1 and _is_int(term) and term >= 1):
+        return None, StoreError("bad_snapshot", "the index and the term must be integers from 1")
+    state, _ = encode_json(body)  # cannot fail: these fields were read as canonical JSON
+    return Snapshot(index, term, state), None
+
+
+def snapshot_path(index: int) -> str:
+    return "%s%020d.snap" % (SNAPSHOT_DIR, index)
+
+
+def snapshot_indexes(files: FileStore) -> List[int]:
+    """The indexes of the snapshot files, in order. Other names, such as `.tmp` files, are left out."""
+    matches = (_SNAPSHOT_NAME.fullmatch(path) for path in files.list(SNAPSHOT_DIR))
+    return sorted(int(match.group(1)) for match in matches if match is not None)
+
+
 def segment_path(first: int) -> str:
     """The file of the segment whose first entry is `first`. The fixed width keeps names in index order."""
     return "%s%020d.seg" % (LOG_DIR, first)
@@ -288,6 +371,23 @@ class Store:
         if pending is not None:
             self._files.flush(pending.path)  # one flush for the whole batch
 
+    def save_snapshot(self, snapshot: Snapshot) -> None:
+        """Write a snapshot, then delete the older ones beyond the latest SNAPSHOTS_KEPT.
+
+        `replace` writes a `.tmp` file, flushes it, renames it and flushes the directory, so
+        a crash leaves the old snapshot or the new one, never half of one. The older files
+        are deleted only after that [DS-03 6.3].
+        """
+        data = _or_raise(*encode_snapshot(snapshot))
+        existing = snapshot_indexes(self._files)
+        if existing and snapshot.index < existing[-1]:
+            raise ValueError("snapshot at %d is older than the one at %d" % (snapshot.index, existing[-1]))
+        self._files.replace(snapshot_path(snapshot.index), data)
+        kept = sorted(set(existing) | {snapshot.index})[-SNAPSHOTS_KEPT:]
+        for index in existing:
+            if index not in kept:
+                self._files.remove(snapshot_path(index))
+
     def _cut(self, from_index: int) -> Optional[_Segment]:
         """Drop the entries from `from_index` on. Returns the segment that was truncated, if any."""
         while self._segments and self._segments[-1].first >= from_index:
@@ -303,12 +403,15 @@ class Store:
 
 
 def _framed(payload: Optional[bytes], error: object) -> bytes:
-    """The record of a payload the store built. An error here is a bug in the caller."""
-    if error is None:
-        data, error = encode_record(payload)
-        if error is None:
-            return data
-    raise ValueError(str(error))
+    """The record of a payload the store built."""
+    return _or_raise(*encode_record(_or_raise(payload, error)))
+
+
+def _or_raise(value: Optional[bytes], error: object) -> bytes:
+    """The value of an encoding the caller asked for. An error here is a bug in the caller."""
+    if error is not None or value is None:
+        raise ValueError(str(error))
+    return value
 
 
 def _read_hardstate(data: Optional[bytes], has_log: bool

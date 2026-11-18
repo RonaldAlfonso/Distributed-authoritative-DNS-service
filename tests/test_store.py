@@ -1,3 +1,4 @@
+import hashlib
 import random
 import struct
 import unittest
@@ -6,8 +7,9 @@ import zlib
 from p18.adapters.storage_mem import MemFileStore
 from p18.core.canonical import encode_json
 from p18.core.raft import Entry, Restored
-from p18.core.store import (HEADER_SIZE, MAX_PAYLOAD, Record, Scan, Store, Tail, decode_entry, encode_entry,
-                            encode_record, read_records, segment_path)
+from p18.core.store import (HEADER_SIZE, MAX_PAYLOAD, Record, Scan, Snapshot, Store, Tail, decode_entry,
+                            decode_snapshot, encode_entry, encode_record, encode_snapshot, read_records, segment_path,
+                            snapshot_indexes, snapshot_path)
 
 
 def record(payload):
@@ -450,6 +452,108 @@ class OpenTest(unittest.TestCase):
         before = files_of(self.files)
         self.assertEqual(open_error(self.files), "damaged_hardstate")
         self.assertEqual(files_of(self.files), before)
+
+
+def snapshot_bytes(snapshot):
+    data, error = encode_snapshot(snapshot)
+    assert error is None, error
+    return data
+
+
+def envelope(body, extra_length=0):
+    """A snapshot file around any body, with a good digest."""
+    data = b"P18SNAP1" + struct.pack(">Q", len(body) + extra_length) + body
+    return data + hashlib.sha256(data).digest()
+
+
+class SnapshotFormatTest(unittest.TestCase):
+    def test_golden_vector(self):
+        # Fixed bytes so that the Go version can check it writes the same snapshots.
+        expected = (bytes.fromhex("503138534e4150310000000000000021") + b'{"clock_hi":7,"index":5,"term":2}'
+                    + bytes.fromhex("87ce1f0deff3bcf5192d889545998b257521def0ff71750217860bf5df600d99"))
+        self.assertEqual(snapshot_bytes(Snapshot(5, 2, b'{"clock_hi":7}')), expected)
+        self.assertEqual(envelope(b'{"clock_hi":7,"index":5,"term":2}'), expected)
+
+    def test_round_trip(self):
+        zones, _ = encode_json({"zones": {"caf" + chr(0xE9) + ".test.": {"version": 3}}, "clock_hi": 12})
+        for snapshot in (Snapshot(1, 1, b"{}"), Snapshot(5, 2, b'{"clock_hi":7}'), Snapshot(2 ** 40, 9, zones)):
+            with self.subTest(snapshot=snapshot):
+                self.assertEqual(decode_snapshot(snapshot_bytes(snapshot)), (snapshot, None))
+
+    def test_a_state_that_is_not_a_canonical_json_object_is_refused(self):
+        for snapshot in (Snapshot(1, 1, b"state"), Snapshot(1, 1, b"{ }"), Snapshot(1, 1, b"[]"),
+                         Snapshot(1, 1, b'{"index":3}'), Snapshot(1, 1, b'{"term":3}'), Snapshot(0, 1, b"{}"),
+                         Snapshot(1, 0, b"{}"), Snapshot(True, 1, b"{}")):
+            with self.subTest(snapshot=snapshot):
+                data, error = encode_snapshot(snapshot)
+                self.assertIsNone(data)
+                self.assertEqual(error.code, "bad_state")
+
+    def test_damage_is_found(self):
+        good = snapshot_bytes(Snapshot(5, 2, b'{"clock_hi":7}'))
+        for data in (b"", good[:20], good[:-1], good + b"\x00", b"P18SNAP2" + good[8:], flip(good, 15),
+                     flip(good, 20), flip(good, len(good) - 1), envelope(b'{"index":5, "term":2}'), envelope(b"[]"),
+                     envelope(b'{"index":5}'), envelope(b'{"index":0,"term":2}'),
+                     envelope(b'{"index":5,"term":2}', extra_length=1)):
+            with self.subTest(data=data):
+                snapshot, error = decode_snapshot(data)
+                self.assertIsNone(snapshot)
+                self.assertEqual(error.code, "bad_snapshot")
+
+
+class SaveSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        self.files = MemFileStore()
+        self.store, _ = open_store(self.files)
+
+    def saved(self):
+        return {index: decode_snapshot(self.files.read(snapshot_path(index)))[0]
+                for index in snapshot_indexes(self.files)}
+
+    def test_a_snapshot_is_written_and_read_back(self):
+        snapshot = Snapshot(5, 2, b'{"clock_hi":7}')
+        self.store.save_snapshot(snapshot)
+        self.assertEqual(self.files.list("snapshots/"), ["snapshots/00000000000000000005.snap"])
+        self.assertEqual(self.saved(), {5: snapshot})
+
+    def test_only_the_latest_two_are_kept(self):
+        for index in (3, 5, 9):
+            self.store.save_snapshot(Snapshot(index, 1, b"{}"))
+        self.assertEqual(snapshot_indexes(self.files), [5, 9])
+
+    def test_the_older_ones_are_deleted_after_the_new_one_is_written(self):
+        recorder = Recorder(MemFileStore())
+        store, _ = open_store(recorder)
+        store.save_snapshot(Snapshot(3, 1, b"{}"))
+        store.save_snapshot(Snapshot(5, 1, b"{}"))
+        recorder.calls.clear()
+        store.save_snapshot(Snapshot(9, 1, b"{}"))
+        self.assertEqual(recorder.calls, [("replace", snapshot_path(9)), ("remove", snapshot_path(3))])
+
+    def test_a_snapshot_survives_a_crash(self):
+        self.store.save_snapshot(Snapshot(5, 2, b'{"clock_hi":7}'))
+        self.files.crash()
+        self.assertEqual(self.saved(), {5: Snapshot(5, 2, b'{"clock_hi":7}')})
+
+    def test_a_snapshot_at_the_same_index_replaces_it(self):
+        # Two snapshots of one index are equal, because applying is deterministic (DS-03 6.4).
+        self.store.save_snapshot(Snapshot(5, 2, b'{"clock_hi":7}'))
+        self.store.save_snapshot(Snapshot(5, 2, b'{"clock_hi":7}'))
+        self.assertEqual(snapshot_indexes(self.files), [5])
+
+    def test_an_older_snapshot_or_a_bad_state_changes_nothing(self):
+        self.store.save_snapshot(Snapshot(9, 1, b"{}"))
+        before = files_of(self.files)
+        for snapshot in (Snapshot(5, 1, b"{}"), Snapshot(10, 1, b"not json")):
+            with self.subTest(snapshot=snapshot), self.assertRaises(ValueError):
+                self.store.save_snapshot(snapshot)
+        self.assertEqual(files_of(self.files), before)
+
+    def test_a_tmp_file_is_not_a_snapshot(self):
+        self.files.append("snapshots/00000000000000000009.snap.tmp", b"half a snapshot")
+        for index in (3, 5):
+            self.store.save_snapshot(Snapshot(index, 1, b"{}"))
+        self.assertEqual(snapshot_indexes(self.files), [3, 5])
 
 
 if __name__ == "__main__":
