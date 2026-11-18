@@ -56,29 +56,62 @@ class Dns33HalfOpenTcp(unittest.TestCase):
 
 
 class Dns34ReplySource(unittest.TestCase):
-    def ask_second_address(self, bind_host):
-        frontend = DnsFrontend(bind_host, 0, make_view)
+    def ask_address(self, bind_host, destination, queries=1, **options):
+        frontend = DnsFrontend(bind_host, 0, make_view, **options)
         frontend.start()
         self.addCleanup(frontend.stop)
-        port = frontend.address[1]
+        sources = []
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(2.0)
-            sock.sendto(query("www.example.com."), ("127.0.0.2", port))
-            _, source = sock.recvfrom(4096)
-        return source, ("127.0.0.2", port)
+            for i in range(queries):
+                sock.sendto(query("www.example.com.", msg_id=i), (destination, frontend.address[1]))
+            for _ in range(queries):
+                _, source = sock.recvfrom(4096)
+                sources.append(source)
+        return frontend, sources, (destination, frontend.address[1])
 
     def test_a_node_bound_to_one_address_replies_from_it(self):
-        source, expected = self.ask_second_address("127.0.0.2")
-        self.assertEqual(source, expected)
+        _, sources, expected = self.ask_address("127.0.0.2", "127.0.0.2")
+        self.assertEqual(sources, [expected])
 
-    @unittest.expectedFailure
     def test_a_node_bound_to_every_address_replies_from_the_queried_one(self):
-        """Known gap of the frontend (R3.11): the kernel picks the source address of a wildcard socket.
+        for destination in ("127.0.0.1", "127.0.0.2", "127.5.5.5"):
+            with self.subTest(destination):
+                frontend, sources, expected = self.ask_address("0.0.0.0", destination)
+                self.assertTrue(frontend.pktinfo)
+                self.assertEqual(sources, [expected])
 
-        Closing it needs IP_PKTINFO on the receive and send paths. Remove this marker when that is done.
-        """
-        source, expected = self.ask_second_address("0.0.0.0")
-        self.assertEqual(source, expected)
+    def test_the_refused_of_a_full_queue_also_leaves_from_the_queried_address(self):
+        gate = threading.Event()
+        frontend = DnsFrontend("0.0.0.0", 0, lambda: gate.wait(5) and make_view(), udp_workers=1, queue_size=1)
+        frontend.start()
+        self.addCleanup(frontend.stop)
+        self.addCleanup(gate.set)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2.0)
+            for i in range(6):
+                sock.sendto(query("www.example.com.", msg_id=i), ("127.0.0.2", frontend.address[1]))
+            refused = []
+            for _ in range(3):
+                data, source = sock.recvfrom(4096)
+                refused.append((decode_message(data)[0].header.rcode, source))
+        self.assertTrue(all(code == RCODE_REFUSED and source == ("127.0.0.2", frontend.address[1]) for code, source in refused), refused)
+
+    @unittest.skipUnless(socket.has_ipv6, "no IPv6")
+    def test_an_ipv6_node_bound_to_every_address_answers(self):
+        try:
+            frontend = DnsFrontend("::", 0, make_view)
+            frontend.start()
+        except OSError:
+            self.skipTest("IPv6 is not usable here")
+        self.addCleanup(frontend.stop)
+        self.assertTrue(frontend.pktinfo)
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2.0)
+            sock.sendto(query("www.example.com."), ("::1", frontend.address[1]))
+            data, source = sock.recvfrom(4096)
+        self.assertEqual(decode_message(data)[0].header.rcode, RCODE_NOERROR)
+        self.assertEqual(source[:2], ("::1", frontend.address[1]))
 
 
 FLOODER = """
