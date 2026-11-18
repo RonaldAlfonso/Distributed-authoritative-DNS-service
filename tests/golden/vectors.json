@@ -1,0 +1,922 @@
+{
+ "zone": "example.test.zone",
+ "vectors": [
+  {
+   "id": "DNS-01",
+   "behavior": "B1 B4 B5",
+   "description": "A of a name with two A records",
+   "transport": "udp",
+   "query": "10010000000100000000000003777777076578616d706c6504746573740000010001",
+   "response": "10018400000100020000000003777777076578616d706c6504746573740000010001c00c000100010000012c0004c000020ac00c000100010000012c0004c000020b",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     2,
+     0,
+     0
+    ],
+    "answer": [
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "www.example.test",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-02",
+   "behavior": "R2",
+   "description": "AAAA",
+   "transport": "udp",
+   "query": "100200000001000000000000027636076578616d706c65047465737400001c0001",
+   "response": "100284000001000100000000027636076578616d706c65047465737400001c0001c00c001c00010000012c001020010db8000000000000000000000006",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     0
+    ],
+    "answer": [
+     "v6.example.test. 300 IN AAAA 2001:db8::6"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "v6.example.test",
+    "type": "AAAA",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-03",
+   "behavior": "R2",
+   "description": "MX with the addresses of the exchange in additional",
+   "transport": "udp",
+   "query": "100300000001000000000000076578616d706c65047465737400000f0001",
+   "response": "100384000001000100000002076578616d706c65047465737400000f0001c00c000f00010000012c0009000a046d61696cc00cc02c000100010000012c0004c0000219c02c001c00010000012c001020010db8000000000000000000000025",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     2
+    ],
+    "answer": [
+     "example.test. 300 IN MX 10 mail.example.test."
+    ],
+    "authority": [],
+    "additional": [
+     "mail.example.test. 300 IN A 192.0.2.25",
+     "mail.example.test. 300 IN AAAA 2001:db8::25"
+    ]
+   },
+   "dig": {
+    "name": "example.test",
+    "type": "MX",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-04",
+   "behavior": "R2",
+   "description": "NS with the addresses of the servers in additional",
+   "transport": "udp",
+   "query": "100400000001000000000000076578616d706c6504746573740000020001",
+   "response": "100484000001000200000003076578616d706c6504746573740000020001c00c000200010000012c0006036e7331c00cc00c000200010000012c0006036e7332c00cc02a000100010000012c0004c0000201c03c000100010000012c0004c0000202c03c001c00010000012c001020010db8000000000000000000000002",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     2,
+     0,
+     3
+    ],
+    "answer": [
+     "example.test. 300 IN NS ns1.example.test.",
+     "example.test. 300 IN NS ns2.example.test."
+    ],
+    "authority": [],
+    "additional": [
+     "ns1.example.test. 300 IN A 192.0.2.1",
+     "ns2.example.test. 300 IN A 192.0.2.2",
+     "ns2.example.test. 300 IN AAAA 2001:db8::2"
+    ]
+   },
+   "dig": {
+    "name": "example.test",
+    "type": "NS",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-05",
+   "behavior": "R2",
+   "description": "TXT",
+   "transport": "udp",
+   "query": "100500000001000000000000076578616d706c6504746573740000100001",
+   "response": "100584000001000100000000076578616d706c6504746573740000100001c00c001000010000012c000c0b763d73706631202d616c6c",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     0
+    ],
+    "answer": [
+     "example.test. 300 IN TXT \"v=spf1 -all\""
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "example.test",
+    "type": "TXT",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-06",
+   "behavior": "R2",
+   "description": "SOA with every field exact",
+   "transport": "udp",
+   "query": "100600000001000000000000076578616d706c6504746573740000060001",
+   "response": "100684000001000100000000076578616d706c6504746573740000060001c00c000600010000012c0027036e7331c00c0a686f73746d6173746572c00c78a57e5500001c2000000e100012750000000078",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     0
+    ],
+    "answer": [
+     "example.test. 300 IN SOA ns1.example.test. hostmaster.example.test. 2024111701 7200 3600 1209600 120"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "example.test",
+    "type": "SOA",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-07",
+   "behavior": "B11",
+   "description": "CNAME query on a CNAME name returns the CNAME only",
+   "transport": "udp",
+   "query": "10070000000100000000000005616c696173076578616d706c6504746573740000050001",
+   "response": "10078400000100010000000005616c696173076578616d706c6504746573740000050001c00c000500010000012c000603777777c012",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     0
+    ],
+    "answer": [
+     "alias.example.test. 300 IN CNAME www.example.test."
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "alias.example.test",
+    "type": "CNAME",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-08",
+   "behavior": "B11",
+   "description": "A query on a CNAME to an A name in the zone: the CNAME, then the A records",
+   "transport": "udp",
+   "query": "10080000000100000000000005616c696173076578616d706c6504746573740000010001",
+   "response": "10088400000100030000000005616c696173076578616d706c6504746573740000010001c00c000500010000012c000603777777c012c030000100010000012c0004c000020ac030000100010000012c0004c000020b",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     3,
+     0,
+     0
+    ],
+    "answer": [
+     "alias.example.test. 300 IN CNAME www.example.test.",
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "alias.example.test",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-09",
+   "behavior": "B11",
+   "description": "A chain of three CNAMEs",
+   "transport": "udp",
+   "query": "10090000000100000000000006636861696e31076578616d706c6504746573740000010001",
+   "response": "10098400000100050000000006636861696e31076578616d706c6504746573740000010001c00c000500010000012c000906636861696e32c013c031000500010000012c000906636861696e33c013c046000500010000012c000603777777c013c05b000100010000012c0004c000020ac05b000100010000012c0004c000020b",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     5,
+     0,
+     0
+    ],
+    "answer": [
+     "chain1.example.test. 300 IN CNAME chain2.example.test.",
+     "chain2.example.test. 300 IN CNAME chain3.example.test.",
+     "chain3.example.test. 300 IN CNAME www.example.test.",
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "chain1.example.test",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-10",
+   "behavior": "B11 [proposal]",
+   "description": "Two CNAMEs that point to each other: SERVFAIL, no hang",
+   "transport": "udp",
+   "query": "100a00000001000000000000056c6f6f7031076578616d706c6504746573740000010001",
+   "response": "100a80020001000000000000056c6f6f7031076578616d706c6504746573740000010001",
+   "expect": {
+    "rcode": "SERVFAIL",
+    "flags": "qr",
+    "counts": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "loop1.example.test",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-11",
+   "behavior": "B7 B8",
+   "description": "NODATA: SOA in authority with TTL = min(SOA TTL, MINIMUM)",
+   "transport": "udp",
+   "query": "100b00000001000000000000076f6e6c79747874076578616d706c6504746573740000010001",
+   "response": "100b84000001000000010000076f6e6c79747874076578616d706c6504746573740000010001c01400060001000000780027036e7331c0140a686f73746d6173746572c01478a57e5500001c2000000e100012750000000078",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     0,
+     1,
+     0
+    ],
+    "answer": [],
+    "authority": [
+     "example.test. 120 IN SOA ns1.example.test. hostmaster.example.test. 2024111701 7200 3600 1209600 120"
+    ],
+    "additional": []
+   },
+   "dig": {
+    "name": "onlytxt.example.test",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-12",
+   "behavior": "B6 B8",
+   "description": "NXDOMAIN with the SOA in authority",
+   "transport": "udp",
+   "query": "100c00000001000000000000046e6f7065076578616d706c6504746573740000010001",
+   "response": "100c84030001000000010000046e6f7065076578616d706c6504746573740000010001c01100060001000000780027036e7331c0110a686f73746d6173746572c01178a57e5500001c2000000e100012750000000078",
+   "expect": {
+    "rcode": "NXDOMAIN",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     0,
+     1,
+     0
+    ],
+    "answer": [],
+    "authority": [
+     "example.test. 120 IN SOA ns1.example.test. hostmaster.example.test. 2024111701 7200 3600 1209600 120"
+    ],
+    "additional": []
+   },
+   "dig": {
+    "name": "nope.example.test",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-13",
+   "behavior": "B18 R3.6",
+   "description": "Mixed-case query name: same answer; the question keeps the query case, the answer keeps the stored case",
+   "transport": "udp",
+   "query": "100d0000000100000000000003577757074578416d506c4504546553740000010001",
+   "response": "100d8400000100020000000003577757074578416d506c450454655374000001000103777777076578616d706c65047465737400000100010000012c0004c000020ac022000100010000012c0004c000020b",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     2,
+     0,
+     0
+    ],
+    "answer": [
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "WwW.ExAmPlE.TeSt",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-14",
+   "behavior": "B3 R3.3",
+   "description": "A name outside every zone: REFUSED, no AA",
+   "transport": "udp",
+   "query": "100e0000000100000000000003777777056f7468657204746573740000010001",
+   "response": "100e8005000100000000000003777777056f7468657204746573740000010001",
+   "expect": {
+    "rcode": "REFUSED",
+    "flags": "qr",
+    "counts": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "www.other.test",
+    "type": "A",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-15",
+   "behavior": "B2",
+   "description": "RD set: copied, RA clear, no recursion",
+   "transport": "udp",
+   "query": "100f0100000100000000000003777777076578616d706c6504746573740000010001",
+   "response": "100f8500000100020000000003777777076578616d706c6504746573740000010001c00c000100010000012c0004c000020ac00c000100010000012c0004c000020b",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     2,
+     0,
+     0
+    ],
+    "answer": [
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "www.example.test",
+    "type": "A",
+    "args": [
+     "+noedns",
+     "+recurse"
+    ]
+   }
+  },
+  {
+   "id": "DNS-16",
+   "behavior": "B1 R3.13",
+   "description": "ANY on a name with several types",
+   "transport": "udp",
+   "query": "101000000001000000000000056d756c7469076578616d706c6504746573740000ff0001",
+   "response": "101084000001000300000002056d756c7469076578616d706c6504746573740000ff0001c00c000100010000012c0004c0000232c00c000f00010000012c00090005046d61696cc012c00c001000010000012c000e056d756c746907737472696e6773c042000100010000012c0004c0000219c042001c00010000012c001020010db8000000000000000000000025",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     3,
+     0,
+     2
+    ],
+    "answer": [
+     "multi.example.test. 300 IN A 192.0.2.50",
+     "multi.example.test. 300 IN MX 5 mail.example.test.",
+     "multi.example.test. 300 IN TXT \"multi\" \"strings\""
+    ],
+    "authority": [],
+    "additional": [
+     "mail.example.test. 300 IN A 192.0.2.25",
+     "mail.example.test. 300 IN AAAA 2001:db8::25"
+    ]
+   },
+   "dig": {
+    "name": "multi.example.test",
+    "type": "ANY",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-20a",
+   "behavior": "R3.9",
+   "description": "Opcode UPDATE",
+   "transport": "udp",
+   "query": "10112800000100000000000003777777076578616d706c6504746573740000010001",
+   "response": "1011a804000100000000000003777777076578616d706c6504746573740000010001",
+   "expect": {
+    "rcode": "NOTIMP",
+    "flags": "qr",
+    "counts": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-20b",
+   "behavior": "R3.9",
+   "description": "Opcode NOTIFY",
+   "transport": "udp",
+   "query": "10122000000100000000000003777777076578616d706c6504746573740000010001",
+   "response": "1012a004000100000000000003777777076578616d706c6504746573740000010001",
+   "expect": {
+    "rcode": "NOTIMP",
+    "flags": "qr",
+    "counts": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-21a",
+   "behavior": "R3.10",
+   "description": "A 5-byte datagram gets no answer",
+   "transport": "udp",
+   "query": "0102030405",
+   "response": null,
+   "expect": {
+    "rcode": null,
+    "flags": "",
+    "counts": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-21b",
+   "behavior": "R3.10",
+   "description": "A header that announces 500 questions",
+   "transport": "udp",
+   "query": "1013000001f4000000000000",
+   "response": "101380010000000000000000",
+   "expect": {
+    "rcode": "FORMERR",
+    "flags": "qr",
+    "counts": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-21c",
+   "behavior": "R3.10",
+   "description": "A name that is a compression pointer to itself",
+   "transport": "udp",
+   "query": "101400000001000000000000c00c00010001",
+   "response": "101480010000000000000000",
+   "expect": {
+    "rcode": "FORMERR",
+    "flags": "qr",
+    "counts": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-22",
+   "behavior": "R3.3",
+   "description": "CH class",
+   "transport": "udp",
+   "query": "10150000000100000000000003777777076578616d706c6504746573740000010003",
+   "response": "10158005000100000000000003777777076578616d706c6504746573740000010003",
+   "expect": {
+    "rcode": "REFUSED",
+    "flags": "qr",
+    "counts": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-23",
+   "behavior": "R3.7 R3.8",
+   "description": "What dig sends by default: RD, AD and an OPT record",
+   "transport": "udp",
+   "query": "10160120000100000000000103777777076578616d706c650474657374000001000100002904d0000000000000",
+   "response": "10168500000100020000000103777777076578616d706c6504746573740000010001c00c000100010000012c0004c000020ac00c000100010000012c0004c000020b00002904d0000000000000",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     2,
+     0,
+     1
+    ],
+    "answer": [
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "www.example.test",
+    "type": "A",
+    "args": [
+     "+recurse"
+    ]
+   }
+  },
+  {
+   "id": "DNS-24a",
+   "behavior": "R3.7",
+   "description": "OPT version 1 gets BADVERS",
+   "transport": "udp",
+   "query": "10170000000100000000000103777777076578616d706c650474657374000001000100002904d0000100000000",
+   "response": "10178000000100000000000103777777076578616d706c650474657374000001000100002904d0010000000000",
+   "expect": {
+    "rcode": "BADVERS",
+    "flags": "qr",
+    "counts": [
+     1,
+     0,
+     0,
+     1
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-24b",
+   "behavior": "R3.7",
+   "description": "Two OPT records get FORMERR, with the question echoed and no OPT",
+   "transport": "udp",
+   "query": "10180000000100000000000203777777076578616d706c650474657374000001000100002904d000000000000000002904d0000000000000",
+   "response": "10188001000100000000000003777777076578616d706c6504746573740000010001",
+   "expect": {
+    "rcode": "FORMERR",
+    "flags": "qr",
+    "counts": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-25",
+   "behavior": "R3.7",
+   "description": "A requested payload of 100 counts as 512: the 900-octet TXT is truncated",
+   "transport": "udp",
+   "query": "10190000000100000000000103626967076578616d706c65047465737400001000010000290064000000000000",
+   "response": "10198600000100000000000103626967076578616d706c650474657374000010000100002904d0000000000000",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa tc",
+    "counts": [
+     1,
+     0,
+     0,
+     1
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": null
+  },
+  {
+   "id": "DNS-30a",
+   "behavior": "B14 B15",
+   "description": "A TXT set of 900 octets over UDP without EDNS: TC",
+   "transport": "udp",
+   "query": "101a0000000100000000000003626967076578616d706c6504746573740000100001",
+   "response": "101a8600000100000000000003626967076578616d706c6504746573740000100001",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa tc",
+    "counts": [
+     1,
+     0,
+     0,
+     0
+    ],
+    "answer": [],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "big.example.test",
+    "type": "TXT",
+    "args": [
+     "+noedns",
+     "+ignore"
+    ]
+   }
+  },
+  {
+   "id": "DNS-30b",
+   "behavior": "B14 B16",
+   "description": "The same query over TCP returns the whole set",
+   "transport": "tcp",
+   "query": "101b0000000100000000000003626967076578616d706c6504746573740000100001",
+   "response": "101b8400000100010000000003626967076578616d706c6504746573740000100001c00c001000010000012c0388e1616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161e1626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262e1636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363e1646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     0
+    ],
+    "answer": [
+     "big.example.test. 300 IN TXT \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\" \"ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\""
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "big.example.test",
+    "type": "TXT",
+    "args": [
+     "+noedns",
+     "+tcp"
+    ]
+   }
+  },
+  {
+   "id": "DNS-31a",
+   "behavior": "B15",
+   "description": "The answer fits but the additional data does not: TC clear, additional left out",
+   "transport": "udp",
+   "query": "101c00000001000000000000056269676d78076578616d706c65047465737400000f0001",
+   "response": "101c84000001000100000000056269676d78076578616d706c65047465737400000f0001c00c000f00010000012c000f000a0a6269676d782d686f7374c012",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     0
+    ],
+    "answer": [
+     "bigmx.example.test. 300 IN MX 10 bigmx-host.example.test."
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "bigmx.example.test",
+    "type": "MX",
+    "args": [
+     "+noedns"
+    ]
+   }
+  },
+  {
+   "id": "DNS-31b",
+   "behavior": "B15 B16",
+   "description": "Over TCP the additional data is all there",
+   "transport": "tcp",
+   "query": "101d00000001000000000000056269676d78076578616d706c65047465737400000f0001",
+   "response": "101d84000001000100000023056269676d78076578616d706c65047465737400000f0001c00c000f00010000012c000f000a0a6269676d782d686f7374c012c032000100010000012c00040a070001c032000100010000012c00040a070002c032000100010000012c00040a070003c032000100010000012c00040a070004c032000100010000012c00040a070005c032000100010000012c00040a070006c032000100010000012c00040a070007c032000100010000012c00040a070008c032000100010000012c00040a070009c032000100010000012c00040a07000ac032000100010000012c00040a07000bc032000100010000012c00040a07000cc032000100010000012c00040a07000dc032000100010000012c00040a07000ec032000100010000012c00040a07000fc032000100010000012c00040a070010c032000100010000012c00040a070011c032000100010000012c00040a070012c032000100010000012c00040a070013c032000100010000012c00040a070014c032000100010000012c00040a070015c032000100010000012c00040a070016c032000100010000012c00040a070017c032000100010000012c00040a070018c032000100010000012c00040a070019c032000100010000012c00040a07001ac032000100010000012c00040a07001bc032000100010000012c00040a07001cc032000100010000012c00040a07001dc032000100010000012c00040a07001ec032000100010000012c00040a07001fc032000100010000012c00040a070020c032000100010000012c00040a070021c032000100010000012c00040a070022c032000100010000012c00040a070023",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     1,
+     0,
+     35
+    ],
+    "answer": [
+     "bigmx.example.test. 300 IN MX 10 bigmx-host.example.test."
+    ],
+    "authority": [],
+    "additional": [
+     "bigmx-host.example.test. 300 IN A 10.7.0.1",
+     "bigmx-host.example.test. 300 IN A 10.7.0.2",
+     "bigmx-host.example.test. 300 IN A 10.7.0.3",
+     "bigmx-host.example.test. 300 IN A 10.7.0.4",
+     "bigmx-host.example.test. 300 IN A 10.7.0.5",
+     "bigmx-host.example.test. 300 IN A 10.7.0.6",
+     "bigmx-host.example.test. 300 IN A 10.7.0.7",
+     "bigmx-host.example.test. 300 IN A 10.7.0.8",
+     "bigmx-host.example.test. 300 IN A 10.7.0.9",
+     "bigmx-host.example.test. 300 IN A 10.7.0.10",
+     "bigmx-host.example.test. 300 IN A 10.7.0.11",
+     "bigmx-host.example.test. 300 IN A 10.7.0.12",
+     "bigmx-host.example.test. 300 IN A 10.7.0.13",
+     "bigmx-host.example.test. 300 IN A 10.7.0.14",
+     "bigmx-host.example.test. 300 IN A 10.7.0.15",
+     "bigmx-host.example.test. 300 IN A 10.7.0.16",
+     "bigmx-host.example.test. 300 IN A 10.7.0.17",
+     "bigmx-host.example.test. 300 IN A 10.7.0.18",
+     "bigmx-host.example.test. 300 IN A 10.7.0.19",
+     "bigmx-host.example.test. 300 IN A 10.7.0.20",
+     "bigmx-host.example.test. 300 IN A 10.7.0.21",
+     "bigmx-host.example.test. 300 IN A 10.7.0.22",
+     "bigmx-host.example.test. 300 IN A 10.7.0.23",
+     "bigmx-host.example.test. 300 IN A 10.7.0.24",
+     "bigmx-host.example.test. 300 IN A 10.7.0.25",
+     "bigmx-host.example.test. 300 IN A 10.7.0.26",
+     "bigmx-host.example.test. 300 IN A 10.7.0.27",
+     "bigmx-host.example.test. 300 IN A 10.7.0.28",
+     "bigmx-host.example.test. 300 IN A 10.7.0.29",
+     "bigmx-host.example.test. 300 IN A 10.7.0.30",
+     "bigmx-host.example.test. 300 IN A 10.7.0.31",
+     "bigmx-host.example.test. 300 IN A 10.7.0.32",
+     "bigmx-host.example.test. 300 IN A 10.7.0.33",
+     "bigmx-host.example.test. 300 IN A 10.7.0.34",
+     "bigmx-host.example.test. 300 IN A 10.7.0.35"
+    ]
+   },
+   "dig": {
+    "name": "bigmx.example.test",
+    "type": "MX",
+    "args": [
+     "+noedns",
+     "+tcp"
+    ]
+   }
+  },
+  {
+   "id": "DNS-32",
+   "behavior": "B16",
+   "description": "An ordinary query over TCP",
+   "transport": "tcp",
+   "query": "101e0000000100000000000003777777076578616d706c6504746573740000010001",
+   "response": "101e8400000100020000000003777777076578616d706c6504746573740000010001c00c000100010000012c0004c000020ac00c000100010000012c0004c000020b",
+   "expect": {
+    "rcode": "NOERROR",
+    "flags": "qr aa",
+    "counts": [
+     1,
+     2,
+     0,
+     0
+    ],
+    "answer": [
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
+    ],
+    "authority": [],
+    "additional": []
+   },
+   "dig": {
+    "name": "www.example.test",
+    "type": "A",
+    "args": [
+     "+noedns",
+     "+tcp"
+    ]
+   }
+  }
+ ]
+}
