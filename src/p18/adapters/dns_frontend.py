@@ -5,6 +5,11 @@ Rules (docs/architecture/architecture.md section 6, requirements R3.1, R3.11, R3
 - UDP: one reader thread reads datagrams and puts them in a bounded work queue.
   A pool of worker threads takes them, calls ``resolve`` and sends the answer
   from the address the query was sent to, to the source address of the query.
+  ``resolve`` is pure CPU work, so in Python more workers do not add speed: the
+  threads contend for the interpreter lock. Measured with 8 client processes, one
+  worker answered about 20 000 queries per second and four answered between
+  7 000 and 13 000. The default is therefore one worker. The pool stays for a
+  runtime where workers run in parallel, such as the Go version.
   When the queue is full the reader answers REFUSED at once instead of waiting,
   so a flood never blocks the reader or grows memory.
 - TCP: an acceptor thread and one thread per connection, at most ``max_tcp`` at
@@ -55,7 +60,7 @@ class DnsFrontend:
         port,
         view_source,
         clock=monotonic_ms,
-        udp_workers: int = 4,
+        udp_workers: int = 1,
         queue_size: int = 1024,
         max_tcp: int = 64,
         tcp_idle_s: float = 10.0,

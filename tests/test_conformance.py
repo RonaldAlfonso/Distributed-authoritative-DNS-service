@@ -14,7 +14,7 @@ from p18.core.resolver import TYPE_ANY
 from p18.core.view import View
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_frontend import make_view, query, tcp_read, tcp_send, udp_ask
+from test_frontend import VIEW, query, tcp_read, tcp_send, udp_ask
 
 
 def view_with(text):
@@ -25,7 +25,7 @@ def view_with(text):
 
 class Dns32TwoQueriesOnOneConnection(unittest.TestCase):
     def test_same_answers_as_udp_with_two_octet_framing(self):
-        frontend = DnsFrontend("127.0.0.1", 0, make_view)
+        frontend = DnsFrontend("127.0.0.1", 0, lambda: VIEW)
         frontend.start()
         self.addCleanup(frontend.stop)
         udp_reply, _ = udp_ask(frontend.address, query("www.example.com.", msg_id=1))
@@ -39,7 +39,7 @@ class Dns32TwoQueriesOnOneConnection(unittest.TestCase):
 
 class Dns33HalfOpenTcp(unittest.TestCase):
     def test_udp_keeps_its_latency_while_a_tcp_client_stalls(self):
-        frontend = DnsFrontend("127.0.0.1", 0, make_view, tcp_idle_s=5.0)
+        frontend = DnsFrontend("127.0.0.1", 0, lambda: VIEW, tcp_idle_s=5.0)
         frontend.start()
         self.addCleanup(frontend.stop)
         stalled = [socket.create_connection(frontend.address, timeout=2.0) for _ in range(10)]
@@ -57,7 +57,7 @@ class Dns33HalfOpenTcp(unittest.TestCase):
 
 class Dns34ReplySource(unittest.TestCase):
     def ask_address(self, bind_host, destination, queries=1, **options):
-        frontend = DnsFrontend(bind_host, 0, make_view, **options)
+        frontend = DnsFrontend(bind_host, 0, lambda: VIEW, **options)
         frontend.start()
         self.addCleanup(frontend.stop)
         sources = []
@@ -83,7 +83,7 @@ class Dns34ReplySource(unittest.TestCase):
 
     def test_the_refused_of_a_full_queue_also_leaves_from_the_queried_address(self):
         gate = threading.Event()
-        frontend = DnsFrontend("0.0.0.0", 0, lambda: gate.wait(5) and make_view(), udp_workers=1, queue_size=1)
+        frontend = DnsFrontend("0.0.0.0", 0, lambda: gate.wait(5) and VIEW, udp_workers=1, queue_size=1)
         frontend.start()
         self.addCleanup(frontend.stop)
         self.addCleanup(gate.set)
@@ -100,7 +100,7 @@ class Dns34ReplySource(unittest.TestCase):
     @unittest.skipUnless(socket.has_ipv6, "no IPv6")
     def test_an_ipv6_node_bound_to_every_address_answers(self):
         try:
-            frontend = DnsFrontend("::", 0, make_view)
+            frontend = DnsFrontend("::", 0, lambda: VIEW)
             frontend.start()
         except OSError:
             self.skipTest("IPv6 is not usable here")
@@ -128,15 +128,15 @@ print(sent)
 
 
 class Dns35Flood(unittest.TestCase):
-    def test_a_flood_does_not_kill_the_service_or_starve_other_clients(self):
-        """What holds: the service stays alive, most queries of another client are answered, and it recovers at once.
+    def test_a_flood_is_shed_and_the_service_stays_up_for_other_clients(self):
+        """An unthrottled flood from another process, about 15 times what one node can answer.
 
-        What does not hold with this frontend: that every excess datagram gets REFUSED. One Python reader thread
-        takes about 1500 to 2500 datagrams per second; the kernel drops the rest before the reader sees them, so
-        the full-queue REFUSED path rarely runs and a legitimate query is lost with the same chance as a flood
-        query (about 10 percent in the measurement). The numbers are printed.
+        What holds: the reader keeps draining the socket, the full queue sheds the excess with REFUSED at once, most
+        queries of another client are still answered, and the node is back to normal as soon as the flood stops.
+        What cannot hold against any flood: the kernel drops datagrams when the socket buffer overflows, whoever sent
+        them, so a few queries of the other client are lost too. The numbers are printed.
         """
-        frontend = DnsFrontend("127.0.0.1", 0, make_view, queue_size=64)
+        frontend = DnsFrontend("127.0.0.1", 0, lambda: VIEW, queue_size=64)
         frontend.start()
         self.addCleanup(frontend.stop)
         flood = subprocess.Popen([sys.executable, "-c", FLOODER, str(frontend.address[1]), "1.5", query("www.example.com.").hex()],
@@ -154,15 +154,17 @@ class Dns35Flood(unittest.TestCase):
                     lost += 1
                 time.sleep(0.02)
         sent = int(flood.communicate(timeout=10)[0])
-        self.assertGreater(sent, 1000)
+        stats = frontend.stats()
+        self.assertGreater(sent, 10000)
+        self.assertGreater(stats["udp_received"], 3000, "the reader did not keep draining the socket")
+        self.assertGreater(stats["udp_queue_full"], 0, "the full queue never shed anything")
         self.assertTrue(all(code in (RCODE_NOERROR, RCODE_REFUSED) for code in outcomes))
         self.assertGreaterEqual(len(outcomes), 20, "more than half of the legitimate queries were lost: %d of 40" % lost)
         time.sleep(0.5)
         data, _ = udp_ask(frontend.address, query("www.example.com."))
         self.assertEqual(decode_message(data)[0].header.rcode, RCODE_NOERROR)  # back to normal at once
-        stats = frontend.stats()
-        print("\n[DNS-35] flood sent %d datagrams, the frontend read %d, queue full %d times; another client: %d NOERROR, %d REFUSED, %d lost of 40"
-              % (sent, stats["udp_received"], stats.get("udp_queue_full", 0), outcomes.count(RCODE_NOERROR), outcomes.count(RCODE_REFUSED), lost))
+        print("\n[DNS-35] flood sent %d datagrams, the frontend read %d and refused %d at a full queue; another client: %d NOERROR, %d REFUSED, %d lost of 40"
+              % (sent, stats["udp_received"], stats["udp_queue_full"], outcomes.count(RCODE_NOERROR), outcomes.count(RCODE_REFUSED), lost))
 
 
 class Dns41AtomicSwitch(unittest.TestCase):

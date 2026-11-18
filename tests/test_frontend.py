@@ -39,6 +39,9 @@ def make_view():
     return View(zones={zone.apex: zone}, fresh_until=2**62, last_current=0, stale_window_ms=0)
 
 
+VIEW = make_view()  # a view is immutable: build it once. A view source that rebuilds it per query is very slow
+
+
 def query(name, qtype=TYPE_A, msg_id=0x4242):
     wire, error = encode_message(Message(Header(id=msg_id, rd=True), (Question(parse_name(name)[0], qtype, CLASS_IN),)))
     assert error is None, error
@@ -132,6 +135,20 @@ class UdpTest(FrontendCase):
         stats = self.frontend.stats()
         self.assertEqual(stats["udp_received"], 400)
         self.assertEqual(stats["rcodes"][RCODE_NOERROR], 400)
+
+
+class UdpManyWorkersTest(FrontendCase):
+    options = dict(udp_workers=4)
+
+    def test_a_pool_of_workers_answers_every_query_once(self):
+        def one(i):
+            data, _ = udp_ask(self.address, query("www.example.com.", msg_id=i))
+            message, _ = decode_message(data)
+            return message.header.id == i and message.header.rcode == RCODE_NOERROR
+
+        with ThreadPoolExecutor(8) as pool:
+            self.assertTrue(all(pool.map(one, range(300))))
+        self.assertEqual(self.frontend.stats()["udp_received"], 300)
 
 
 class UdpOverloadTest(FrontendCase):
@@ -245,7 +262,7 @@ class TcpTest(FrontendCase):
 
 class LifecycleTest(unittest.TestCase):
     def test_stop_releases_the_port_and_closes_connections(self):
-        frontend = DnsFrontend("127.0.0.1", 0, make_view)
+        frontend = DnsFrontend("127.0.0.1", 0, lambda: VIEW)
         frontend.start()
         address = frontend.address
         sock = socket.create_connection(address, timeout=2.0)
@@ -263,7 +280,7 @@ class LifecycleTest(unittest.TestCase):
             calls.append(1)
             if len(calls) == 1:
                 raise RuntimeError("boom")
-            return make_view()
+            return VIEW
 
         frontend = DnsFrontend("127.0.0.1", 0, flaky)
         frontend.start()
@@ -275,11 +292,11 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(frontend.stats()["internal_errors"], 1)
 
     def test_binding_a_taken_port_fails(self):
-        first = DnsFrontend("127.0.0.1", 0, make_view)
+        first = DnsFrontend("127.0.0.1", 0, lambda: VIEW)
         first.start()
         self.addCleanup(first.stop)
         with self.assertRaises(OSError):
-            DnsFrontend("127.0.0.1", first.address[1], make_view).start()
+            DnsFrontend("127.0.0.1", first.address[1], lambda: VIEW).start()
 
 
 class StandaloneTest(unittest.TestCase):
