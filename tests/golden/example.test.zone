@@ -1,0 +1,62 @@
+$ORIGIN example.test.
+$TTL 300
+@ SOA ns1 hostmaster 2024111701 7200 3600 1209600 120
+@ NS ns1
+@ NS ns2
+@ MX 10 mail
+@ TXT "v=spf1 -all"
+ns1 A 192.0.2.1
+ns2 A 192.0.2.2
+ns2 AAAA 2001:db8::2
+mail A 192.0.2.25
+mail AAAA 2001:db8::25
+www A 192.0.2.10
+www A 192.0.2.11
+v6 AAAA 2001:db8::6
+alias CNAME www
+chain1 CNAME chain2
+chain2 CNAME chain3
+chain3 CNAME www
+onlytxt TXT "just text"
+multi A 192.0.2.50
+multi MX 5 mail
+multi TXT "multi" "strings"
+loop1 CNAME loop2
+loop2 CNAME loop1
+big TXT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+bigmx MX 10 bigmx-host
+bigmx-host A 10.7.0.1
+bigmx-host A 10.7.0.2
+bigmx-host A 10.7.0.3
+bigmx-host A 10.7.0.4
+bigmx-host A 10.7.0.5
+bigmx-host A 10.7.0.6
+bigmx-host A 10.7.0.7
+bigmx-host A 10.7.0.8
+bigmx-host A 10.7.0.9
+bigmx-host A 10.7.0.10
+bigmx-host A 10.7.0.11
+bigmx-host A 10.7.0.12
+bigmx-host A 10.7.0.13
+bigmx-host A 10.7.0.14
+bigmx-host A 10.7.0.15
+bigmx-host A 10.7.0.16
+bigmx-host A 10.7.0.17
+bigmx-host A 10.7.0.18
+bigmx-host A 10.7.0.19
+bigmx-host A 10.7.0.20
+bigmx-host A 10.7.0.21
+bigmx-host A 10.7.0.22
+bigmx-host A 10.7.0.23
+bigmx-host A 10.7.0.24
+bigmx-host A 10.7.0.25
+bigmx-host A 10.7.0.26
+bigmx-host A 10.7.0.27
+bigmx-host A 10.7.0.28
+bigmx-host A 10.7.0.29
+bigmx-host A 10.7.0.30
+bigmx-host A 10.7.0.31
+bigmx-host A 10.7.0.32
+bigmx-host A 10.7.0.33
+bigmx-host A 10.7.0.34
+bigmx-host A 10.7.0.35
