@@ -1,8 +1,11 @@
+import random
 import unittest
+from unittest import mock
 
 from p18.core.codec import A, AAAA, MX, SOA, TXT, CLASS_IN, Header, Message, NameData, Question, decode_message, encode_message
 from p18.core.codec import TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_SOA, TYPE_TXT
 from p18.core.names import parse_name
+from p18.core import zone as zone_module
 from p18.core.zone import MAX_RECORDS_PER_ZONE, MAX_VALUES_PER_RRSET, RRset, make_rrset, make_zone
 
 
@@ -213,6 +216,92 @@ class ChangeTest(unittest.TestCase):
         newer = zone.with_version(8)
         self.assertEqual((zone.version, newer.version), (7, 8))
         self.assertIs(newer.soa, zone.soa)
+
+
+def rs(name, rtype, ttl, *rdata):
+    value, error = make_rrset(n(name), rtype, ttl, rdata)
+    assert error is None, error
+    return value
+
+
+class IncrementalEqualsFullTest(unittest.TestCase):
+    """with_rrset and without_rrset check only what a change can break. They must agree with make_zone on everything."""
+
+    def full_with(self, zone, rrset):
+        merged = list(zone.rrsets())
+        for i, old in enumerate(merged):
+            if old.name == rrset.name and old.rtype == rrset.rtype:
+                merged[i] = rrset
+                break
+        else:
+            merged.append(rrset)
+        return make_zone(zone.apex, merged, zone.version)
+
+    def full_without(self, zone, name, rtype):
+        if zone.rrset(name, rtype) is None:
+            return None, zone_module.ZoneError("no_such_rrset")
+        return make_zone(zone.apex, [rs for rs in zone.rrsets() if not (rs.name == name and rs.rtype == rtype)], zone.version)
+
+    def random_rrset(self, rng):
+        owner = rng.choice(["example.com.", "www.example.com.", "a.example.com.", "b.a.example.com.", "*.example.com.", "other.org.", "sub.example.com."])
+        rtype = rng.choice([TYPE_A, TYPE_A, TYPE_TXT, TYPE_CNAME, TYPE_NS, TYPE_SOA, TYPE_MX])
+        if rtype == TYPE_A:
+            rdata = [A(bytes([10, 0, 0, rng.randrange(1, 5)])) for _ in range(rng.randrange(1, 4))]
+        elif rtype == TYPE_TXT:
+            rdata = [TXT((b"t%d" % rng.randrange(3),))]
+        elif rtype == TYPE_MX:
+            rdata = [MX(10, n("mail.example.com."))]
+        elif rtype == TYPE_SOA:
+            rdata = [SOA(n("ns1.example.com."), n("admin.example.com."), rng.randrange(5), 1, 1, 1, 1)]
+        else:
+            rdata = [NameData(n("x.example.com."))] * (1 if rtype == TYPE_CNAME else rng.randrange(1, 3))
+        value, error = make_rrset(n(owner), rtype, rng.choice([30, 60]), rdata)
+        return value
+
+    def test_same_result_and_same_error_for_random_changes(self):
+        rng = random.Random(21)
+        compared = {"ok": 0}
+        for round_ in range(150):
+            zone = base()
+            for _ in range(40):
+                if rng.random() < 0.7:
+                    rrset = self.random_rrset(rng)
+                    if rrset is None:
+                        continue
+                    fast, slow = zone.with_rrset(rrset), self.full_with(zone, rrset)
+                else:
+                    victims = list(zone.rrsets()) or [soa()]
+                    victim = rng.choice(victims)
+                    name, rtype = (victim.name, victim.rtype) if rng.random() < 0.9 else (n("nope.example.com."), TYPE_A)
+                    fast, slow = zone.without_rrset(name, rtype), self.full_without(zone, name, rtype)
+                self.assertEqual(fast[1].code if fast[1] else None, slow[1].code if slow[1] else None, "round %d" % round_)
+                if fast[0] is not None:
+                    compared["ok"] += 1
+                    self.assertEqual({(rs.name, rs.rtype, rs.ttl, rs.rdata) for rs in fast[0].rrsets()}, {(rs.name, rs.rtype, rs.ttl, rs.rdata) for rs in slow[0].rrsets()})
+                    self.assertEqual(fast[0].record_count, slow[0].record_count)
+                    zone = fast[0]
+        self.assertGreater(compared["ok"], 1000)
+
+    def test_the_record_limit_agrees_too(self):
+        with mock.patch.object(zone_module, "MAX_RECORDS_PER_ZONE", 8):
+            zone = base()  # SOA + NS = 2 records
+            rng = random.Random(4)
+            for i in range(30):
+                rrset = rs("h%d.example.com." % rng.randrange(6), TYPE_A, 60, *[A(bytes([10, 0, i % 7, k])) for k in range(rng.randrange(1, 4))])
+                fast, slow = zone.with_rrset(rrset), self.full_with(zone, rrset)
+                self.assertEqual(fast[1].code if fast[1] else None, slow[1].code if slow[1] else None)
+                if fast[0] is not None:
+                    zone = fast[0]
+                    self.assertLessEqual(zone.record_count, 8)
+
+    def test_a_change_does_not_touch_the_zone_it_started_from(self):
+        zone = base(rs("www.example.com.", TYPE_A, 60, A(b"\x01\x02\x03\x04")))
+        before = {(r.name, r.rtype): r for r in zone.rrsets()}
+        zone.with_rrset(rs("www.example.com.", TYPE_A, 60, A(b"\x09\x09\x09\x09")))
+        zone.with_rrset(rs("new.example.com.", TYPE_A, 60, A(b"\x09\x09\x09\x09")))
+        zone.without_rrset(n("www.example.com."), TYPE_A)
+        self.assertEqual({(r.name, r.rtype): r for r in zone.rrsets()}, before)
+        self.assertEqual(zone.record_count, 3)
 
 
 if __name__ == "__main__":
