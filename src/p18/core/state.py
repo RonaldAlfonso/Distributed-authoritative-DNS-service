@@ -131,6 +131,36 @@ def decode_entry(data: bytes) -> tuple[tuple[int, int, Command] | None, str | No
     return (index, term, command), None
 
 
+def command_to_bytes(command: Command) -> bytes:
+    """The bytes the Raft log carries for an operation entry: the canonical JSON object ``{"id","p","at","op"}``.
+
+    Raft never reads them; it stores and replicates them. It is exactly the payload of a log record of DS-03 4.4 without
+    the three fields the store adds (``i``, ``t``, ``k``), which is how the store builds and splits the record. A no-op
+    entry carries no command at all (``None``).
+    """
+    if command.kind != OP or command.op is None:
+        raise ValueError("only an operation entry has command bytes")
+    data, error = canonical.encode_json({"id": command.op_id, "p": command.principal, "at": command.at, "op": ops.to_json(command.op)})
+    if error is not None:
+        raise ValueError(error)
+    return data
+
+
+def command_from_bytes(data) -> Command:
+    """The command in the bytes of an entry. Never raises: bytes nobody can read give a ``malformed`` command, which
+    every node rejects the same way when the entry is applied."""
+    if data is None:
+        return NOOP_COMMAND
+    fields, error = canonical.decode_json(data) if isinstance(data, (bytes, bytearray)) else (None, "the command is not bytes")
+    if error is not None:
+        return Command(OP, malformed=error)
+    if not isinstance(fields, dict) or set(fields) != {"id", "p", "at", "op"}:
+        return Command(OP, malformed="a command has the fields id p at op")
+    record, _ = canonical.encode_json({"i": 0, "t": 0, "k": OP, **fields})  # cannot fail: these fields were just read as canonical JSON
+    decoded, _ = decode_entry(record)
+    return decoded[2]
+
+
 # --- zone changes --------------------------------------------------------------------------------
 
 
