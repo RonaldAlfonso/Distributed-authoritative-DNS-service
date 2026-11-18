@@ -288,7 +288,7 @@ def resolve(view: View, now_ms: int, query: bytes, udp: bool = True) -> bytes | 
     if opts:
         opt = opts[0]
         if len(opts) > 1 or opt.name != ROOT or not _options_well_formed(opt.rdata.data):
-            return _simple(msg_id, opcode, rd, RCODE_FORMERR)
+            return _fit(request, _Reply(RCODE_FORMERR), None)  # no OPT, but the question is echoed so the client can match it
         request.edns = _Edns(opt.rclass, opt.ttl >> 16 & 0xFF)
     if request.edns is not None and request.edns.version > 0:
         return _fit(request, _Reply(RCODE_BADVERS), None)

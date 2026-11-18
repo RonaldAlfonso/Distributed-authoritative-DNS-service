@@ -688,15 +688,15 @@
   {
    "id": "DNS-24b",
    "behavior": "R3.7",
-   "description": "Two OPT records get FORMERR",
+   "description": "Two OPT records get FORMERR, with the question echoed and no OPT",
    "transport": "udp",
    "query": "10180000000100000000000203777777076578616d706c650474657374000001000100002904d000000000000000002904d0000000000000",
-   "response": "101880010000000000000000",
+   "response": "10188001000100000000000003777777076578616d706c6504746573740000010001",
    "expect": {
     "rcode": "FORMERR",
     "flags": "qr",
     "counts": [
-     0,
+     1,
      0,
      0,
      0

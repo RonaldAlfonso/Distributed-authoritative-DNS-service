@@ -169,8 +169,8 @@ def define_cases() -> None:
          "NOERROR", "qr aa", (1, 2, 0, 1), answer=WWW_LINES, dig=dig_args("www.example.test", "A", "+recurse"))
     case("DNS-24a", "R3.7", "OPT version 1 gets BADVERS", make_query(nid(), "www.example.test.", "A", opts=[opt_record(1232, version=1)]),
          "BADVERS", "qr", (1, 0, 0, 1))
-    case("DNS-24b", "R3.7", "Two OPT records get FORMERR", make_query(nid(), "www.example.test.", "A", opts=[opt_record(), opt_record()]),
-         "FORMERR", "qr", (0, 0, 0, 0))
+    case("DNS-24b", "R3.7", "Two OPT records get FORMERR, with the question echoed and no OPT",
+         make_query(nid(), "www.example.test.", "A", opts=[opt_record(), opt_record()]), "FORMERR", "qr", (1, 0, 0, 0))
     case("DNS-25", "R3.7", "A requested payload of 100 counts as 512: the 900-octet TXT is truncated",
          make_query(nid(), "big.example.test.", "TXT", opts=[opt_record(100)]), "NOERROR", "qr aa tc", (1, 0, 0, 1))
 

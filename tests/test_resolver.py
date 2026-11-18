@@ -375,6 +375,14 @@ class EdnsTest(unittest.TestCase):
                 reply = ask(self.view, "www.example.com.", additional=extra)
                 self.assertEqual(reply.header.rcode, RCODE_FORMERR)
 
+    def test_a_bad_opt_gets_formerr_with_the_question_echoed_and_no_opt(self):
+        for extra in ([opt(), opt()], [opt(options=b"\x00\x0a\x00\x09ab")]):
+            with self.subTest(extra):
+                reply = ask(self.view, "www.example.com.", additional=extra)
+                self.assertEqual(reply.header.rcode, RCODE_FORMERR)
+                self.assertEqual(reply.questions, (Question(n("www.example.com."), TYPE_A, CLASS_IN),))
+                self.assertEqual(self.opts_of(reply), [])
+
     def test_a_higher_version_is_badvers(self):
         reply = ask(self.view, "www.example.com.", additional=[opt(version=1)])
         (record,) = self.opts_of(reply)
