@@ -57,7 +57,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/zone.py` | C2 | Zone value, record sets, validity rules, the apply function of DS-03 section 2.2, zone hash | WP1.2 |
 | `core/resolver.py` | C3 | `resolve(view, now, query) -> response` | WP1.3 |
 | `core/raft.py` | C5 | Terms, elections, log, commit, step-down, lease | Spike done, to be wrapped by `node` |
-| `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2 |
+| `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Record framing done (WP2.1) |
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Request checking, signing, authorization, audit record of DS-03 section 8 | Layer L5 |
 | `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
