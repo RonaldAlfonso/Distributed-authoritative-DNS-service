@@ -66,7 +66,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator | Done (spike) |
 | `adapters/storage_mem.py` | | `FileStore` in memory that knows what a crash keeps, for tests and the simulator | Done |
 | `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
-| `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | Layers L1 to L5 |
+| `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1) and `storage_fs.py` done (WP2.2); the others in layers L3 to L5 |
 
 ### 2.2 One node at run time
 

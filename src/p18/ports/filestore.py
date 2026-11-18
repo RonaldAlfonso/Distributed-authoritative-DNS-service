@@ -19,6 +19,11 @@ not: a node that cannot trust its disk stops (P7).
 from typing import List, Optional, Protocol
 
 
+def is_valid_path(path: str) -> bool:
+    """The path rule above. Every implementation refuses the paths for which this is False."""
+    return bool(path) and chr(0) not in path and all(part not in ("", ".", "..") for part in path.split("/"))
+
+
 class FileStore(Protocol):
     def read(self, path: str) -> Optional[bytes]:
         """Return the current content of the file, or None if it does not exist."""

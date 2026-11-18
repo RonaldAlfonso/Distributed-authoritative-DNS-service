@@ -10,13 +10,15 @@ code under test shows up as lost data after `crash()`.
 """
 from typing import Callable, Dict, List, Optional
 
+from p18.ports.filestore import is_valid_path
+
 # keep(path, pending) -> how many of the `pending` bytes appended after the last flush
 # reach the disk anyway in a crash (a torn write).
 Keep = Callable[[str, int], int]
 
 
 def _check(path: str) -> None:
-    if not path or any(part in ("", ".", "..") for part in path.split("/")):
+    if not is_valid_path(path):
         raise ValueError(f"invalid path {path!r}")
 
 

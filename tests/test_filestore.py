@@ -1,5 +1,9 @@
+import os
+import tempfile
 import unittest
+from unittest import mock
 
+from p18.adapters.storage_fs import FsFileStore
 from p18.adapters.storage_mem import MemFileStore
 
 
@@ -64,7 +68,7 @@ class FileStoreContract:
         self.assertEqual(self.store.list("snapshots/"), [])
 
     def test_invalid_paths_are_refused(self):
-        for path in ("", "/hardstate", "log/", "log//1.seg", "./hardstate", "log/../meta"):
+        for path in ("", "/hardstate", "log/", "log//1.seg", "./hardstate", "log/../meta", "hard" + chr(0) + "state"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.store.append(path, b"x")
 
@@ -72,6 +76,106 @@ class FileStoreContract:
 class MemFileStoreContractTest(FileStoreContract, unittest.TestCase):
     def make_store(self):
         return MemFileStore()
+
+
+def temporary_root(test):
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    return os.path.join(os.path.realpath(tmp.name), "node-a")
+
+
+class FsFileStoreContractTest(FileStoreContract, unittest.TestCase):
+    def make_store(self):
+        return FsFileStore(temporary_root(self))
+
+
+class FsFileStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.root = temporary_root(self)
+        self.store = FsFileStore(self.root)
+
+    def test_the_root_is_created(self):
+        self.assertTrue(os.path.isdir(self.root))
+
+    def test_files_are_real_and_another_store_reads_them(self):
+        self.store.append("log/1.seg", b"entry")
+        self.store.flush("log/1.seg")
+        with open(os.path.join(self.root, "log", "1.seg"), "rb") as f:
+            self.assertEqual(f.read(), b"entry")
+        self.assertEqual(FsFileStore(self.root).read("log/1.seg"), b"entry")
+
+    def test_replace_leaves_no_tmp_file(self):
+        self.store.replace("snapshots/7.snap", b"one")
+        self.store.replace("snapshots/7.snap", b"two")
+        self.assertEqual(os.listdir(os.path.join(self.root, "snapshots")), ["7.snap"])
+        self.assertEqual(self.store.read("snapshots/7.snap"), b"two")
+
+    def test_a_tmp_file_left_by_a_crash_is_listed_so_recovery_can_delete_it(self):
+        os.makedirs(os.path.join(self.root, "snapshots"))
+        with open(os.path.join(self.root, "snapshots", "7.snap.tmp"), "wb") as f:
+            f.write(b"half a snapshot")
+        self.assertEqual(self.store.list("snapshots/"), ["snapshots/7.snap.tmp"])
+        self.store.remove("snapshots/7.snap.tmp")
+        self.assertEqual(self.store.list(""), [])
+
+    def test_a_directory_is_not_a_file(self):
+        self.store.append("log/1.seg", b"x")
+        self.assertIsNone(self.store.read("log"))
+        self.store.flush("log")
+        self.store.remove("log")
+        self.assertEqual(self.store.read("log/1.seg"), b"x")
+
+
+@unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc to name what was synced")
+class FsFileStoreSyncTest(unittest.TestCase):
+    """What reaches the disk cannot be observed without a power cut, so check the fsync calls."""
+
+    def setUp(self):
+        self.root = temporary_root(self)
+        self.store = FsFileStore(self.root)
+        self.synced = []
+        real_fsync = os.fsync
+
+        def record(fd):
+            self.synced.append(os.path.relpath(os.readlink("/proc/self/fd/%d" % fd), self.root))
+            real_fsync(fd)
+
+        patcher = mock.patch("p18.adapters.storage_fs.os.fsync", side_effect=record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_append_alone_syncs_nothing(self):
+        self.store.append("log/1.seg", b"entry")
+        self.assertEqual(self.synced, [])
+
+    def test_the_first_flush_of_a_file_also_syncs_its_directories(self):
+        self.store.append("log/1.seg", b"entry1")
+        self.store.flush("log/1.seg")
+        self.assertEqual(self.synced, ["log/1.seg", "log", "."])
+        self.synced.clear()
+        self.store.append("log/1.seg", b"entry2")
+        self.store.flush("log/1.seg")
+        self.assertEqual(self.synced, ["log/1.seg"])
+
+    def test_a_new_process_syncs_the_directories_again(self):
+        self.store.append("log/1.seg", b"entry1")
+        self.store.flush("log/1.seg")
+        again = FsFileStore(self.root)
+        self.synced.clear()
+        again.append("log/1.seg", b"entry2")
+        again.flush("log/1.seg")
+        self.assertEqual(self.synced, ["log/1.seg", "log", "."])
+
+    def test_replace_syncs_the_new_content_before_the_rename_and_the_directory_after(self):
+        self.store.replace("hardstate", b"term 3")
+        self.assertEqual(self.synced, ["hardstate.tmp", "."])
+
+    def test_remove_syncs_the_directory(self):
+        self.store.append("log/1.seg", b"entry")
+        self.store.flush("log/1.seg")
+        self.synced.clear()
+        self.store.remove("log/1.seg")
+        self.assertEqual(self.synced, ["log"])
 
 
 class MemFileStoreCrashTest(unittest.TestCase):
