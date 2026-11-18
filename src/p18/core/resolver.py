@@ -173,6 +173,17 @@ def _simple(msg_id: int, opcode: int, rd: bool, rcode: int) -> bytes:
     return msg_id.to_bytes(2, "big") + flags.to_bytes(2, "big") + bytes(8)
 
 
+def refused(query: bytes) -> bytes | None:
+    """A header-only REFUSED for a datagram the node has no room to process (R3.12).
+
+    Reads only the header. Returns None for a datagram that is too short or is itself a response.
+    """
+    if len(query) < _HEADER_BYTES or query[2] & 0x80:
+        return None
+    flags = int.from_bytes(query[2:4], "big")
+    return _simple(int.from_bytes(query[0:2], "big"), flags >> 11 & 0xF, bool(flags >> 8 & 1), RCODE_REFUSED)
+
+
 @dataclass(slots=True)
 class _Request:
     id: int
