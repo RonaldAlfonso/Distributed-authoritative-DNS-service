@@ -16,6 +16,7 @@ from typing import Optional, Tuple
 
 INT_MIN = -2 ** 63
 INT_MAX = 2 ** 63 - 1
+MAX_DEPTH = 64  # nesting deeper than this is refused, so that no input can exhaust the stack
 
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -41,7 +42,9 @@ def decode_json(data: bytes) -> Tuple[Optional[object], Optional[str]]:
     return value, None
 
 
-def _check(value: object, path: str) -> Optional[str]:
+def _check(value: object, path: str, depth: int = 0) -> Optional[str]:
+    if depth > MAX_DEPTH:
+        return "%s: nesting deeper than %d" % (path, MAX_DEPTH)
     if value is None or isinstance(value, bool):  # before int: True is an int in Python
         return None
     if isinstance(value, int):
@@ -50,7 +53,7 @@ def _check(value: object, path: str) -> Optional[str]:
         return "%s: unpaired surrogate in a string" % path if _SURROGATE.search(value) else None
     if isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
-            error = _check(item, "%s[%d]" % (path, index))
+            error = _check(item, "%s[%d]" % (path, index), depth + 1)
             if error is not None:
                 return error
         return None
@@ -60,7 +63,7 @@ def _check(value: object, path: str) -> Optional[str]:
                 return "%s: key %r is not a string" % (path, key)
             if _SURROGATE.search(key):
                 return "%s: unpaired surrogate in a key" % path
-            error = _check(item, "%s.%s" % (path, key))
+            error = _check(item, "%s.%s" % (path, key), depth + 1)
             if error is not None:
                 return error
         return None
