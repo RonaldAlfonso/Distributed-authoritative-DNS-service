@@ -61,8 +61,9 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Request checking, signing, authorization, audit record of DS-03 section 8 | Layer L5 |
 | `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
-| `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` done |
+| `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` and `ports/filestore.py` done |
 | `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator | Done (spike) |
+| `adapters/storage_mem.py` | | `FileStore` in memory that knows what a crash keeps, for tests and the simulator | Done |
 | `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
 | `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | Layers L1 to L5 |
 
