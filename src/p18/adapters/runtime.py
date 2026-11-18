@@ -177,6 +177,7 @@ class NodeRuntime:
 
     def stats(self) -> dict:
         out = dict(self._stats)
+        out["boot_ms"] = self.config.boot_ms  # a changed value means the process was restarted
         out["node"] = {nodemod._counter_name(k): v for k, v in self._core.counters.items()}
         if self._dns is not None:
             out["dns"] = self._dns.stats()
