@@ -1,0 +1,126 @@
+# Work plan (draft)
+
+| Field | Value |
+|-------|-------|
+| Status | **Draft**. Dates are not set |
+| Issue | ST-02 (schedule part) |
+| Scope | First delivery (Python with Ray) in detail, later layers and the second delivery in outline |
+| Inputs | [ADR 0002](adr/0002-language-and-tooling.md) (proposed), [component map](architecture/component-map.md) (draft), [DNS standards survey](state-of-the-art/dns-standards.md) |
+| State on | 2026-11-15 |
+
+## 1. How the work is organized
+
+Two tracks run in parallel.
+
+- **Documents track.** The issues SA-03 to SA-06, RQ-01, DS-01 to DS-03, AR-01 and TS-01. They decide replication, semantics and testing.
+- **Code track.** Work packages (WP) that build the component map layer by layer. Each WP is one pull request.
+
+The code track does not wait for the whole documents track. Layer L1 (single-node DNS) needs only the DNS standards survey and the DNS subset of RQ-01. Layers L2 to L4 need the design documents.
+
+**Sizes** are rough effort for one person and will be revised once the first WPs are done: **S** under a day, **M** one to three days, **L** more than three days.
+
+## 2. Issue triage
+
+| Issue | State | Next action | Blocker |
+|-------|-------|-------------|---------|
+| SA-01 Survey template | Done, merged (PR #15) | none | none |
+| SA-02 DNS standards | Written, not yet a PR | Open the pull request | none |
+| ST-01 Language and tooling | ADR 0002 drafted (proposed). Tooling, owners, CI and templates missing | Close the questions in the ADR; WP0.1 covers the project skeleton | Professor's rules on Go and Ray |
+| SA-05 Consensus, eventual replication, failure detection | Not started | **Start first.** It feeds DS-01, the central decision | none |
+| SA-03 Authoritative servers | Not started | Start. The BIND experiment needs containers; a `docker` binary exists on the development machine | none |
+| SA-04 Managed DNS and replicated stores | Not started | Start. Public information only | none |
+| SA-06 Synthesis | Not started | After SA-02 to SA-05 | SA-03 to SA-05 |
+| RQ-01 Requirements and scope | Not started | Draft the DNS subset now from SA-02; the requirements table needs the P18 bullets | P18 bullets |
+| DS-01 Replication and failure model | Not started | After SA-06 | SA-06 |
+| DS-02 Semantics | Not started | After DS-01 | DS-01 |
+| DS-03 Data model, persistence, admin security | Not started | After DS-02 | DS-02 |
+| AR-01 Architecture | Component map is the starting draft | After DS-03 | DS-03 |
+| TS-01 Test plan | Not started | Draft the scenarios early; finish after DS-02 | DS-02 |
+| ST-02 Prototype and schedule | This document and WP0.2 | Dates and owners | Dates |
+
+**Critical path of the documents track:** SA-05, SA-06 (with SA-03 and SA-04), DS-01, DS-02, DS-03, AR-01. Everything in layers L2 to L4 waits behind it, so the research issues should start now.
+
+## 3. Code work packages
+
+Branch names follow CONTRIBUTING. Commit scopes are the module names (`dns`, `store`, `replication`, `admin`, `net`, `metrics`).
+
+### Layer L0: setup
+
+| WP | Content | Size | Depends on |
+|----|---------|------|------------|
+| WP0.1 | Python project skeleton, package layout (`core`, `ports`, `adapters`), test runner on the standard library, and a test that fails if the core imports Ray, sockets, threads, time or randomness (rule P1 of the ADR) | S | none |
+| WP0.2 | Ray spike: start N local nodes as Actors, kill one, and measure what is lost and what is restarted. Turns the **[assumption]** marks of the component map into measurements | S | Ray installed |
+
+### Layer L1: single-node DNS
+
+| WP | Component | Content | Size | Depends on |
+|----|-----------|---------|------|------------|
+| WP1.1 | C1 `dns-codec` | Message decode and encode, name compression, errors as values, round-trip and malformed-input tests | M | WP0.1 |
+| WP1.2 | C2 `zone` | Zone model, master-file loader with the validity checks of RFC 1035 §5.2, atomic zone switch | M | WP1.1 |
+| WP1.3 | C3 `resolver` | Behaviors B1 to B21 of the standards survey | L | WP1.2 |
+| WP1.4 | A1 `dns-frontend` | UDP and TCP server, bounded queue, truncation | M | WP1.3 |
+| WP1.5 | T1, T2 | Golden vectors and `dig` conformance cases | M | WP1.4 |
+
+L1 is done when `dig` gets correct answers for every supported type and the golden vectors pass. The supported types are assumed to be A, AAAA, NS, CNAME, SOA, MX, TXT and PTR until RQ-01 sets the subset.
+
+### Layers L2 to L5: outline
+
+Each of these becomes detailed WPs when its design documents are closed.
+
+| Layer | Components | Needs |
+|-------|------------|-------|
+| L2 Persistence and versions | C6, A5 | DS-02, DS-03 |
+| L3 Simple replication | C4, C5, C8, A2, A3, admin basics | DS-01 to DS-03, AR-01 |
+| L4 Fault tolerance | T3, T4, T5, failure detection, catch-up | TS-01, DS-01 |
+| L5 Observability and admin security | A6, T6, C7, A4 | DS-03, TS-01 |
+
+### Second delivery (Go)
+
+Starts when the first delivery is accepted. The core (C1 to C8) is translated and must pass the same golden vectors and scenarios. The Ray adapters are replaced by our own runtime. See the component map for the part-by-part delta.
+
+### Progress on 2026-11-15
+
+| WP | State |
+|----|-------|
+| WP0.1 | Done. Package layout, `unittest` runner and the boundary test (2 tests) |
+| WP0.2 | Done. Results in [prototype-results](architecture/prototype-results.md): the codec works with a real `dig`, and a restarted Ray actor loses its state |
+| WP1.1 | Done. `names` and `codec` modules with 43 tests (round trips, RFC 1035 compression example, malformed input, random bytes) |
+| WP1.2 | Next |
+
+## 4. Working rules
+
+- One pull request per work package, with `Closes #N` once an issue exists for it, and at least one review before merge.
+- Commit format: `<type>(<scope>): <subject>` in English, imperative, lowercase.
+- The first delivery is the complete working system of P18, built on what Ray provides. Nothing else is prebuilt: besides Ray, only the Python standard library is used, and everything else is written by the team.
+- The core uses only the Python standard library. Ray appears only under `adapters/`.
+- Tests use the standard library `unittest`. A WP is done when its tests pass, its documents are updated and it is reviewed.
+- Implementation issues do not exist yet. Before the code track grows, the team should create one issue per WP so branches, pull requests and commits can reference them.
+
+## 5. Plan B
+
+Each rule needs a date once the delivery dates are known.
+
+| If | Then |
+|----|------|
+| DS-01 is not closed by the date set for it | Build L3 with a fixed primary and manual failover, and move leader election to the second delivery |
+| The Ray spike (WP0.2) shows that multi-node simulation is unstable on the team's machines | Report it to the professor and agree an alternative environment before building the Ray adapter |
+| The professor allows Go in the first delivery | Switch to option B of the ADR: Go core and front end, with Python and Ray only launching and supervising processes |
+
+## 6. Risks
+
+| Risk | Mitigation |
+|------|------------|
+| Ray hides the hard distributed problems, so delivery 1 teaches little about them | The semantics and test documents are written against the problems, not against what Ray provides |
+| The Python core drifts into Python-only habits and the translation to Go becomes a rewrite | The portability rules P1 to P10 of the ADR, checked by tests and by review |
+| Documents and code drift apart | Each WP names the document it implements, and the golden vectors come from the standards survey |
+| Requirements arrive late | The DNS subset is explicit and isolated in the codec and resolver, so changing it is local |
+
+## 7. Inputs still needed
+
+1. Dates of both deliveries and what the first one must demonstrate.
+2. ~~The official P18 bullets, for RQ-01.~~ Obtained from the course catalog on 2026-11-15 (`catalogo_proyectos_sistemas_distribuidos_2026_ES.pdf`, page 18). It lists ten functional bullets and the comparison references: Cloudflare Authoritative DNS, BIND, CoreDNS and RFC 1034 and 1035. It does not impose any replication, coordination, election, storage, placement or synchronization algorithm. It gives no dates and no grading rules.
+3. The professor's answer on Go with Ray and on third-party libraries.
+4. Owners of each module and document.
+5. Whether security of the administrative interface is optional. The P18 catalog lists "a protected administrative interface" inside the scope, so it is treated as required. In the Conference 1 audio the professor says that security is usually left out of distributed-systems projects and is typically one of the optional requirements. The transcript is noisy and this conflicts with the catalog. Confirm with the professor. Until then, layer L5 security stays in scope.
+
+**Evidence from the audio (Conference 1, part 13, noisy transcript).** The professor says Ray is a temporary tool, used in the first practices and in the first phase of the project to prototype and reach an MVP. For the final design the team must build the mechanisms by hand, and the professor wants to see how the team takes design decisions. This supports the two-delivery structure of ADR 0002 and means the design documents are graded work, not only the code.
