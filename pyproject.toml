@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "p18-dns"
+version = "0.0.0"
+description = "Distributed authoritative DNS service (P18, Distributed Systems 2026)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+# Ray is only used by the adapters of the first delivery (see docs/adr/0002).
+ray = ["ray"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
