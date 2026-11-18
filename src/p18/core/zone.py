@@ -1,0 +1,243 @@
+"""Zone model (component C2).
+
+A zone is an immutable value: a name (the apex), a version, and record sets
+keyed by owner name and type. A change builds a new value that shares the
+record sets it did not touch, so a reader holding the old value never sees a
+partial change (R5.3). The caller publishes the new value by replacing one
+reference.
+
+The validity rules are those of docs/design/data-persistence-security.md
+section 2.2. Every constructor validates the whole result and returns
+``(value, error)``; ``error`` is ``None`` on success. The same input gives the
+same result on every node.
+
+Record sets have one TTL, no duplicate values, and class IN. Rdata uses the
+typed classes of the codec. Order of values is kept as written but carries no
+meaning.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from .codec import (
+    A,
+    AAAA,
+    MX,
+    SOA,
+    TXT,
+    CLASS_IN,
+    NameData,
+    ResourceRecord,
+    TYPE_A,
+    TYPE_AAAA,
+    TYPE_CNAME,
+    TYPE_MX,
+    TYPE_NS,
+    TYPE_SOA,
+    TYPE_TXT,
+)
+from .names import Name
+
+# Record types a zone may hold. PTR and the rest are out of scope (RQ-01 section 5).
+SUPPORTED_TYPES = (TYPE_A, TYPE_NS, TYPE_CNAME, TYPE_SOA, TYPE_MX, TYPE_TXT, TYPE_AAAA)
+
+# Limits [proposal of DS-03 section 2.3].
+MAX_RECORDS_PER_ZONE = 10_000
+MAX_VALUES_PER_RRSET = 64
+
+MAX_TTL = 2**31 - 1  # RFC 2181 section 8
+_U16 = 0xFFFF
+_U32 = 0xFFFFFFFF
+
+_RDATA_CLASS = {
+    TYPE_A: A,
+    TYPE_AAAA: AAAA,
+    TYPE_NS: NameData,
+    TYPE_CNAME: NameData,
+    TYPE_MX: MX,
+    TYPE_SOA: SOA,
+    TYPE_TXT: TXT,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneError:
+    """Why a zone or a record set was refused. ``code`` is the stable identifier of DS-03."""
+
+    code: str
+    detail: str = ""
+
+    def __str__(self) -> str:
+        return "%s: %s" % (self.code, self.detail) if self.detail else self.code
+
+
+@dataclass(frozen=True, slots=True)
+class RRset:
+    """Records with the same owner name and type, all with one TTL. Build with make_rrset."""
+
+    name: Name
+    rtype: int
+    ttl: int
+    rdata: tuple
+
+    def records(self) -> tuple[ResourceRecord, ...]:
+        """The set as codec records, ready for a message section."""
+        return tuple(ResourceRecord(self.name, self.rtype, CLASS_IN, self.ttl, rd) for rd in self.rdata)
+
+
+def _check_rdata(rtype: int, rd: object) -> str | None:
+    expected = _RDATA_CLASS[rtype]
+    if not isinstance(rd, expected):
+        return "rdata is not %s" % expected.__name__
+    if rtype == TYPE_A and len(rd.address) != 4:
+        return "A address must have 4 octets"
+    if rtype == TYPE_AAAA and len(rd.address) != 16:
+        return "AAAA address must have 16 octets"
+    if rtype == TYPE_MX and not 0 <= rd.preference <= _U16:
+        return "MX preference out of range"
+    if rtype == TYPE_SOA:
+        for value in (rd.serial, rd.refresh, rd.retry, rd.expire, rd.minimum):
+            if not 0 <= value <= _U32:
+                return "SOA number out of range"
+    if rtype == TYPE_TXT:
+        if not rd.strings:
+            return "TXT needs at least one string"
+        if any(len(s) > 255 for s in rd.strings):
+            return "TXT string longer than 255 octets"
+    return None
+
+
+def _check_rrset(rrset: RRset) -> ZoneError | None:
+    where = "%s type %d" % (rrset.name.to_text(), rrset.rtype)
+    if rrset.rtype not in SUPPORTED_TYPES:
+        return ZoneError("invalid_rdata", "%s: type not supported" % where)
+    if not isinstance(rrset.ttl, int) or not 0 <= rrset.ttl <= MAX_TTL:
+        return ZoneError("invalid_ttl", "%s: TTL must be between 0 and %d" % (where, MAX_TTL))
+    if not rrset.rdata:
+        return ZoneError("invalid_rdata", "%s: empty record set" % where)
+    if len(rrset.rdata) > MAX_VALUES_PER_RRSET:
+        return ZoneError("limit_exceeded", "%s: more than %d values" % (where, MAX_VALUES_PER_RRSET))
+    if rrset.rtype in (TYPE_CNAME, TYPE_SOA) and len(rrset.rdata) != 1:
+        code = "cname_conflict" if rrset.rtype == TYPE_CNAME else "soa_invalid"
+        return ZoneError(code, "%s: exactly one value is allowed" % where)
+    for rd in rrset.rdata:
+        problem = _check_rdata(rrset.rtype, rd)
+        if problem:
+            return ZoneError("invalid_rdata", "%s: %s" % (where, problem))
+    return None
+
+
+def make_rrset(name: Name, rtype: int, ttl: int, rdata) -> tuple[RRset | None, ZoneError | None]:
+    """Validate the values, drop duplicates (the first spelling wins) and build a record set."""
+    unique = []
+    for rd in rdata:
+        if rd not in unique:
+            unique.append(rd)
+    rrset = RRset(name, rtype, ttl, tuple(unique))
+    error = _check_rrset(rrset)
+    return (None, error) if error else (rrset, None)
+
+
+class Zone:
+    """An immutable zone. Build with make_zone; change with with_rrset, without_rrset, with_version."""
+
+    __slots__ = ("apex", "version", "_by_name", "_count", "_names")
+
+    def __init__(self, apex: Name, version: int, by_name: dict, count: int) -> None:
+        self.apex = apex
+        self.version = version
+        self._by_name = by_name
+        self._count = count
+        self._names: frozenset | None = None
+
+    @property
+    def record_count(self) -> int:
+        return self._count
+
+    @property
+    def soa(self) -> RRset:
+        return self._by_name[self.apex][TYPE_SOA]
+
+    def rrset(self, name: Name, rtype: int) -> RRset | None:
+        return self._by_name.get(name, {}).get(rtype)
+
+    def rrsets_at(self, name: Name):
+        """Read-only map from type to record set for an owner name. Empty if there is none."""
+        return MappingProxyType(self._by_name.get(name, {}))
+
+    def rrsets(self) -> tuple[RRset, ...]:
+        """Every record set, grouped by owner in the order the owners were first written."""
+        return tuple(rs for types in self._by_name.values() for rs in types.values())
+
+    def name_exists(self, name: Name) -> bool:
+        """True if the name owns a record set or lies above one (an empty non-terminal, RFC 8020)."""
+        if name in self._by_name:
+            return True
+        names = self._names
+        if names is None:
+            found = set()
+            for owner in self._by_name:
+                node = owner
+                while node != self.apex and node.key:
+                    node = node.parent()
+                    found.add(node)
+            names = self._names = frozenset(found)
+        return name in names
+
+    def with_version(self, version: int) -> Zone:
+        return Zone(self.apex, version, self._by_name, self._count)
+
+    def with_rrset(self, rrset: RRset) -> tuple[Zone | None, ZoneError | None]:
+        """Add the record set or replace the one with the same owner and type."""
+        merged = list(self.rrsets())
+        for i, old in enumerate(merged):
+            if old.name == rrset.name and old.rtype == rrset.rtype:
+                merged[i] = rrset
+                break
+        else:
+            merged.append(rrset)
+        return make_zone(self.apex, merged, self.version)
+
+    def without_rrset(self, name: Name, rtype: int) -> tuple[Zone | None, ZoneError | None]:
+        """Remove a record set. The result must still be a valid zone."""
+        if self.rrset(name, rtype) is None:
+            return None, ZoneError("no_such_rrset", "%s type %d" % (name.to_text(), rtype))
+        kept = [rs for rs in self.rrsets() if not (rs.name == name and rs.rtype == rtype)]
+        return make_zone(self.apex, kept, self.version)
+
+
+def make_zone(apex: Name, rrsets, version: int = 0) -> tuple[Zone | None, ZoneError | None]:
+    """Check every validity rule and build a zone from record sets."""
+    by_name: dict[Name, dict[int, RRset]] = {}
+    count = 0
+    for rs in rrsets:
+        error = _check_rrset(rs)
+        if error:
+            return None, error
+        where = "%s type %d" % (rs.name.to_text(), rs.rtype)
+        if not rs.name.is_subdomain_of(apex):
+            return None, ZoneError("name_outside_zone", "%s is not inside %s" % (rs.name.to_text(), apex.to_text()))
+        if b"*" in rs.name.key:
+            return None, ZoneError("wildcard_name", "%s: wildcard owner names are not supported" % rs.name.to_text())
+        if rs.rtype == TYPE_NS and rs.name != apex:
+            return None, ZoneError("ns_below_apex", "%s: delegations are not supported" % rs.name.to_text())
+        types = by_name.setdefault(rs.name, {})
+        if rs.rtype in types:
+            return None, ZoneError("duplicate_rrset", where)
+        types[rs.rtype] = rs
+        count += len(rs.rdata)
+        if count > MAX_RECORDS_PER_ZONE:
+            return None, ZoneError("limit_exceeded", "more than %d records in a zone" % MAX_RECORDS_PER_ZONE)
+    for name, types in by_name.items():
+        if TYPE_CNAME in types:
+            if name == apex:
+                return None, ZoneError("apex_cname", "the apex cannot have a CNAME")
+            if len(types) > 1:
+                return None, ZoneError("cname_conflict", "%s has a CNAME and other data" % name.to_text())
+    apex_types = by_name.get(apex, {})
+    if TYPE_SOA not in apex_types:
+        return None, ZoneError("soa_invalid", "the apex has no SOA record")
+    if TYPE_NS not in apex_types:
+        return None, ZoneError("last_apex_ns", "the apex has no NS record")
+    return Zone(apex, version, by_name, count), None
