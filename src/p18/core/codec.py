@@ -8,8 +8,8 @@ Converts between wire bytes and typed messages, following RFC 1035 sections
   Bytes after the last section are ignored.
 - Encoding validates its input and returns ``(bytes, error)``. Names of the
   RFC 1035 types (NS, CNAME, SOA, PTR, MX) are compressed when ``compress`` is
-  true. Compression matches case-insensitively, so a repeated name takes the
-  case of its first occurrence.
+  true. Compression matches the exact labels, so every name keeps its own case
+  on the wire (a server answers with the case of its stored data, R3.6).
 - The codec does not limit message size. Truncation belongs to the resolver and
   the front end.
 - Types outside the supported set keep their RDATA as opaque bytes (``Raw``).
@@ -383,10 +383,10 @@ class _Writer:
         self.buf += value.to_bytes(4, "big")
 
     def name(self, name: Name, compress: bool) -> None:
-        labels, key = name.labels, name.key
+        labels = name.labels
         for i in range(len(labels)):
             if compress and self.compress:
-                suffix = key[i:]
+                suffix = labels[i:]  # exact labels: a name keeps its own case on the wire
                 offset = self.offsets.get(suffix)
                 if offset is not None:
                     self.u16(0xC000 | offset)

@@ -138,6 +138,19 @@ class RecordTypesTest(unittest.TestCase):
         self.assertIn(b"\x03WwW\x07ExAmPlE", data)
         self.assertEqual(decode_ok(data).questions[0].name.labels[0], b"WwW")
 
+    def test_every_name_keeps_its_own_case_even_when_a_name_with_other_case_came_first(self):
+        question = Question(n("WwW.ExAmPlE.com"), TYPE_A)
+        stored = ResourceRecord(n("www.example.com"), TYPE_A, CLASS_IN, 1, A(b"\x01\x02\x03\x04"))
+        decoded = decode_ok(encode_ok(Message(questions=(question,), answers=(stored,))))
+        self.assertEqual(decoded.questions[0].name.to_text(), "WwW.ExAmPlE.com.")
+        self.assertEqual(decoded.answers[0].name.to_text(), "www.example.com.")
+
+    def test_a_repeated_name_with_the_same_case_is_still_compressed(self):
+        question = Question(n("www.example.com"), TYPE_A)
+        answer = ResourceRecord(n("www.example.com"), TYPE_A, CLASS_IN, 1, A(b"\x01\x02\x03\x04"))
+        message = Message(questions=(question,), answers=(answer,))
+        self.assertLess(len(encode_ok(message)), len(encode_ok(message, compress=False)))
+
 
 class MalformedInputTest(unittest.TestCase):
     def assert_rejected(self, data, fragment=None):
