@@ -1,8 +1,8 @@
 """Store core (C6): the on-disk formats of DS-03 section 6.
 
-This module holds the record framing, the encoding of log entries and snapshots, and the
-`Store` that keeps the term, the vote, the log and the snapshots in files. The hint and
-the rest of the recovery procedure come next, in the same module.
+This module holds the record framing, the encoding of log entries, snapshots, the hint
+and `meta`, and the `Store` that keeps them in files. The recovery procedure that reads
+them all back comes next, in the same module.
 
 Every file of a node except snapshots is a sequence of records [DS-03 6.2]:
 
@@ -62,6 +62,10 @@ _SNAPSHOT_LENGTH = struct.Struct(">Q")
 _DIGEST_SIZE = 32
 _SNAPSHOT_NAME = re.compile(r"snapshots/([0-9]{20})\.snap")
 _SNAPSHOT_FIELDS = frozenset(("index", "term"))  # added by the store, so the state cannot use them
+
+HINT = "hint"
+META = "meta"
+FORMAT_VERSION = 1  # of the files of a node; `meta` holds it
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +282,75 @@ def snapshot_indexes(files: FileStore) -> List[int]:
     return sorted(int(match.group(1)) for match in matches if match is not None)
 
 
+@dataclass(frozen=True, slots=True)
+class Hint:
+    """What a node knew when it was last current [DS-03 6.2]. It is never needed for safety."""
+
+    last_current_ms: int  # wall-clock time in ms of the end of the last freshness lease
+    commit: int  # the highest commit index the node had learned
+
+
+def decode_hint(data: Optional[bytes]) -> Optional[Hint]:
+    """The hint in the file, or None if it is missing or damaged.
+
+    A lost hint is not an error [DS-03 6.5 step 6]: the node starts Expired, which errs
+    toward not answering, and replays nothing until a leader announces the commit.
+    """
+    value = _single_record(data)
+    if not (isinstance(value, dict) and value.keys() == {"last_current_ms", "commit"}
+            and _is_int(value["last_current_ms"]) and value["last_current_ms"] >= 0
+            and _is_int(value["commit"]) and value["commit"] >= 0):
+        return None
+    return Hint(value["last_current_ms"], value["commit"])
+
+
+@dataclass(frozen=True, slots=True)
+class Meta:
+    """Whose files these are, written once when the node is created [DS-03 6.1]."""
+
+    node: str
+    group: str
+
+
+def encode_meta(meta: Meta) -> bytes:
+    if not (isinstance(meta.node, str) and meta.node and isinstance(meta.group, str) and meta.group):
+        raise ValueError("the node and the group must be names")
+    payload, error = encode_json({"format": FORMAT_VERSION, "node": meta.node, "group": meta.group})
+    return _framed(payload, error)
+
+
+def decode_meta(data: bytes) -> Tuple[Optional[Meta], Optional[StoreError]]:
+    """The owner of the files, or why they cannot be used.
+
+    The format is checked first and alone, so that a later version of `meta` with other
+    fields is reported as `unknown_format` and not as damage.
+    """
+    value = _single_record(data)
+    if not (isinstance(value, dict) and _is_int(value.get("format")) and value["format"] >= 1):
+        return None, StoreError("damaged_meta", "not a record with a format version")
+    if value["format"] != FORMAT_VERSION:
+        return None, StoreError("unknown_format", "format %d, this version reads %d"
+                                % (value["format"], FORMAT_VERSION))
+    if not (value.keys() == {"format", "node", "group"} and isinstance(value["node"], str) and value["node"]
+            and isinstance(value["group"], str) and value["group"]):
+        return None, StoreError("damaged_meta", "not a node and a group")
+    return Meta(value["node"], value["group"]), None
+
+
+def _single_record(data: Optional[bytes]) -> object:
+    """The JSON value of a file that holds one record, or None if it is missing or damaged.
+
+    These files are written with an atomic replace, so a torn record is damage too.
+    """
+    if data is None:
+        return None
+    scan = read_records(data)
+    if scan.tail is not Tail.CLEAN or len(scan.records) != 1:
+        return None
+    value, error = decode_json(scan.records[0].payload)
+    return value if error is None else None
+
+
 def segment_path(first: int) -> str:
     """The file of the segment whose first entry is `first`. The fixed width keeps names in index order."""
     return "%s%020d.seg" % (LOG_DIR, first)
@@ -388,6 +461,15 @@ class Store:
             if index not in kept:
                 self._files.remove(snapshot_path(index))
 
+    def save_hint(self, hint: Hint) -> None:
+        """Replace the hint. The node calls it at most once per second (tau) while it is fresh,
+        and when it stops being fresh [DS-03 6.3]: the store has no clock to limit it."""
+        if not (_is_int(hint.last_current_ms) and hint.last_current_ms >= 0
+                and _is_int(hint.commit) and hint.commit >= 0):
+            raise ValueError("the hint holds integers from 0")
+        payload, error = encode_json({"last_current_ms": hint.last_current_ms, "commit": hint.commit})
+        self._files.replace(HINT, _framed(payload, error))
+
     def _cut(self, from_index: int) -> Optional[_Segment]:
         """Drop the entries from `from_index` on. Returns the segment that was truncated, if any."""
         while self._segments and self._segments[-1].first >= from_index:
@@ -420,16 +502,11 @@ def _read_hardstate(data: Optional[bytes], has_log: bool
         if has_log:  # a node appends entries only after it saved a term
             return None, StoreError("damaged_hardstate", "missing while a log exists")
         return (0, None), None  # a new node
-    scan = read_records(data)
-    if scan.tail is not Tail.CLEAN or len(scan.records) != 1:
-        return None, StoreError("damaged_hardstate", "not one whole record")  # it is replaced, never torn
-    value, error = decode_json(scan.records[0].payload)
-    if error is not None:
-        return None, StoreError("damaged_hardstate", error)
+    value = _single_record(data)
     if not (isinstance(value, dict) and value.keys() == {"term", "voted_for"}
             and _is_int(value["term"]) and value["term"] >= 0
             and (value["voted_for"] is None or isinstance(value["voted_for"], str))):
-        return None, StoreError("damaged_hardstate", "not a term and a vote")
+        return None, StoreError("damaged_hardstate", "not one record with a term and a vote")
     return (value["term"], value["voted_for"]), None
 
 
