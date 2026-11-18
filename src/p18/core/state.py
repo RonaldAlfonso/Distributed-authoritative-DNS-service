@@ -1,0 +1,303 @@
+"""The replicated state machine: log entries and how a node applies them (docs/design/data-persistence-security.md sections 2 to 4).
+
+Every node applies the same committed entries in the same order and reaches the same
+zones, the same deduplication table and the same hashes. That holds because ``apply``
+uses nothing but the entry and the state: no clock, no randomness, no input or output.
+
+- The **version** of a zone is the index of the last entry that changed it. The SOA
+  serial that nodes publish is that index modulo 2^32, and an SOA serial sent by the
+  administrator is ignored (section 3). An entry that changes nothing leaves both as
+  they were.
+- An operation **fails as a whole**. A batch either changes the zone once or is rejected
+  and says which item broke it. A rejected entry is still a committed entry: every node
+  rejects it with the same code.
+- The **deduplication table** is part of the state. An ID applied twice with the same
+  principal and content gives the first outcome again. The same ID with other content is
+  rejected with ``id_reused``.
+
+``apply`` raises ``ValueError`` only when it is called out of order, which is a bug of the
+caller. A damaged entry is not a bug of the caller: it is rejected as ``malformed``.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import Mapping
+
+from . import canonical, ops
+from .codec import NameData, TYPE_NS, TYPE_SOA
+from .dedup import CAP, RETAIN_MS, DedupRecord, DedupTable
+from .dnscanon import canonical_rdata, name_order_key
+from .names import Name
+from .zone import RRset, Zone, ZoneError, make_rrset, make_zone
+from .zonehash import zone_hash_hex
+
+MAX_ZONES = 64
+MAX_ID_LENGTH = 64
+MAX_PRINCIPAL_LENGTH = 256
+_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_SERIAL_MASK = 0xFFFFFFFF
+
+OP = "op"
+NOOP = "noop"
+
+
+@dataclass(frozen=True, slots=True)
+class Command:
+    """What a log entry carries besides its index and term (the fields ``k id p at op`` of DS-03 4.4)."""
+
+    kind: str  # "op" or "noop"
+    op_id: str = ""
+    principal: str = ""
+    at: int = 0  # the leader's time in milliseconds when it received the request: used only to evict old IDs
+    op: ops.Operation | None = None
+    malformed: str = ""  # why an operation entry could not be read; apply rejects it
+
+
+NOOP_COMMAND = Command(NOOP)
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """The result of applying one operation entry."""
+
+    accepted: bool
+    code: str  # "applied" or "no_change" when accepted, else the rejection code of DS-03 2.2
+    version: int | None  # the version of the zone after the entry, when the zone still exists
+    index: int  # the log index this outcome belongs to (the first one for a duplicate)
+    detail: str = ""  # for a batch, which item failed
+    duplicate: bool = False  # the ID had been applied before: this is the recorded outcome
+
+
+# --- entries as bytes ----------------------------------------------------------------------------
+
+
+def make_operation_command(op_id: str, principal: str, at: int, op: ops.Operation) -> tuple[Command | None, str | None]:
+    if not isinstance(op_id, str) or _ID.fullmatch(op_id) is None:
+        return None, "an operation ID has 1 to %d characters from A-Z a-z 0-9 - _" % MAX_ID_LENGTH
+    if not isinstance(principal, str) or not 1 <= len(principal) <= MAX_PRINCIPAL_LENGTH:
+        return None, "a principal has 1 to %d characters" % MAX_PRINCIPAL_LENGTH
+    if not isinstance(at, int) or isinstance(at, bool) or not 0 <= at <= canonical.INT_MAX:
+        return None, "at must be a non-negative integer"
+    if not isinstance(op, ops.Operation):
+        return None, "op is not an Operation"
+    return Command(OP, op_id, principal, at, op), None
+
+
+def command_to_json(command: Command) -> dict:
+    if command.kind == NOOP:
+        return {"k": NOOP}
+    return {"k": OP, "id": command.op_id, "p": command.principal, "at": command.at, "op": ops.to_json(command.op)}
+
+
+def encode_entry(index: int, term: int, command: Command) -> bytes:
+    """The canonical bytes of a log entry: what the log file and the wire hold."""
+    obj = {"i": index, "t": term, **command_to_json(command)}
+    data, error = canonical.encode_json(obj)
+    if error is not None:
+        raise ValueError(error)
+    return data
+
+
+def decode_entry(data: bytes) -> tuple[tuple[int, int, Command] | None, str | None]:
+    """Read an entry. An entry whose operation cannot be read still decodes, with ``malformed`` set, because
+    it is in the log and every node must reject it the same way. An entry whose frame is damaged does not."""
+    obj, error = canonical.decode_json(data)
+    if error is not None:
+        return None, error
+    if not isinstance(obj, dict):
+        return None, "an entry must be an object"
+    index, term, kind = obj.get("i"), obj.get("t"), obj.get("k")
+    for name, value in (("i", index), ("t", term)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return None, "field %s must be a non-negative integer" % name
+    if kind == NOOP:
+        if set(obj) != {"i", "t", "k"}:
+            return None, "a no-op entry has only the fields i t k"
+        return (index, term, NOOP_COMMAND), None
+    if kind != OP:
+        return None, "unknown entry kind %r" % (kind,)
+    if set(obj) != {"i", "t", "k", "id", "p", "at", "op"}:
+        return None, "an operation entry has the fields i t k id p at op"
+    op, problem = ops.from_json(obj["op"])
+    if problem is not None:
+        op_id, principal, at = obj["id"], obj["p"], obj["at"]
+        valid = isinstance(op_id, str) and isinstance(principal, str) and isinstance(at, int) and not isinstance(at, bool)
+        return (index, term, Command(OP, op_id if valid else "", principal if valid else "", at if valid else 0, None, problem)), None
+    command, problem = make_operation_command(obj["id"], obj["p"], obj["at"], op)
+    if problem is not None:
+        return (index, term, Command(OP, "", "", 0, None, problem)), None
+    return (index, term, command), None
+
+
+# --- zone changes --------------------------------------------------------------------------------
+
+
+def _same_rrset(old: RRset, new: RRset) -> bool:
+    """Equal as data. The SOA serial is derived, so it does not count."""
+    if old.rtype != new.rtype or old.ttl != new.ttl or len(old.rdata) != len(new.rdata):
+        return False
+    if old.rtype == TYPE_SOA:
+        return replace(old.rdata[0], serial=0) == replace(new.rdata[0], serial=0)
+    return {canonical_rdata(old.rtype, v) for v in old.rdata} == {canonical_rdata(new.rtype, v) for v in new.rdata}
+
+
+def _unchanged(old: Zone, new: Zone, items) -> bool:
+    """True if every record set the operation touched is as it was. The rest of the zone cannot have changed."""
+    for key in {(item.name, item.rtype) for item in items}:
+        before, after = old.rrset(*key), new.rrset(*key)
+        if (before is None) != (after is None) or (before is not None and not _same_rrset(before, after)):
+            return False
+    return True
+
+
+def _stamp(zone: Zone, index: int) -> tuple[Zone | None, ZoneError | None]:
+    """Give a changed zone its version and the serial derived from it."""
+    soa = zone.soa
+    stamped, error = make_rrset(soa.name, TYPE_SOA, soa.ttl, (replace(soa.rdata[0], serial=index & _SERIAL_MASK),))
+    if error is not None:
+        return None, error
+    changed, error = zone.with_rrset(stamped)
+    return (None, error) if error else (changed.with_version(index), None)
+
+
+class _Fail(Exception):
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code, self.detail = code, detail
+
+
+def _put(zone: Zone, item: ops.Put) -> Zone:
+    rrset, error = make_rrset(item.name, item.rtype, item.ttl, item.rdata)
+    if error is not None:
+        raise _Fail(error.code, error.detail)
+    existing = zone.rrset(item.name, item.rtype)
+    if existing is not None and _same_rrset(existing, rrset):
+        return zone
+    changed, error = zone.with_rrset(rrset)
+    if error is not None:
+        raise _Fail(error.code, error.detail)
+    return changed
+
+
+def _delete(zone: Zone, item: ops.Delete) -> Zone:
+    changed, error = zone.without_rrset(item.name, item.rtype)
+    if error is not None:
+        raise _Fail(error.code, error.detail)
+    return changed
+
+
+# --- the state -----------------------------------------------------------------------------------
+
+
+class ReplicatedState:
+    """The zones and the deduplication table of one node, changed only by ``apply``."""
+
+    def __init__(self, retain_ms: int = RETAIN_MS, cap: int = CAP, max_zones: int = MAX_ZONES) -> None:
+        self._zones: dict[Name, Zone] = {}
+        self._max_zones = max_zones
+        self._dedup = DedupTable(retain_ms, cap)
+        self._hashes: dict[Name, tuple[Zone, str]] = {}
+        self.clock_hi = 0
+        self.last_applied = 0
+
+    def zones(self) -> Mapping[Name, Zone]:
+        """A read-only snapshot of the zones. It never changes afterwards: a later change builds a new mapping."""
+        return MappingProxyType(self._zones)
+
+    def lookup(self, op_id: str) -> DedupRecord | None:
+        return self._dedup.get(op_id)
+
+    def dedup_size(self) -> int:
+        return len(self._dedup)
+
+    def dedup_items(self) -> list:
+        """The remembered IDs and their records in the order applied: what a snapshot of the table holds."""
+        return self._dedup.items()
+
+    def digests(self) -> list[tuple[str, int, str]]:
+        """``(zone, version, hash)`` for every zone, in canonical name order: what a leader sends in its heartbeats."""
+        out = []
+        for apex in sorted(self._zones, key=name_order_key):
+            zone = self._zones[apex]
+            cached = self._hashes.get(apex)
+            if cached is None or cached[0] is not zone:
+                cached = self._hashes[apex] = (zone, zone_hash_hex(zone))
+            out.append((apex.to_text(), zone.version, cached[1]))
+        return out
+
+    def apply(self, index: int, term: int, command: Command) -> Outcome | None:
+        """Apply the next committed entry. Returns its outcome, or None for a no-op entry."""
+        if index != self.last_applied + 1:
+            raise ValueError("entries must be applied in order: expected %d, got %d" % (self.last_applied + 1, index))
+        self.last_applied = index
+        if command.kind == NOOP:
+            return None
+        if command.malformed or command.op is None:
+            return Outcome(False, "malformed", None, index, command.malformed)
+        self.clock_hi = max(self.clock_hi, command.at)
+        digest = ops.digest(command.op)
+        seen = self._dedup.get(command.op_id)
+        if seen is not None:
+            outcome = (
+                Outcome(seen.accepted, seen.code, seen.version, seen.index, duplicate=True)
+                if seen.principal == command.principal and seen.digest == digest
+                else Outcome(False, "id_reused", None, index)
+            )
+            self._dedup.evict(self.clock_hi)
+            return outcome
+        outcome = self._execute(command.op, index)
+        self._dedup.add(command.op_id, DedupRecord(command.principal, digest, outcome.accepted, outcome.code, outcome.version, index, command.at))
+        self._dedup.evict(self.clock_hi)
+        return outcome
+
+    def _execute(self, op: ops.Operation, index: int) -> Outcome:
+        try:
+            if op.kind == "create_zone":
+                return self._create(op, index)
+            zone = self._zones.get(op.zone)
+            if zone is None:
+                raise _Fail("no_such_zone", op.zone.to_text())
+            if op.if_version is not None and zone.version != op.if_version:
+                raise _Fail("version_mismatch", "the zone is at version %d" % zone.version)
+            if op.kind == "delete_zone":
+                self._replace_zones(lambda zones: zones.pop(op.zone))
+                return Outcome(True, "applied", None, index)
+            working = zone
+            for position, item in enumerate(op.items):
+                try:
+                    working = _put(working, item) if isinstance(item, ops.Put) else _delete(working, item)
+                except _Fail as failure:
+                    raise _Fail(failure.code, "item %d: %s" % (position, failure.detail) if op.kind == "batch" else failure.detail) from None
+            if _unchanged(zone, working, op.items):
+                return Outcome(True, "no_change", zone.version, index)
+            stamped, error = _stamp(working, index)
+            if error is not None:
+                raise _Fail(error.code, error.detail)
+            self._replace_zones(lambda zones: zones.__setitem__(op.zone, stamped))
+            return Outcome(True, "applied", index, index)
+        except _Fail as failure:
+            return Outcome(False, failure.code, None, index, failure.detail)
+
+    def _create(self, op: ops.Operation, index: int) -> Outcome:
+        if op.zone in self._zones:
+            raise _Fail("zone_exists", op.zone.to_text())
+        if len(self._zones) >= self._max_zones:
+            raise _Fail("limit_exceeded", "a group has at most %d zones" % self._max_zones)
+        soa, error = make_rrset(op.zone, TYPE_SOA, op.soa_ttl, (replace(op.soa, serial=index & _SERIAL_MASK),))
+        if error is not None:
+            raise _Fail(error.code, error.detail)
+        ns, error = make_rrset(op.zone, TYPE_NS, op.ns_ttl, tuple(NameData(name) for name in op.ns))
+        if error is not None:
+            raise _Fail(error.code, error.detail)
+        zone, error = make_zone(op.zone, [soa, ns], index)
+        if error is not None:
+            raise _Fail(error.code, error.detail)
+        self._replace_zones(lambda zones: zones.__setitem__(op.zone, zone))
+        return Outcome(True, "applied", index, index)
+
+    def _replace_zones(self, change) -> None:
+        """Copy, change, and swap, so a mapping handed out by ``zones()`` is never altered."""
+        copy = dict(self._zones)
+        change(copy)
+        self._zones = copy
