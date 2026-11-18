@@ -30,9 +30,11 @@ from .codec import NameData, TYPE_NS, TYPE_SOA
 from .dedup import CAP, RETAIN_MS, DedupRecord, DedupTable
 from .dnscanon import canonical_rdata, name_order_key
 from .names import Name
+from .names import parse_name
 from .zone import RRset, Zone, ZoneError, make_rrset, make_zone
 from .zonehash import zone_hash_hex
 
+SNAPSHOT_VERSION = 1
 MAX_ZONES = 64
 MAX_ID_LENGTH = 64
 MAX_PRINCIPAL_LENGTH = 256
@@ -331,3 +333,134 @@ class ReplicatedState:
         copy = dict(self._zones)
         change(copy)
         self._zones = copy
+
+    # --- snapshots -----------------------------------------------------------------------------
+
+    def snapshot_body(self) -> bytes:
+        """The whole state as canonical JSON: what C6 wraps in the snapshot envelope (DS-03 6.4).
+
+        It is deterministic. Zones and record sets are in canonical order, and the deduplication table is in the order
+        its entries were applied, so two nodes at the same index write the same bytes. A node that restored from a
+        snapshot writes, at the same index, the bytes it was given.
+        """
+        zones = []
+        for apex in sorted(self._zones, key=name_order_key):
+            zone = self._zones[apex]
+            rrsets = sorted(zone.rrsets(), key=lambda rs: (name_order_key(rs.name), rs.rtype))
+            zones.append({
+                "zone": apex.to_text(),
+                "version": zone.version,
+                "hash": zone_hash_hex(zone),
+                "rrsets": [{"name": rs.name.to_text(), "type": rs.rtype, "ttl": rs.ttl, "rdata": [ops.rdata_to_hex(rs.rtype, v) for v in rs.rdata]} for rs in rrsets],
+            })
+        dedup = [
+            {"id": op_id, "p": r.principal, "digest": r.digest, "accepted": r.accepted, "code": r.code, "version": r.version, "index": r.index, "at": r.at}
+            for op_id, r in self._dedup.items()
+        ]
+        body = {"version": SNAPSHOT_VERSION, "last_applied": self.last_applied, "clock_hi": self.clock_hi, "zones": zones, "dedup": dedup}
+        data, error = canonical.encode_json(body)
+        if error is not None:
+            raise ValueError(error)  # the state holds only what the encoder accepts: a failure here is a bug
+        return data
+
+    @classmethod
+    def from_snapshot(cls, data: bytes, retain_ms: int = RETAIN_MS, cap: int = CAP, max_zones: int = MAX_ZONES) -> tuple["ReplicatedState | None", str | None]:
+        """Rebuild a state from ``snapshot_body``. Everything is checked: the form, every zone against the rules of DS-03
+        2.2, the serial against the version, and the hash of every zone against the hash the snapshot carries."""
+        body, error = canonical.decode_json(data)
+        if error is not None:
+            return None, error
+        if not isinstance(body, dict) or set(body) != {"version", "last_applied", "clock_hi", "zones", "dedup"}:
+            return None, "a snapshot body has the fields version last_applied clock_hi zones dedup"
+        if body["version"] != SNAPSHOT_VERSION:
+            return None, "snapshot version %r is not supported" % (body["version"],)
+        last_applied, clock_hi = body["last_applied"], body["clock_hi"]
+        if not _non_negative(last_applied) or not _non_negative(clock_hi):
+            return None, "last_applied and clock_hi are non-negative integers"
+        if not isinstance(body["zones"], list) or not isinstance(body["dedup"], list):
+            return None, "zones and dedup are lists"
+        if len(body["zones"]) > max_zones:
+            return None, "a snapshot has at most %d zones" % max_zones
+        state = cls(retain_ms, cap, max_zones)
+        zones: dict[Name, Zone] = {}
+        for raw in body["zones"]:
+            zone, error = _zone_from_json(raw, last_applied)
+            if error is not None:
+                return None, error
+            if zone.apex in zones:
+                return None, "zone %s appears twice" % zone.apex.to_text()
+            zones[zone.apex] = zone
+        for raw in body["dedup"]:
+            record, error = _dedup_from_json(raw, last_applied)
+            if error is not None:
+                return None, error
+            if not state._dedup.add(raw["id"], record):
+                return None, "operation ID %s appears twice" % raw["id"]
+        state._zones = zones
+        state.last_applied, state.clock_hi = last_applied, clock_hi
+        return state, None
+
+
+def _non_negative(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= canonical.INT_MAX
+
+
+def _zone_from_json(raw, last_applied: int) -> tuple[Zone | None, str | None]:
+    if not isinstance(raw, dict) or set(raw) != {"zone", "version", "hash", "rrsets"}:
+        return None, "a zone has the fields zone version hash rrsets"
+    apex, error = parse_name(raw["zone"]) if isinstance(raw["zone"], str) else (None, "a zone name is a string")
+    if error is not None:
+        return None, "zone: %s" % error
+    version = raw["version"]
+    if not _non_negative(version) or not 1 <= version <= last_applied:
+        return None, "zone %s: the version must be between 1 and last_applied" % apex.to_text()
+    if not isinstance(raw["rrsets"], list):
+        return None, "zone %s: rrsets is a list" % apex.to_text()
+    rrsets = []
+    for item in raw["rrsets"]:
+        if not isinstance(item, dict) or set(item) != {"name", "type", "ttl", "rdata"}:
+            return None, "zone %s: a record set has the fields name type ttl rdata" % apex.to_text()
+        name, error = parse_name(item["name"]) if isinstance(item["name"], str) else (None, "a name is a string")
+        if error is not None:
+            return None, "zone %s: %s" % (apex.to_text(), error)
+        rtype = item["type"]
+        if not isinstance(item["rdata"], list) or isinstance(rtype, bool) or not isinstance(rtype, int):
+            return None, "zone %s: bad record set" % apex.to_text()
+        values = []
+        for text in item["rdata"]:
+            value, error = ops.rdata_from_hex(rtype, text)
+            if error is not None:
+                return None, "zone %s: %s" % (apex.to_text(), error)
+            values.append(value)
+        rrset, error = make_rrset(name, rtype, item["ttl"], values)
+        if error is not None:
+            return None, "zone %s: %s" % (apex.to_text(), error)
+        if len(rrset.rdata) != len(values):
+            return None, "zone %s: a record set has repeated values" % apex.to_text()
+        rrsets.append(rrset)
+    zone, error = make_zone(apex, rrsets, version)
+    if error is not None:
+        return None, "zone %s: %s" % (apex.to_text(), error)
+    if zone.soa.rdata[0].serial != version & _SERIAL_MASK:
+        return None, "zone %s: the SOA serial is not derived from the version" % apex.to_text()
+    if zone_hash_hex(zone) != raw["hash"]:
+        return None, "zone %s: the hash does not match its content" % apex.to_text()
+    return zone, None
+
+
+def _dedup_from_json(raw, last_applied: int) -> tuple[DedupRecord | None, str | None]:
+    if not isinstance(raw, dict) or set(raw) != {"id", "p", "digest", "accepted", "code", "version", "index", "at"}:
+        return None, "a deduplication record has the fields id p digest accepted code version index at"
+    if not isinstance(raw["id"], str) or _ID.fullmatch(raw["id"]) is None:
+        return None, "a deduplication record has a bad operation ID"
+    if not isinstance(raw["p"], str) or not 1 <= len(raw["p"]) <= MAX_PRINCIPAL_LENGTH:
+        return None, "a deduplication record has a bad principal"
+    if not isinstance(raw["digest"], str) or re.fullmatch(r"[0-9a-f]{64}", raw["digest"]) is None:
+        return None, "a deduplication record has a bad digest"
+    if not isinstance(raw["accepted"], bool) or not isinstance(raw["code"], str):
+        return None, "a deduplication record has a bad outcome"
+    if raw["version"] is not None and not _non_negative(raw["version"]):
+        return None, "a deduplication record has a bad version"
+    if not _non_negative(raw["index"]) or not 1 <= raw["index"] <= last_applied or not _non_negative(raw["at"]):
+        return None, "a deduplication record has a bad index or time"
+    return DedupRecord(raw["p"], raw["digest"], raw["accepted"], raw["code"], raw["version"], raw["index"], raw["at"]), None

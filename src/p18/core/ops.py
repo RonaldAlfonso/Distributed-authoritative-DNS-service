@@ -180,6 +180,16 @@ def _hex(rtype: int, rdata) -> str:
     return data.hex()
 
 
+def rdata_to_hex(rtype: int, rdata) -> str:
+    """The wire form of one value, without compression, in lowercase hexadecimal: how rdata is stored."""
+    return _hex(rtype, rdata)
+
+
+def rdata_from_hex(rtype: int, text) -> tuple[object | None, str | None]:
+    """The inverse of ``rdata_to_hex``. Uppercase, odd lengths and compressed names are refused."""
+    return _rdata(rtype, text)
+
+
 def _item_to_json(item) -> dict:
     if isinstance(item, Put):
         return {"kind": "put_rrset", "name": item.name.to_text(), "type": item.rtype, "ttl": item.ttl, "rdata": [_hex(item.rtype, v) for v in item.rdata]}
