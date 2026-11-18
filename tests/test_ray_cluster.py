@@ -1,0 +1,210 @@
+"""End to end on Ray: real actors, real processes, real UDP and the real `dig`.
+
+Needs Ray, which the system Python of this project does not have. Run it with the interpreter that does:
+
+    PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m unittest tests.test_ray_cluster
+
+Without Ray every test here is skipped.
+"""
+import importlib.util
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+from p18.core import ops, raft
+from p18.core.codec import A, SOA, TYPE_A
+from p18.core.names import parse_name
+
+HAS_RAY = importlib.util.find_spec("ray") is not None
+FAST = raft.Config(heartbeat_ms=20, election_min_ms=500, election_max_ms=1000, lease_ms=100, stepdown_ms=100, stale_window_ms=5000)
+ZONE = parse_name("example.com.")[0]
+
+
+def n(text):
+    return parse_name(text)[0]
+
+
+def ok(result):
+    value, error = result
+    assert error is None, error
+    return value
+
+
+def create():
+    return ok(ops.make_create_zone(ZONE, SOA(n("ns1.example.com."), n("admin.example.com."), 1, 3600, 600, 86400, 120), 300, [n("ns1.example.com.")], 300))
+
+
+def put(name, octet):
+    return ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n(name), TYPE_A, 60, [A(bytes([10, 0, 0, octet]))]))))
+
+
+def safe_stats(cluster, node_id):
+    """The stats of a node, or None while its actor is down or restarting."""
+    try:
+        return cluster.stats(node_id)
+    except Exception:
+        return None
+
+
+def restarted_and_fresh(cluster, node_id, boot_before):
+    """The node runs in a new process (its boot time changed) and says it is fresh."""
+    stats = safe_stats(cluster, node_id)
+    status = cluster.status(node_id)
+    return stats is not None and status is not None and stats["boot_ms"] != boot_before and status["regime"] == "fresh"
+
+
+def dig(port, name, qtype="A"):
+    """The answer lines of the real dig, or an empty string if it got none."""
+    done = subprocess.run(["dig", "@127.0.0.1", "-p", str(port), "+short", "+tries=1", "+time=2", name, qtype], capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+@unittest.skipUnless(HAS_RAY, "Ray is not installed")
+class RayCase(unittest.TestCase):
+    size = 3
+    key = None
+    durable = False  # True: the nodes keep their term, vote and log in files, so a restart reads them back
+
+    @classmethod
+    def setUpClass(cls):
+        from p18.adapters.cluster import RayCluster
+
+        cls.data_dir = tempfile.mkdtemp(prefix="p18-ray-") if cls.durable else None
+        cls.cluster = RayCluster(cls.size, raft_config=FAST, key=cls.key, data_dir=cls.data_dir).start()
+        cls.leader = cls.cluster.wait_for_leader(40)
+        assert cls.leader is not None, "no leader"
+        assert cls.cluster.wait_until(cls.cluster.all_fresh, 20), "nodes did not become fresh"
+        cls.boots = {i: cls.cluster.stats(i)["boot_ms"] for i in cls.cluster.ids}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.cluster.shutdown()
+        if cls.data_dir:
+            shutil.rmtree(cls.data_dir, ignore_errors=True)
+
+    def same_zones(self, ids=None):
+        reads = [self.cluster.ray.get(self.cluster.actors[i].read.remote("zones"), timeout=5) for i in (ids or self.cluster.ids)]
+        return len({repr(r) for r in reads}) == 1
+
+
+class HealthyClusterTest(RayCase):
+    def test_a_change_made_on_the_leader_is_answered_by_dig_on_every_node(self):
+        c = self.cluster
+        self.assertEqual(c.admin(self.leader, create(), "zone-1").code, "applied")
+        outcome = c.admin(self.leader, put("www.example.com.", 1), "rec-1")
+        self.assertEqual((outcome.status, outcome.code), ("accepted", "applied"))
+        for node_id in c.ids:
+            self.assertTrue(c.wait_until(lambda: dig(c.dns_port(node_id), "www.example.com") == "10.0.0.1", 10), node_id)
+        self.assertTrue(c.wait_until(self.same_zones, 10))
+
+    def test_a_follower_refuses_a_write_and_names_the_leader(self):
+        follower = next(i for i in self.cluster.ids if i != self.leader)
+        outcome = self.cluster.admin(follower, put("x.example.com.", 9), "to-follower")
+        self.assertEqual((outcome.status, outcome.code, outcome.leader), ("refused", "not_leader", self.leader))
+
+    def test_a_retry_with_the_same_id_is_not_applied_twice(self):
+        c = self.cluster
+        c.admin(self.leader, create(), "zone-1")
+        first = c.admin(self.leader, put("retry.example.com.", 5), "retry-1")
+        again = c.admin(self.leader, put("retry.example.com.", 5), "retry-1")
+        self.assertEqual((again.status, again.code, again.duplicate, again.index), (first.status, first.code, True, first.index))
+
+    def test_every_node_reports_fresh_with_the_same_version(self):
+        statuses = self.cluster.statuses()
+        self.assertEqual({s["regime"] for s in statuses.values()}, {"fresh"})
+        self.assertEqual(len({s["last_applied"] for s in statuses.values()}), 1)
+        self.assertEqual({s["role"] for s in statuses.values()}, {"leader", "follower"})
+
+    def test_frames_flow_between_actors_and_nothing_is_dropped(self):
+        c = self.cluster
+
+        def sent():
+            return sum(v for k, v in c.stats(self.leader)["node"].items() if k.startswith("frame_sent"))
+
+        self.assertTrue(c.wait_until(lambda: sent() > 100, 10), "the leader sends heartbeats about every 20 ms to each follower")
+        stats = c.stats(self.leader)
+        self.assertEqual(stats["boot_ms"], self.boots[self.leader], "the leader actor was restarted by Ray during the test")
+        self.assertEqual(stats.get("outbound_dropped", 0) + stats.get("inbox_dropped", 0) + stats.get("send_errors", 0), 0)
+
+    def test_a_write_becomes_visible_on_the_followers_quickly(self):
+        c = self.cluster
+        c.admin(self.leader, create(), "zone-1")
+        started = time.monotonic()
+        c.admin(self.leader, put("fast.example.com.", 7), "fast-1")
+        follower = next(i for i in c.ids if i != self.leader)
+        self.assertTrue(c.wait_until(lambda: dig(c.dns_port(follower), "fast.example.com") == "10.0.0.7", 5, step=0.02))
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    @unittest.skipUnless(shutil.which("dig"), "dig is not installed")
+    def test_dig_gets_nxdomain_and_refused_like_a_single_server(self):
+        port = self.cluster.dns_port(self.leader)
+        self.cluster.admin(self.leader, create(), "zone-1")
+        out = subprocess.run(["dig", "@127.0.0.1", "-p", str(port), "+noall", "+comments", "+tries=1", "nope.example.com", "A"], capture_output=True, text=True).stdout
+        self.assertIn("status: NXDOMAIN", out)
+        out = subprocess.run(["dig", "@127.0.0.1", "-p", str(port), "+noall", "+comments", "+tries=1", "www.other.org", "A"], capture_output=True, text=True).stdout
+        self.assertIn("status: REFUSED", out)
+
+
+class LeaderFailureTest(RayCase):
+    durable = True
+
+    def test_killing_the_leader_loses_nothing_and_the_node_comes_back_with_its_log_from_disk(self):
+        c = self.cluster
+        old = self.leader
+        self.assertEqual(c.admin(old, create(), "zone-1").code, "applied")
+        op = put("keep.example.com.", 3)
+        self.assertEqual(c.admin(old, op, "req-1").code, "applied")
+        rest = [i for i in c.ids if i != old]
+        self.assertTrue(c.wait_until(lambda: all(dig(c.dns_port(i), "keep.example.com") == "10.0.0.3" for i in rest), 10))
+        boot_before = c.stats(old)["boot_ms"]
+
+        c.kill(old)  # the process dies; Ray starts the actor again, on the same files
+        self.assertTrue(c.wait_until(lambda: c.leader() in rest, 30), "no new leader among the survivors")
+        new = c.leader()
+        self.assertTrue(c.wait_until(lambda: c.all_fresh(rest), 20))
+
+        again = c.admin(new, op, "req-1")  # the administrator never saw the answer, so it asks again
+        self.assertEqual((again.status, again.code, again.duplicate), ("accepted", "applied", True))
+        self.assertEqual(c.admin(new, put("after.example.com.", 4), "req-2").code, "applied")  # the group still takes writes
+
+        self.assertTrue(c.wait_until(lambda: restarted_and_fresh(c, old, boot_before), 40), "the restarted node never became fresh")
+        stats = c.stats(old)
+        self.assertGreaterEqual(stats["recovered_entries"], 3, "the restarted node should have read its log back from disk")
+        self.assertGreaterEqual(c.status(old)["term"], 1)  # and its term, not a blank 0
+        self.assertTrue(c.wait_until(lambda: self.same_zones(), 20))
+        self.assertEqual(dig(c.dns_port(old), "keep.example.com"), "10.0.0.3")
+        self.assertEqual(dig(c.dns_port(old), "after.example.com"), "10.0.0.4")
+
+
+class BlankRestartTest(RayCase):
+    """Without a data directory the disk is in memory: a restarted node starts blank and is refilled by the leader."""
+
+    def test_a_follower_without_files_comes_back_blank_and_catches_up(self):
+        c = self.cluster
+        self.assertEqual(c.admin(self.leader, create(), "zone-1").code, "applied")
+        self.assertEqual(c.admin(self.leader, put("blank.example.com.", 8), "rec-1").code, "applied")
+        follower = next(i for i in c.ids if i != self.leader)
+        self.assertTrue(c.wait_until(lambda: dig(c.dns_port(follower), "blank.example.com") == "10.0.0.8", 10))
+        boot_before = c.stats(follower)["boot_ms"]
+        c.kill(follower)
+        self.assertTrue(c.wait_until(lambda: restarted_and_fresh(c, follower, boot_before), 40))
+        self.assertEqual(c.stats(follower)["recovered_entries"], 0)  # nothing was on disk
+        self.assertTrue(c.wait_until(lambda: dig(c.dns_port(follower), "blank.example.com") == "10.0.0.8", 20))
+
+
+class AuthenticatedClusterTest(RayCase):
+    key = b"a-cluster-key-for-the-test-0123456"
+
+    def test_frames_with_a_mac_replicate_like_any_other(self):
+        c = self.cluster
+        self.assertEqual(c.admin(self.leader, create(), "zone-1").code, "applied")
+        follower = next(i for i in c.ids if i != self.leader)
+        self.assertTrue(c.wait_until(lambda: c.status(follower)["zones"] != [], 10))
+        stats = c.stats(follower)
+        self.assertEqual(sum(v for k, v in stats["node"].items() if k.startswith("frame_dropped")), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
