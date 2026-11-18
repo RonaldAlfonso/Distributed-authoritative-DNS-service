@@ -15,21 +15,25 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from p18.core import raft
-from p18.core.raft import Config, Entry, RaftNode
+from p18.core.raft import Config, Entry, RaftNode, Restored
 
 TICK_MS = 10
 
 
 class MemStorage:
-    """In-memory stable storage. It survives a simulated crash, the node object does not."""
+    """In-memory stable storage. It survives a simulated crash, the node object does not.
+
+    The simulator's state machine is volatile, so a restarted node is restored with
+    `applied` 0 and applies its log again as commits are announced.
+    """
 
     def __init__(self):
         self.term = 0
         self.voted_for: Optional[str] = None
         self.log: List[Entry] = []
 
-    def load(self):
-        return (self.term, self.voted_for), list(self.log)
+    def restored(self) -> Restored:
+        return Restored(self.term, self.voted_for, tuple(self.log))
 
     def save_hard_state(self, term, voted_for):
         self.term, self.voted_for = term, voted_for
@@ -101,6 +105,7 @@ class Sim:
             node_id, peers, self.cfg, self.storage[node_id],
             rand=lambda lo, hi: self.rng.randint(lo, hi),
             apply=lambda index, entry, nid=node_id: self._on_apply(nid, index, entry),
+            restored=self.storage[node_id].restored(),
         )
         self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
 

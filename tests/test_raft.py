@@ -5,8 +5,8 @@ Set P18_SEEDS to run more seeds in the sweeps, for example `P18_SEEDS=300`.
 import os
 import unittest
 
-from p18.adapters.simcluster import Sim, run_chaos
-from p18.core.raft import EXPIRED, FRESH, STALE, Config
+from p18.adapters.simcluster import MemStorage, Sim, run_chaos
+from p18.core.raft import EXPIRED, FRESH, STALE, AppendEntries, Config, Entry, RaftNode, Restored
 
 SEEDS = int(os.environ.get("P18_SEEDS", "20"))
 
@@ -94,6 +94,38 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual({sim.nodes[i].last_applied for i in sim.ids}, {sim.max_commit})
         self.assertEqual(sim.storage[leader].log, sim.storage[majority[0]].log, "the stranded entry was replaced")
         self.assertEqual(sim.violations, [])
+
+
+class RestoredStateTest(unittest.TestCase):
+    """The node reads its state back (DS-03 6.5) and gives it to Raft, which never reads the disk."""
+
+    LOG = (Entry(1, None), Entry(1, "c1"), Entry(2, None), Entry(2, "c2"))
+
+    def node(self, restored=Restored()):
+        self.applied = []
+        return RaftNode("a", ["b", "c"], Config(), MemStorage(), rand=lambda low, high: low,
+                        apply=lambda index, entry: self.applied.append((index, entry)), restored=restored)
+
+    def test_a_new_node_starts_empty(self):
+        node = self.node()
+        self.assertEqual((node.term, node.voted_for, node.log), (0, None, []))
+        self.assertEqual((node.commit_index, node.last_applied), (0, 0))
+
+    def test_term_vote_and_log_come_from_the_restored_state(self):
+        node = self.node(Restored(term=2, voted_for="b", log=self.LOG))
+        self.assertEqual((node.term, node.voted_for, node.log), (2, "b", list(self.LOG)))
+        self.assertEqual((node.commit_index, node.last_applied), (0, 0))
+
+    def test_entries_already_applied_are_not_applied_again(self):
+        node = self.node(Restored(term=2, voted_for="b", log=self.LOG, applied=2))
+        self.assertEqual((node.commit_index, node.last_applied), (2, 2))
+        node.receive(0, "b", AppendEntries(term=2, leader="b", prev_index=4, prev_term=2, entries=(),
+                                           commit=4, ready=True, sent_at=0))
+        self.assertEqual(self.applied, [(3, self.LOG[2]), (4, self.LOG[3])])
+
+    def test_applied_entries_must_be_in_the_log(self):
+        with self.assertRaises(AssertionError):
+            self.node(Restored(term=2, log=self.LOG[:1], applied=2))
 
 
 class SweepTest(unittest.TestCase):
