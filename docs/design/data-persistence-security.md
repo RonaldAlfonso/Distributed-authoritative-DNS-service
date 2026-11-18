@@ -137,7 +137,15 @@ The leader adds `at` before appending. It is the only nondeterministic input an 
 
 ### 5.1 Canonical JSON
 
-Every JSON document that is stored, hashed or compared is encoded as **canonical JSON**: UTF-8, keys sorted by their code points, no spaces, integers only (no floating-point numbers), and no escaping except what JSON requires. Binary values such as rdata are lowercase hexadecimal strings. Python (`json.dumps` with `sort_keys`, `separators`, `ensure_ascii=False`) and Go (`encoding/json` over ordered maps) can produce the same bytes [inferred]. A golden test in each language checks this (TS-01).
+Every JSON document that is stored, hashed or compared is encoded as **canonical JSON**, so that equal values give equal bytes on every node and in both languages:
+
+- UTF-8 without a byte order mark, and no whitespace between tokens.
+- Object keys are unique strings, sorted by code point, which is the same as sorting their UTF-8 bytes.
+- Numbers are integers in the signed 64-bit range, in plain decimal: no fraction, no exponent, no `-0`, no leading zeros.
+- The other values are strings, `true`, `false`, `null`, arrays and objects. Binary values such as rdata are lowercase hexadecimal strings.
+- Inside strings only these are escaped: `"` as `\"`, `\` as `\\`, U+0008, U+0009, U+000A, U+000C and U+000D as `\b`, `\t`, `\n`, `\f`, `\r`, and the other characters below U+0020 as `\u00xx` with lowercase hexadecimal. Every other character, including U+007F, U+2028, U+2029, `/`, `<`, `>` and `&`, is written as its UTF-8 bytes.
+
+A reader accepts only this form: valid JSON written in any other form is refused, so two encodings of one value never coexist. Python's `json.dumps` with `sort_keys=True`, `separators=(",", ":")` and `ensure_ascii=False` writes this form, and `p18.core.canonical` adds the checks. Go's `encoding/json` does not: it escapes `<`, `>` and `&` unless told not to, and always escapes U+2028 and U+2029 [Go `encoding/json` documentation], so the Go version needs its own encoder. The golden vectors of `tests/test_canonical.py` fix the bytes for both languages (TS-01).
 
 ### 5.2 Zone hash (Q14)
 

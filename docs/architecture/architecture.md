@@ -60,6 +60,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Record framing done (WP2.1) |
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Request checking, signing, authorization, audit record of DS-03 section 8 | Layer L5 |
+| `core/canonical.py` | | Canonical JSON of DS-03 section 5.1, shared by C4, C6, C7 and C8 | Done |
 | `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
 | `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` and `ports/filestore.py` done |
 | `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator | Done (spike) |
