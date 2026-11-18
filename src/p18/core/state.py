@@ -239,6 +239,7 @@ class ReplicatedState:
         self._hashes: dict[Name, tuple[Zone, str]] = {}
         self.clock_hi = 0
         self.last_applied = 0
+        self.generation = 0  # grows every time the zones change, so a caller can tell cheaply
 
     def zones(self) -> Mapping[Name, Zone]:
         """A read-only snapshot of the zones. It never changes afterwards: a later change builds a new mapping."""
@@ -340,6 +341,7 @@ class ReplicatedState:
         copy = dict(self._zones)
         change(copy)
         self._zones = copy
+        self.generation += 1
 
     # --- snapshots -----------------------------------------------------------------------------
 
