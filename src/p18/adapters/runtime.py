@@ -1,0 +1,297 @@
+"""The runtime of a node: threads, queues and clocks around a ``NodeCore`` (docs/architecture/architecture.md sections 2, 4.3, 6).
+
+The core is a function from events to actions. This module is what runs it:
+
+- **One loop thread** owns the core. It takes events from a bounded inbox, calls ``handle``, and carries
+  out the actions. Nothing else touches the core, so the core needs no lock.
+- **Ticks** come from the loop itself, every ``tick_ms``.
+- **Frames from peers** are put in the inbox by ``deliver``, which never blocks: when the inbox is full the
+  newest frame is dropped and counted (R3.12: no unbounded queue). Administrative requests have their own
+  small queue; when it is full the answer is ``rate_limited`` at once.
+- **Frames to peers** go through one bounded queue and one thread per peer, so a slow or dead peer cannot
+  hold up the loop. A newer AppendEntries replaces an older one waiting for the same peer: the leader
+  resends from ``next_index`` every time, so the newer one carries everything the older one did.
+- **The view** is a reference, replaced by the loop and read without a lock by the DNS threads.
+- **DNS** is served by ``DnsFrontend`` on this node's address, reading that view.
+
+The runtime knows nothing about Ray: it needs a ``Transport`` and, for restarts, a storage. The Ray actor
+(``ray_node``) and the in-process network of the tests (``localnet``) both plug into it.
+"""
+from __future__ import annotations
+
+import collections
+import queue
+import random
+import threading
+import time
+from concurrent.futures import Future
+
+from p18.core import node as nodemod
+from p18.core.names import Name
+from p18.core.store import Store
+from p18.ports.sink import NullSink
+
+from .dns_frontend import DnsFrontend
+
+FRAME_APPEND_ENTRIES = 5
+_ADMIN_QUEUE = 256
+
+
+class RecoveryError(Exception):
+    """The disk of the node is damaged or unreadable: it must not start."""
+
+
+def monotonic_ms() -> float:
+    return time.monotonic() * 1000.0
+
+
+def wall_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class _Outbound:
+    """A bounded queue of frames for one peer, drained by its own thread."""
+
+    def __init__(self, dst: str, transport, capacity: int, on_error, on_drop) -> None:
+        self.dst, self.transport, self.capacity = dst, transport, capacity
+        self._on_error, self._on_drop = on_error, on_drop
+        self._frames: collections.deque = collections.deque()
+        self._cv = threading.Condition()
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, name="p18-out-" + dst, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        with self._cv:
+            self._stop = True
+            self._cv.notify()
+
+    def put(self, frame: bytes) -> None:
+        with self._cv:
+            if frame[5] == FRAME_APPEND_ENTRIES:
+                kept = [f for f in self._frames if f[5] != FRAME_APPEND_ENTRIES]
+                if len(kept) != len(self._frames):
+                    self._frames = collections.deque(kept)  # the newer heartbeat replaces the one still waiting
+            if len(self._frames) >= self.capacity:
+                self._on_drop()
+                return
+            self._frames.append(frame)
+            self._cv.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while not self._frames and not self._stop:
+                    self._cv.wait()
+                if self._stop:
+                    return
+                frame = self._frames.popleft()
+            try:
+                self.transport.send(self.dst, frame)
+            except Exception:  # a transport must not raise, but one that does must not kill the thread
+                self._on_error()
+
+
+class NodeRuntime:
+    def __init__(
+        self,
+        config: nodemod.NodeConfig,
+        storage,
+        transport,
+        clock=monotonic_ms,
+        wall=wall_ms,
+        rand=None,
+        sink=None,
+        dns_host: str | None = None,
+        dns_port: int = 0,
+        inbox_size: int = 1024,
+        outbound_size: int = 64,
+        tick_ms: float = 10.0,
+        restored=None,
+        state=None,
+    ) -> None:
+        """``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
+        store read back (see ``NodeCore``); without them the node starts as a new one. ``recover`` does both steps."""
+        self.config = config
+        self._clock, self._wall = clock, wall
+        self._sink = sink or NullSink()
+        self._core = nodemod.NodeCore(config, storage, rand or (lambda lo, hi: random.randint(lo, hi)), self._sink, restored, state)
+        self._inbox: queue.Queue = queue.Queue(maxsize=inbox_size)
+        self._admin_inbox: queue.Queue = queue.Queue(maxsize=_ADMIN_QUEUE)
+        self._tick_ms = tick_ms
+        self._futures: dict = {}
+        self._next_req = 0
+        self._lock = threading.Lock()  # guards _futures and _next_req, never held while the core runs
+        self._view = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="p18-loop-" + config.node_id, daemon=True)
+        self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop) for peer in config.peers}
+        self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view) if dns_host else None
+        self.stopped_reason: str | None = None
+        self._stats = collections.Counter()
+        self._stats["recovered_entries"] = len(restored.log) if restored is not None else 0  # log entries read back from disk at start
+
+    @classmethod
+    def recover(cls, config: nodemod.NodeConfig, files, transport, **options) -> "NodeRuntime":
+        """Open the store on ``files`` (a ``FileStore``) and build the runtime from what it read back: the term, the vote and
+        the log of the previous run, which the node replays as the leader announces commits. A damaged disk raises
+        ``RecoveryError``: the node must not start on data it cannot trust (DS-03 6.5)."""
+        opened, error = Store.open(files)
+        if error is not None:
+            raise RecoveryError(str(error))
+        store, restored = opened
+        return cls(config, store, transport, restored=restored, **options)
+
+    # --- lifecycle ---------------------------------------------------------------------------
+
+    def start(self) -> None:
+        self._do(self._core.start(self._clock()))
+        for out in self._out.values():
+            out.start()
+        self._thread.start()
+        if self._dns is not None:
+            self._dns.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for out in self._out.values():
+            out.stop()
+        if self._dns is not None:
+            self._dns.stop()
+        self._thread.join(timeout=2.0)
+        with self._lock:
+            pending, self._futures = list(self._futures.values()), {}
+        for future in pending:
+            if not future.done():
+                future.set_result(None)
+
+    @property
+    def view(self):
+        return self._view
+
+    @property
+    def dns_address(self):
+        return self._dns.address if self._dns is not None else None
+
+    def stats(self) -> dict:
+        out = dict(self._stats)
+        out["node"] = {nodemod._counter_name(k): v for k, v in self._core.counters.items()}
+        if self._dns is not None:
+            out["dns"] = self._dns.stats()
+        return out
+
+    # --- what the transport and the administrative path call ------------------------------------
+
+    def deliver(self, frame: bytes) -> None:
+        """A frame arrived from a peer. Never blocks: a full inbox drops the newest frame."""
+        try:
+            self._inbox.put_nowait(frame)
+        except queue.Full:
+            self._stats["inbox_dropped"] += 1
+
+    def admin(self, op, op_id: str, principal: str = "admin", timeout: float = 10.0) -> nodemod.AdminOutcome:
+        """Submit an operation and wait for its outcome. Blocks the caller, never the loop."""
+        future, req_id = self._new_future()
+        request = nodemod.AdminRequest(0.0, req_id, principal, op_id, op, self._wall())
+        try:
+            self._admin_inbox.put_nowait(request)
+        except queue.Full:
+            self._drop_future(req_id)
+            return nodemod.AdminOutcome("refused", "rate_limited")
+        try:
+            outcome = future.result(timeout=timeout)
+        except Exception:
+            self._drop_future(req_id)
+            return nodemod.AdminOutcome("unknown", "unknown", detail="no answer in time")
+        return outcome if outcome is not None else nodemod.AdminOutcome("unknown", "unknown", detail="the node stopped")
+
+    def read(self, what: str = "status", zone: Name | None = None, timeout: float = 5.0):
+        future, req_id = self._new_future()
+        try:
+            self._admin_inbox.put_nowait(nodemod.AdminRead(0.0, req_id, "admin", what, zone))
+        except queue.Full:
+            self._drop_future(req_id)
+            return None
+        try:
+            return future.result(timeout=timeout)
+        except Exception:
+            self._drop_future(req_id)
+            return None
+
+    # --- the loop ----------------------------------------------------------------------------
+
+    def _run(self) -> None:
+        next_tick = self._clock()
+        while not self._stop.is_set():
+            now = self._clock()
+            wait = max(0.0, next_tick - now) / 1000.0
+            try:
+                frame = self._inbox.get(timeout=min(wait, 0.05))
+            except queue.Empty:
+                frame = None
+            now = self._clock()
+            if frame is not None:
+                self._do(self._core.handle(nodemod.Frame(now, frame)))
+                for _ in range(63):  # a burst is taken together, but the tick must not starve
+                    try:
+                        frame = self._inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._do(self._core.handle(nodemod.Frame(self._clock(), frame)))
+            for _ in range(32):
+                try:
+                    request = self._admin_inbox.get_nowait()
+                except queue.Empty:
+                    break
+                now = self._clock()
+                self._do(self._core.handle(_with_time(request, now)))
+            now = self._clock()
+            if now >= next_tick:
+                self._do(self._core.handle(nodemod.Tick(now)))
+                next_tick = max(next_tick + self._tick_ms, now)
+
+    def _do(self, actions) -> None:
+        for action in actions:
+            if isinstance(action, nodemod.Send):
+                out = self._out.get(action.dst)
+                if out is not None:
+                    out.put(action.frame)
+            elif isinstance(action, nodemod.Publish):
+                self._view = action.view
+            elif isinstance(action, (nodemod.AdminReply, nodemod.ReadReply)):
+                payload = action.outcome if isinstance(action, nodemod.AdminReply) else action.data
+                with self._lock:
+                    future = self._futures.pop(action.req_id, None)
+                if future is not None and not future.done():
+                    future.set_result(payload)
+            elif isinstance(action, nodemod.Stop):
+                self.stopped_reason = action.reason
+                self._stop.set()
+
+    # --- small helpers -----------------------------------------------------------------------
+
+    def _new_future(self):
+        with self._lock:
+            self._next_req += 1
+            req_id = self._next_req
+            future = self._futures[req_id] = Future()
+        return future, req_id
+
+    def _drop_future(self, req_id) -> None:
+        with self._lock:
+            self._futures.pop(req_id, None)
+
+    def _count_send_error(self) -> None:
+        self._stats["send_errors"] += 1
+
+    def _count_out_drop(self) -> None:
+        self._stats["outbound_dropped"] += 1
+
+
+def _with_time(request, now: float):
+    """The request carries the time at which the loop takes it, not the time at which the caller made it."""
+    if isinstance(request, nodemod.AdminRequest):
+        return nodemod.AdminRequest(now, request.req_id, request.principal, request.op_id, request.op, request.wall_ms)
+    return nodemod.AdminRead(now, request.req_id, request.principal, request.what, request.zone)
