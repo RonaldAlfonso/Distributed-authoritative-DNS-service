@@ -160,12 +160,14 @@ class PositiveAnswerTest(unittest.TestCase):
         self.assertEqual(reply.authority, ())
         self.assertEqual(ask(self.view, "www.example.com.", rd=False).header.rd, False)
 
-    def test_names_match_without_case_and_the_query_case_is_echoed(self):
+    def test_names_match_without_case_the_question_keeps_the_query_case_and_the_answer_the_stored_case(self):
         reply = ask(self.view, "WWW.Example.COM.", TYPE_A)
         self.assertEqual(len(reply.answers), 2)
-        self.assertEqual(reply.answers[0].name.to_text(), "WWW.Example.COM.")
         self.assertEqual(reply.questions[0].name.to_text(), "WWW.Example.COM.")
-        self.assertEqual(ask(self.view, "mixed.case.example.com.").answers[0].rdata, A(bytes([192, 0, 2, 9])))
+        self.assertEqual({r.name.to_text() for r in reply.answers}, {"www.example.com."})
+        mixed = ask(self.view, "mixed.CASE.example.com.")
+        self.assertEqual(mixed.answers[0].rdata, A(bytes([192, 0, 2, 9])))
+        self.assertEqual(mixed.answers[0].name.to_text(), "Mixed.Case.example.com.")  # as written in the zone
 
     def test_other_types(self):
         self.assertEqual(rdatas(ask(self.view, "www.example.com.", TYPE_TXT).answers), [TXT((b"hello",))])
@@ -372,6 +374,14 @@ class EdnsTest(unittest.TestCase):
             with self.subTest(extra):
                 reply = ask(self.view, "www.example.com.", additional=extra)
                 self.assertEqual(reply.header.rcode, RCODE_FORMERR)
+
+    def test_a_bad_opt_gets_formerr_with_the_question_echoed_and_no_opt(self):
+        for extra in ([opt(), opt()], [opt(options=b"\x00\x0a\x00\x09ab")]):
+            with self.subTest(extra):
+                reply = ask(self.view, "www.example.com.", additional=extra)
+                self.assertEqual(reply.header.rcode, RCODE_FORMERR)
+                self.assertEqual(reply.questions, (Question(n("www.example.com."), TYPE_A, CLASS_IN),))
+                self.assertEqual(self.opts_of(reply), [])
 
     def test_a_higher_version_is_badvers(self):
         reply = ask(self.view, "www.example.com.", additional=[opt(version=1)])

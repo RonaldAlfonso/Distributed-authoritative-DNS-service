@@ -141,8 +141,9 @@ def define_cases() -> None:
          "NXDOMAIN", "qr aa", (1, 0, 1, 0), authority=[SOA_120], dig=dig_args("nope.example.test", "A", "+noedns"))
 
     # Names, scope, recursion bits, ANY (B18, B3, B2, B1)
-    case("DNS-13", "B18 R3.6", "Mixed-case query name: same answer, case of the query kept", make_query(nid(), "WwW.ExAmPlE.TeSt.", "A"),
-         "NOERROR", "qr aa", (1, 2, 0, 0), answer=[l.replace("www.example.test.", "WwW.ExAmPlE.TeSt.") for l in WWW_LINES],
+    case("DNS-13", "B18 R3.6", "Mixed-case query name: same answer; the question keeps the query case, the answer keeps the stored case",
+         make_query(nid(), "WwW.ExAmPlE.TeSt.", "A"),
+         "NOERROR", "qr aa", (1, 2, 0, 0), answer=WWW_LINES,
          dig=dig_args("WwW.ExAmPlE.TeSt", "A", "+noedns"))
     case("DNS-14", "B3 R3.3", "A name outside every zone: REFUSED, no AA", make_query(nid(), "www.other.test.", "A"),
          "REFUSED", "qr", (1, 0, 0, 0), dig=dig_args("www.other.test", "A", "+noedns"))
@@ -168,8 +169,8 @@ def define_cases() -> None:
          "NOERROR", "qr aa", (1, 2, 0, 1), answer=WWW_LINES, dig=dig_args("www.example.test", "A", "+recurse"))
     case("DNS-24a", "R3.7", "OPT version 1 gets BADVERS", make_query(nid(), "www.example.test.", "A", opts=[opt_record(1232, version=1)]),
          "BADVERS", "qr", (1, 0, 0, 1))
-    case("DNS-24b", "R3.7", "Two OPT records get FORMERR", make_query(nid(), "www.example.test.", "A", opts=[opt_record(), opt_record()]),
-         "FORMERR", "qr", (0, 0, 0, 0))
+    case("DNS-24b", "R3.7", "Two OPT records get FORMERR, with the question echoed and no OPT",
+         make_query(nid(), "www.example.test.", "A", opts=[opt_record(), opt_record()]), "FORMERR", "qr", (1, 0, 0, 0))
     case("DNS-25", "R3.7", "A requested payload of 100 counts as 512: the 900-octet TXT is truncated",
          make_query(nid(), "big.example.test.", "TXT", opts=[opt_record(100)]), "NOERROR", "qr aa tc", (1, 0, 0, 1))
 
