@@ -124,7 +124,7 @@ All durations are integers in milliseconds unless the name ends in `_us`. Every 
 | `Rand` | `randint(low, high) -> int` | Used for election timeouts and key material of tests. A seeded source in the simulator |
 | `Transport` | `send(dst: str, frame: bytes) -> None` | Best effort. May drop, delay, duplicate or reorder. Never blocks. Inbound frames arrive as events, not by a call |
 | `FileStore` | `read(path) -> bytes or None`, `append(path, data) -> None`, `flush(path) -> None`, `replace(path, data) -> None` (atomic and durable, directory included), `list(prefix) -> [str]`, `remove(path) -> None`, `truncate(path, size) -> None` | Files under the node's data directory. `flush` returns after `fsync` |
-| `RaftStorage` | `load()`, `save_hard_state(term, voted_for)`, `replace_log_suffix(from_index, entries)` | Already in `ports/raft.py`. Durable when the call returns. C6 implements it on `FileStore` |
+| `RaftStorage` | `save_hard_state(term, voted_for)`, `replace_log_suffix(from_index, entries)` | In `ports/raft.py`. Durable when the call returns. C6 implements it on `FileStore`. Raft only writes: the node reads the state back with the recovery of DS-03 6.5 and passes it to the `RaftNode` constructor as `Restored` (term, vote, log, and `applied`, the index up to which its state machine already holds the entries) |
 | `Sink` | `log(record)`, `metric(name, value, labels)` | Structured logs and metrics. The core never formats or ships them (R10) |
 
 ### 3.2 Events in and actions out

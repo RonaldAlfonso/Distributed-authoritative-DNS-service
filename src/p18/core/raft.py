@@ -41,6 +41,21 @@ class Entry:
 
 
 @dataclass(frozen=True)
+class Restored:
+    """What a node had saved before it stopped, read back by the recovery of DS-03 6.5.
+
+    The default is a new node. ``applied`` is the index up to which the state machine
+    already holds the entries, from a snapshot and the commit hint: those entries were
+    committed before the stop, and they are not applied again.
+    """
+
+    term: int = 0
+    voted_for: Optional[str] = None
+    log: Tuple[Entry, ...] = ()
+    applied: int = 0
+
+
+@dataclass(frozen=True)
 class PreVote:
     term: int  # the term the sender would use
     candidate: str
@@ -94,21 +109,22 @@ Send = Tuple[str, object]
 
 
 class RaftNode:
-    def __init__(self, node_id, peers, config, storage, rand, apply):
+    def __init__(self, node_id, peers, config, storage, rand, apply, restored=Restored()):
+        assert 0 <= restored.applied <= len(restored.log), "applied entries must be in the log"
         self.id = node_id
         self.peers = tuple(sorted(peers))
         self.cfg = config
         self.storage = storage
         self.rand = rand
         self.apply = apply
-        (self.term, self.voted_for), entries = storage.load()
-        self.log: List[Entry] = list(entries)
+        self.term, self.voted_for = restored.term, restored.voted_for
+        self.log: List[Entry] = list(restored.log)
         self.quorum = (len(self.peers) + 1) // 2 + 1
 
         self.role = FOLLOWER
         self.leader_id: Optional[str] = None
-        self.commit_index = 0
-        self.last_applied = 0
+        self.commit_index = restored.applied
+        self.last_applied = restored.applied
 
         self.election_deadline: Optional[float] = None
         self.last_leader_contact: Optional[float] = None
