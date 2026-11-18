@@ -1,0 +1,532 @@
+import unittest
+
+from p18.adapters.nodesim import NodeSim
+from p18.adapters.storage_mem import MemFileStore
+from p18.core import msg, node as nodemod, ops, raft
+from p18.core.codec import A, CLASS_IN, SOA, TXT, Header, Message, NameData, Question, TYPE_A, TYPE_CNAME, TYPE_TXT, decode_message, encode_message
+from p18.core.names import parse_name
+from p18.core.resolver import resolve
+from p18.core.state import command_from_bytes
+from p18.core.store import Store
+from p18.core.view import Regime, regime
+
+ZONE = None
+
+
+def n(text):
+    name, error = parse_name(text)
+    assert error is None, error
+    return name
+
+
+def ok(result):
+    value, error = result
+    assert error is None, error
+    return value
+
+
+ZONE = n("example.com.")
+
+
+def create(zone=ZONE):
+    return ok(ops.make_create_zone(zone, SOA(n("ns1." + zone.to_text()), n("admin." + zone.to_text()), 1, 3600, 600, 86400, 120), 300, [n("ns1." + zone.to_text())], 300))
+
+
+def put(name, rtype, ttl, *rdata, if_version=None):
+    return ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n(name), rtype, ttl, rdata)), if_version))
+
+
+def a(text):
+    return A(bytes(int(p) for p in text.split(".")))
+
+
+def ask(sim, node_id, name, qtype=TYPE_A):
+    """A DNS query answered from the view the node has published, at the node's own time."""
+    wire, error = encode_message(Message(Header(id=1), (Question(n(name), qtype, CLASS_IN),)))
+    reply = resolve(sim.views[node_id], sim.local(node_id), wire)
+    message, error = decode_message(reply)
+    assert error is None, error
+    return message
+
+
+def settle(sim, limit=15000):
+    """Run until a leader exists and every up node is fresh."""
+    assert sim.run_until(lambda: sim.leader() is not None and all(sim.nodes[i].raft.is_fresh(sim.local(i)) for i in sim.ids if sim.is_up(i)), limit), "no stable leader"
+
+
+def submit(sim, node_id, op, op_id, principal="admin", wait=3000):
+    """Send a request and run until it is answered. Returns the outcome."""
+    req = sim.admin(node_id, op, op_id, principal)
+    assert req is not None
+    assert sim.run_until(lambda: bool(sim.outcomes(req)), wait), "no reply to %s" % op_id
+    return sim.outcomes(req)[0]
+
+
+def converge(sim, limit=5000):
+    assert sim.run_until(lambda: len({sim.nodes[i].raft.last_applied for i in sim.ids if sim.is_up(i)}) == 1, limit)
+
+
+class ReplicationTest(unittest.TestCase):
+    def test_a_change_made_on_the_leader_is_served_by_every_node_with_the_same_version(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        outcome = submit(sim, leader, create(), "zone-1")
+        self.assertEqual((outcome.status, outcome.code), ("accepted", "applied"))
+        outcome = submit(sim, leader, put("www.example.com.", TYPE_A, 300, a("10.0.0.1")), "rec-1")
+        self.assertEqual((outcome.status, outcome.code, outcome.version), ("accepted", "applied", outcome.index))
+        converge(sim)
+        for node_id in sim.ids:
+            reply = ask(sim, node_id, "www.example.com.")
+            self.assertEqual((reply.header.rcode, reply.header.aa, [r.rdata for r in reply.answers]), (0, True, [a("10.0.0.1")]), node_id)
+        self.assertEqual(len({tuple(sim.nodes[i].state.digests()) for i in sim.ids}), 1)
+        self.assertEqual({sim.nodes[i].state.zones()[ZONE].version for i in sim.ids}, {outcome.version})
+        self.assertEqual(sim.violations, [])
+
+    def test_a_rejected_operation_is_committed_and_rejected_everywhere(self):
+        sim = NodeSim(3, seed=4)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        submit(sim, leader, put("www.example.com.", TYPE_A, 300, a("10.0.0.1")), "a")
+        outcome = submit(sim, leader, put("www.example.com.", TYPE_CNAME, 300, NameData(n("x.example.com."))), "bad")
+        self.assertEqual((outcome.status, outcome.code), ("rejected", "cname_conflict"))
+        converge(sim)
+        for node_id in sim.ids:
+            self.assertEqual(ask(sim, node_id, "www.example.com.", TYPE_A).answers[0].rdata, a("10.0.0.1"))
+        self.assertEqual(sim.violations, [])
+
+    def test_a_five_node_group_replicates_too(self):
+        sim = NodeSim(5, seed=9)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        for i in range(10):
+            self.assertEqual(submit(sim, leader, put("h%d.example.com." % i, TYPE_A, 60, a("10.0.1.%d" % i)), "r%d" % i).code, "applied")
+        converge(sim)
+        self.assertEqual({tuple(sim.nodes[i].state.digests()) for i in sim.ids}.__len__(), 1)
+        self.assertEqual(sim.violations, [])
+
+
+class AdminRulesTest(unittest.TestCase):
+    def test_only_the_leader_takes_writes_and_a_follower_says_who_does(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        follower = next(i for i in sim.ids if i != leader)
+        outcome = submit(sim, follower, create(), "z")
+        self.assertEqual((outcome.status, outcome.code, outcome.leader), ("refused", "not_leader", leader))
+
+    def test_before_there_is_a_leader_the_answer_is_no_leader(self):
+        sim = NodeSim(3, seed=3)
+        outcome = submit(sim, "n0", create(), "z")
+        self.assertEqual((outcome.status, outcome.code), ("refused", "no_leader"))
+
+    def test_a_new_leader_is_not_ready_until_it_commits_an_entry_of_its_own_term(self):
+        sim = NodeSim(3, seed=5, delay=(1, 2))
+        sim.run_until(lambda: sim.leader() is not None, 10000, step_ms=1)
+        leader = sim.leader()
+        sim.partition([[leader], [i for i in sim.ids if i != leader]])  # its no-op cannot commit
+        core = sim.nodes[leader].raft
+        self.assertLess(core.commit_index, core.term_start_index)  # the set-up really is a leader that has not committed yet
+        outcome = submit(sim, leader, create(), "z")
+        self.assertEqual((outcome.status, outcome.code), ("refused", "not_ready"))
+
+    def test_a_retry_gets_the_recorded_outcome_and_changes_nothing(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        op = put("www.example.com.", TYPE_A, 300, a("10.0.0.1"))
+        first = submit(sim, leader, op, "req-1")
+        before = sim.nodes[leader].raft.last_applied
+        again = submit(sim, leader, op, "req-1")
+        self.assertEqual((again.status, again.code, again.version, again.index, again.duplicate), ("accepted", "applied", first.version, first.index, True))
+        self.assertEqual(sim.nodes[leader].raft.last_applied, before)  # nothing was appended
+        self.assertEqual(sim.violations, [])
+
+    def test_the_same_id_with_other_content_or_another_principal_is_refused(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        submit(sim, leader, put("www.example.com.", TYPE_A, 300, a("10.0.0.1")), "req-1")
+        other = submit(sim, leader, put("www.example.com.", TYPE_A, 300, a("10.0.0.2")), "req-1")
+        self.assertEqual((other.status, other.code), ("refused", "id_reused"))
+        thief = submit(sim, leader, put("www.example.com.", TYPE_A, 300, a("10.0.0.1")), "req-1", principal="mallory")
+        self.assertEqual((thief.status, thief.code), ("refused", "id_reused"))
+        converge(sim)
+        self.assertEqual(ask(sim, leader, "www.example.com.").answers[0].rdata, a("10.0.0.1"))
+
+    def test_a_request_that_is_still_in_the_log_is_answered_unknown_not_applied_twice(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        sim.partition([[leader], [i for i in sim.ids if i != leader]])
+        op = put("www.example.com.", TYPE_A, 300, a("10.0.0.1"))
+        first = sim.admin(leader, op, "req-1")
+        second = sim.admin(leader, op, "req-1")  # a retry while the first copy is appended but cannot commit
+        self.assertEqual(sim.outcomes(second)[0].status, "unknown")
+        self.assertEqual(sim.outcomes(first), [])
+        self.assertEqual(sum(1 for e in sim.nodes[leader].raft.log if command_from_bytes(e.command).op_id == "req-1"), 1)
+
+    def test_no_answer_in_time_is_unknown_and_the_entry_may_still_commit(self):
+        sim = NodeSim(3, seed=3, admin_timeout_ms=1000)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        sim.loss = 1.0  # the leader keeps its role for a while but nothing reaches the others
+        req = sim.admin(leader, put("www.example.com.", TYPE_A, 300, a("10.0.0.1")), "req-1")
+        sim.run_until(lambda: bool(sim.outcomes(req)), 3000)
+        self.assertEqual(sim.outcomes(req)[0].status, "unknown")
+
+    def test_a_deposed_leader_answers_unknown_at_once_and_the_retry_on_the_new_leader_takes_effect_once(self):
+        sim = NodeSim(3, seed=6, admin_timeout_ms=10**6)  # only losing the leadership can produce the answer, not the timer
+        settle(sim)
+        old = sim.leader()
+        submit(sim, old, create(), "z")
+        sim.partition([[old], [i for i in sim.ids if i != old]])
+        op = put("www.example.com.", TYPE_A, 300, a("10.0.0.1"))
+        req = sim.admin(old, op, "req-1")
+        sim.run_until(lambda: sim.leader() not in (None, old) and bool(sim.outcomes(req)), 12000)
+        self.assertEqual(sim.outcomes(req)[0].status, "unknown")
+        new = sim.leader()
+        self.assertNotEqual(new, old)
+        sim.partition(None)
+        retry = submit(sim, new, op, "req-1")
+        self.assertEqual((retry.status, retry.code), ("accepted", "applied"))
+        converge(sim)
+        self.assertEqual(sim.violations, [])
+        self.assertEqual(sum(1 for index, (op_id, _) in sim.outcome_at.items() if op_id == "req-1" and sim.applied_state[index][0].accepted and not sim.applied_state[index][0].duplicate), 1)
+
+    def test_an_entry_larger_than_the_limit_is_refused(self):
+        sim = NodeSim(3, seed=3, max_entry_bytes=600)
+        settle(sim)
+        leader = sim.leader()
+        outcome = submit(sim, leader, put("t.example.com.", TYPE_TXT, 60, TXT((b"x" * 250,)), TXT((b"y" * 250,)), TXT((b"z" * 250,))), "big")
+        self.assertEqual((outcome.status, outcome.code), ("refused", "too_large"))
+
+    def test_reads_of_status_and_zones(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        converge(sim)
+        status = sim.read(leader)
+        self.assertEqual((status["role"], status["regime"], status["starting"], status["divergent"]), ("leader", "fresh", False, []))
+        self.assertEqual(status["zones"][0][0], "example.com.")
+        self.assertEqual(sim.read(leader, "zones"), sim.nodes[leader].state.digests())
+        self.assertEqual(sim.read(leader, "zone", ZONE).apex, ZONE)
+        self.assertIsNone(sim.read(leader, "zone", n("nope.test.")))
+
+
+class ViewTest(unittest.TestCase):
+    def test_a_node_is_starting_until_it_has_been_fresh_once(self):
+        sim = NodeSim(3, seed=3)
+        for node_id in sim.ids:
+            self.assertTrue(sim.views[node_id].starting)
+            self.assertEqual(ask(sim, node_id, "www.example.com.").header.rcode, 2)  # SERVFAIL
+        settle(sim)
+        for node_id in sim.ids:
+            self.assertFalse(sim.views[node_id].starting)
+
+    def test_a_follower_cut_off_goes_from_fresh_to_stale_to_expired(self):
+        sim = NodeSim(3, seed=3, config=raft.Config(stale_window_ms=2000))
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        submit(sim, leader, put("www.example.com.", TYPE_A, 300, a("10.0.0.1")), "a")
+        converge(sim)
+        cut = next(i for i in sim.ids if i != leader)
+        sim.partition([[cut], [i for i in sim.ids if i != cut]])
+        sim.run_for(150)
+        self.assertEqual(regime(sim.views[cut], sim.local(cut)), Regime.FRESH)  # the lease lasts a little
+        sim.run_for(600)
+        self.assertEqual(regime(sim.views[cut], sim.local(cut)), Regime.STALE)
+        self.assertEqual(ask(sim, cut, "www.example.com.").answers[0].rdata, a("10.0.0.1"))  # still the authority, with what it knew
+        sim.run_for(3000)
+        self.assertEqual(regime(sim.views[cut], sim.local(cut)), Regime.EXPIRED)
+        self.assertEqual(ask(sim, cut, "www.example.com.").header.rcode, 2)
+        sim.partition(None)
+        settle(sim)
+        self.assertEqual(regime(sim.views[cut], sim.local(cut)), Regime.FRESH)
+
+    def test_a_stale_follower_answers_old_data_and_catches_up_when_it_returns(self):
+        sim = NodeSim(3, seed=3, config=raft.Config(stale_window_ms=20000))
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        converge(sim)
+        cut = next(i for i in sim.ids if i != leader)
+        sim.partition([[cut], [i for i in sim.ids if i != cut]])
+        submit(sim, leader, put("new.example.com.", TYPE_A, 60, a("10.9.9.9")), "n")
+        sim.run_for(1000)
+        self.assertEqual(ask(sim, cut, "new.example.com.").header.rcode, 3)  # NXDOMAIN: the bounded staleness of DS-02
+        sim.partition(None)
+        settle(sim)
+        converge(sim)
+        self.assertEqual(ask(sim, cut, "new.example.com.").answers[0].rdata, a("10.9.9.9"))
+
+    def test_a_follower_behind_the_leaders_commit_is_not_fresh_while_it_catches_up(self):
+        sim = NodeSim(3, seed=11, delay=(5, 5))
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        converge(sim)
+        cut = next(i for i in sim.ids if i != leader)
+        sim.partition([[cut], [i for i in sim.ids if i != cut]])
+        for i in range(150):  # more than one message can carry (64 entries), so the catch-up takes several rounds
+            submit(sim, leader, put("h%d.example.com." % i, TYPE_A, 60, a("10.1.%d.%d" % (i // 200, i % 200))), "r%d" % i, wait=5000)
+        sim.partition(None)
+        behind, wrong = [], []
+
+        def watch():
+            core = sim.nodes[cut]
+            if core.raft.last_applied < core.raft.announced_commit:
+                behind.append(sim.t)
+                if regime(sim.views[cut], sim.local(cut)) is Regime.FRESH:
+                    wrong.append(sim.t)
+
+        sim.run_for(800, hook=watch)
+        self.assertTrue(behind, "the follower never was behind, so nothing was tested")
+        self.assertEqual(wrong, [])
+        self.assertEqual(sim.nodes[cut].raft.last_applied, sim.nodes[leader].raft.last_applied)
+
+    def test_the_leader_alone_in_a_group_of_one_is_always_fresh(self):
+        sim = NodeSim(1, seed=3)
+        self.assertTrue(sim.run_until(lambda: sim.leader() is not None, 5000))
+        outcome = submit(sim, "n0", create(), "z")
+        self.assertEqual(outcome.code, "applied")
+        sim.run_for(30000)
+        self.assertEqual(regime(sim.views["n0"], sim.local("n0")), Regime.FRESH)
+        self.assertEqual(sim.violations, [])
+
+    def test_last_current_follows_the_clock_while_fresh(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        sim.run_for(2000)
+        for node_id in sim.ids:
+            view = sim.views[node_id]
+            self.assertLess(sim.local(node_id) - view.last_current, 200)
+
+
+class RestartTest(unittest.TestCase):
+    def test_a_node_that_restarts_rebuilds_its_state_from_its_log_and_the_leaders_commit(self):
+        sim = NodeSim(3, seed=7)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        for i in range(5):
+            submit(sim, leader, put("h%d.example.com." % i, TYPE_A, 60, a("10.0.2.%d" % i)), "r%d" % i)
+        converge(sim)
+        victim = next(i for i in sim.ids if i != leader)
+        expected = sim.nodes[victim].state.digests()
+        sim.crash(victim)
+        sim.run_for(500)
+        sim.restart(victim)
+        self.assertTrue(sim.views[victim].starting)
+        self.assertEqual(ask(sim, victim, "h1.example.com.").header.rcode, 2)  # SERVFAIL, not a false NXDOMAIN or REFUSED
+        settle(sim)
+        converge(sim)
+        self.assertEqual(sim.nodes[victim].state.digests(), expected)
+        self.assertEqual(ask(sim, victim, "h1.example.com.").answers[0].rdata, a("10.0.2.1"))
+        self.assertFalse(sim.views[victim].starting)
+        self.assertEqual(sim.violations, [])
+
+    def test_a_node_restarted_from_a_snapshot_applies_only_what_came_after_it(self):
+        sim = NodeSim(3, seed=7)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        for i in range(5):
+            submit(sim, leader, put("a%d.example.com." % i, TYPE_A, 60, a("10.0.3.%d" % i)), "a%d" % i)
+        converge(sim)
+        victim = next(i for i in sim.ids if i != leader)
+        snapshot = sim.take_snapshot(victim)  # what the store would have on disk
+        for i in range(5):
+            submit(sim, leader, put("b%d.example.com." % i, TYPE_A, 60, a("10.0.4.%d" % i)), "b%d" % i)
+        converge(sim)
+        expected, last = sim.nodes[victim].state.digests(), sim.nodes[victim].raft.last_applied
+        sim.crash(victim)
+        sim.run_for(500)
+        sim.restart(victim, snapshot)
+        core = sim.nodes[victim]
+        self.assertEqual((core.raft.last_applied, core.state.last_applied), (snapshot[0], snapshot[0]))
+        self.assertTrue(sim.views[victim].starting)
+        self.assertEqual(ask(sim, victim, "a1.example.com.").header.rcode, 2)  # SERVFAIL until it has caught up
+        settle(sim)
+        converge(sim)
+        self.assertEqual(core.state.digests(), expected)
+        applied = sum(v for (name, _), v in core.counters.items() if name == "entry_applied")
+        self.assertEqual(applied, last - snapshot[0])  # only the entries after the snapshot ran again
+        self.assertEqual(ask(sim, victim, "b3.example.com.").answers[0].rdata, a("10.0.4.3"))
+        self.assertEqual(sim.violations, [])
+
+    def test_a_restored_state_that_does_not_match_the_log_is_refused(self):
+        config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=raft.Config())
+        opened, error = Store.open(MemFileStore())
+        self.assertIsNone(error)
+        with self.assertRaises(ValueError):
+            nodemod.NodeCore(config, opened[0], lambda lo, hi: lo, restored=raft.Restored(applied=3))  # no state for 3 applied entries
+
+    def test_the_whole_group_can_restart_and_keeps_what_was_committed(self):
+        sim = NodeSim(3, seed=8)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        submit(sim, leader, put("www.example.com.", TYPE_A, 60, a("10.0.0.1")), "a")
+        converge(sim)
+        for node_id in sim.ids:
+            sim.crash(node_id)
+        sim.run_for(200)
+        for node_id in sim.ids:
+            sim.restart(node_id)
+        settle(sim, 20000)
+        converge(sim)
+        for node_id in sim.ids:
+            self.assertEqual(ask(sim, node_id, "www.example.com.").answers[0].rdata, a("10.0.0.1"))
+        self.assertEqual(sim.violations, [])
+
+
+class FrameHandlingTest(unittest.TestCase):
+    def count(self, sim, node_id, name, **labels):
+        return sim.nodes[node_id].counters[(name, tuple(sorted(labels.items())))]
+
+    def test_bad_frames_are_dropped_and_counted_by_reason(self):
+        sim = NodeSim(3, seed=3, key=b"k" * 32)
+        settle(sim)
+        core = sim.nodes["n0"]
+        now = sim.local("n0")
+        good = msg.encode_frame(msg.VoteReply(1, True), "sim", "n1", 1, 1, b"k" * 32)[0]
+        cases = {
+            "bad_mac": msg.encode_frame(msg.VoteReply(1, True), "sim", "n1", 1, 2, b"x" * 32)[0],
+            "wrong_cluster": msg.encode_frame(msg.VoteReply(1, True), "other", "n1", 1, 3, b"k" * 32)[0],
+            "bad_magic": b"XXXX" + good[4:],
+            "unknown_sender": msg.encode_frame(msg.VoteReply(1, True), "sim", "stranger", 1, 1, b"k" * 32)[0],
+        }
+        for reason, frame in cases.items():
+            core.handle(nodemod.Frame(now, frame))
+            self.assertEqual(self.count(sim, "n0", "frame_dropped", reason=reason), 1, reason)
+        self.assertEqual(sim.violations, [])
+
+    def test_a_frame_from_an_older_boot_of_a_peer_is_dropped(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        peer = next(i for i in sim.ids if i != leader)
+        core, now = sim.nodes[leader], sim.local(leader)
+        newest = core.tracker._latest[peer][0]  # the leader has heard from every follower
+        old = msg.encode_frame(msg.VoteReply(1, True), "sim", peer, newest - 1, 99)[0]
+        core.handle(nodemod.Frame(now, old))
+        self.assertEqual(self.count(sim, leader, "frame_dropped", reason="old_boot"), 1)
+
+    def test_a_late_copy_of_an_old_heartbeat_does_not_keep_a_lease_alive(self):
+        sim = NodeSim(3, seed=3, delay=(1, 3))
+        settle(sim)
+        leader = sim.leader()
+        follower = next(i for i in sim.ids if i != leader)
+        captured = []
+        original = sim.nodes[follower].handle
+
+        def spy(event):
+            if isinstance(event, nodemod.Frame) and not captured:
+                envelope, _ = msg.decode_frame(event.data, "sim")
+                if isinstance(envelope.message, msg.AppendEntries):
+                    captured.append(event.data)
+            return original(event)
+
+        sim.nodes[follower].handle = spy
+        sim.run_for(300)
+        self.assertTrue(captured)
+        sim.partition([[follower], [i for i in sim.ids if i != follower]])
+        sim.run_for(800)  # the lease runs out
+        core = sim.nodes[follower]
+        self.assertFalse(core.raft.is_fresh(sim.local(follower)))
+        lease = core.raft.lease_until
+        core.handle(nodemod.Frame(sim.local(follower), captured[0]))  # the old heartbeat arrives again
+        self.assertEqual(core.raft.lease_until, lease)
+        self.assertEqual(self.count(sim, follower, "heartbeat_not_newer"), 1)
+        self.assertFalse(core.raft.is_fresh(sim.local(follower)))
+
+    def test_snapshot_messages_are_not_supported_yet_and_are_counted(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        peer = next(i for i in sim.ids if i != leader)
+        frame = msg.encode_frame(msg.SnapshotReply(1, 1, 0, True), "sim", peer, sim.nodes[leader].tracker._latest[peer][0], 10**6)[0]
+        sim.nodes[leader].handle(nodemod.Frame(sim.local(leader), frame))
+        self.assertEqual(self.count(sim, leader, "frame_dropped", reason="unsupported_type"), 1)
+
+    def test_big_entries_are_sent_a_few_at_a_time(self):
+        from p18.core.codec import TXT
+
+        sim = NodeSim(3, seed=3, delay=(1, 3))
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        converge(sim)
+        cut = next(i for i in sim.ids if i != leader)
+        sim.partition([[cut], [i for i in sim.ids if i != cut]])
+        for k in range(3):  # three entries of about 800 KB: more than one frame may carry
+            items = [ok(ops.make_put(n("t%d-%d.example.com." % (k, j)), TYPE_TXT, 60, [TXT((bytes([65 + (v + j) % 26]) * 255,)) for v in range(64)])) for j in range(24)]
+            outcome = submit(sim, leader, ok(ops.make_batch(ZONE, items)), "big-%d" % k, wait=6000)
+            self.assertEqual(outcome.code, "applied")
+        sim.partition(None)
+        self.assertTrue(sim.run_until(lambda: sim.nodes[cut].raft.last_applied == sim.nodes[leader].raft.last_applied, 15000))
+        self.assertEqual(sim.nodes[cut].state.digests(), sim.nodes[leader].state.digests())
+        self.assertEqual(self.count(sim, leader, "frame_not_built", reason="too_large"), 0)
+        self.assertEqual(sim.violations, [])
+
+
+class DivergenceTest(unittest.TestCase):
+    def test_a_zone_that_differs_at_the_same_version_is_marked_and_cleared_when_it_matches_again(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        submit(sim, leader, put("www.example.com.", TYPE_A, 60, a("10.0.0.1")), "a")
+        converge(sim)
+        victim = next(i for i in sim.ids if i != leader)
+        state = sim.nodes[victim].state
+        good = state._zones[ZONE]
+        tampered, error = good.with_rrset(ok(__import__("p18.core.zone", fromlist=["make_rrset"]).make_rrset(n("www.example.com."), TYPE_A, 60, (a("10.6.6.6"),))))
+        self.assertIsNone(error)
+        state._zones = {**state._zones, ZONE: tampered.with_version(good.version)}  # silent corruption at the same version
+        state.generation += 1
+        sim.run_for(400)  # a heartbeat carries the leader's hash
+        self.assertIn(ZONE, sim.nodes[victim].divergent)
+        self.assertEqual(sim.read(victim)["divergent"], ["example.com."])
+        self.assertIn(ZONE, sim.views[victim].divergent)
+        self.assertEqual(ask(sim, victim, "www.example.com.").header.rcode, 2)  # SERVFAIL for that zone only
+        self.assertEqual(ask(sim, leader, "www.example.com.").answers[0].rdata, a("10.0.0.1"))
+        state._zones = {**state._zones, ZONE: good}  # repaired
+        state.generation += 1
+        sim.run_for(400)
+        self.assertNotIn(ZONE, sim.nodes[victim].divergent)
+        self.assertEqual(ask(sim, victim, "www.example.com.").answers[0].rdata, a("10.0.0.1"))
+
+    def test_different_versions_are_not_compared(self):
+        sim = NodeSim(3, seed=3)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        converge(sim)
+        for node_id in sim.ids:
+            self.assertEqual(sim.nodes[node_id].divergent, set())
+        self.assertEqual(sum(sim.nodes[i].counters[("divergence_detected", ())] for i in sim.ids), 0)
+
+
+class StopTest(unittest.TestCase):
+    def test_a_broken_invariant_stops_the_node_and_it_stays_stopped(self):
+        sim = NodeSim(1, seed=3)
+        sim.run_until(lambda: sim.leader() is not None, 5000)
+        core = sim.nodes["n0"]
+        core.state.apply = lambda *a, **k: (_ for _ in ()).throw(ValueError("out of order"))
+        sim.admin("n0", create(), "z")
+        self.assertTrue(any("stopped" in v for v in sim.violations))
+        self.assertEqual(core.handle(nodemod.Tick(1.0)), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
