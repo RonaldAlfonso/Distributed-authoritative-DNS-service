@@ -377,10 +377,10 @@
   {
    "id": "DNS-13",
    "behavior": "B18 R3.6",
-   "description": "Mixed-case query name: same answer, case of the query kept",
+   "description": "Mixed-case query name: same answer; the question keeps the query case, the answer keeps the stored case",
    "transport": "udp",
    "query": "100d0000000100000000000003577757074578416d506c4504546553740000010001",
-   "response": "100d8400000100020000000003577757074578416d506c4504546553740000010001c00c000100010000012c0004c000020ac00c000100010000012c0004c000020b",
+   "response": "100d8400000100020000000003577757074578416d506c450454655374000001000103777777076578616d706c65047465737400000100010000012c0004c000020ac022000100010000012c0004c000020b",
    "expect": {
     "rcode": "NOERROR",
     "flags": "qr aa",
@@ -391,8 +391,8 @@
      0
     ],
     "answer": [
-     "WwW.ExAmPlE.TeSt. 300 IN A 192.0.2.10",
-     "WwW.ExAmPlE.TeSt. 300 IN A 192.0.2.11"
+     "www.example.test. 300 IN A 192.0.2.10",
+     "www.example.test. 300 IN A 192.0.2.11"
     ],
     "authority": [],
     "additional": []

@@ -141,8 +141,9 @@ def define_cases() -> None:
          "NXDOMAIN", "qr aa", (1, 0, 1, 0), authority=[SOA_120], dig=dig_args("nope.example.test", "A", "+noedns"))
 
     # Names, scope, recursion bits, ANY (B18, B3, B2, B1)
-    case("DNS-13", "B18 R3.6", "Mixed-case query name: same answer, case of the query kept", make_query(nid(), "WwW.ExAmPlE.TeSt.", "A"),
-         "NOERROR", "qr aa", (1, 2, 0, 0), answer=[l.replace("www.example.test.", "WwW.ExAmPlE.TeSt.") for l in WWW_LINES],
+    case("DNS-13", "B18 R3.6", "Mixed-case query name: same answer; the question keeps the query case, the answer keeps the stored case",
+         make_query(nid(), "WwW.ExAmPlE.TeSt.", "A"),
+         "NOERROR", "qr aa", (1, 2, 0, 0), answer=WWW_LINES,
          dig=dig_args("WwW.ExAmPlE.TeSt", "A", "+noedns"))
     case("DNS-14", "B3 R3.3", "A name outside every zone: REFUSED, no AA", make_query(nid(), "www.other.test.", "A"),
          "REFUSED", "qr", (1, 0, 0, 0), dig=dig_args("www.other.test", "A", "+noedns"))
