@@ -5,8 +5,12 @@ runtime adapter: it provides the clock, the network, the storage and the randomn
 core asks for, injects faults, and checks the invariants after every event.
 
 Faults: message loss, duplication and reordering (random delay), partitions, crashes with
-restarts (volatile state lost, stored state kept), and clock drift (each node's clock runs at
-its own rate).
+restarts, and clock drift (each node's clock runs at its own rate).
+
+A crash is a power cut. Each node keeps its term, vote and log with the real store
+(`p18.core.store.Store`) on a `MemFileStore`, and a crash loses the node's memory and every
+write it did not flush. On restart the node reads its files back, and the simulator checks
+that it got exactly what it had: everything the store returned from was durable.
 """
 import bisect
 import heapq
@@ -14,8 +18,10 @@ import random
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from p18.adapters.storage_mem import MemFileStore
 from p18.core import raft
 from p18.core.raft import Config, Entry, RaftNode, Restored
+from p18.core.store import Store
 
 TICK_MS = 10
 
@@ -23,29 +29,6 @@ TICK_MS = 10
 def command(number: int) -> bytes:
     """The command of the n-th proposal: a canonical JSON object, as the node writes them."""
     return b'{"c":%d}' % number
-
-
-class MemStorage:
-    """In-memory stable storage. It survives a simulated crash, the node object does not.
-
-    The simulator's state machine is volatile, so a restarted node is restored with
-    `applied` 0 and applies its log again as commits are announced.
-    """
-
-    def __init__(self):
-        self.term = 0
-        self.voted_for: Optional[str] = None
-        self.log: List[Entry] = []
-
-    def restored(self) -> Restored:
-        return Restored(self.term, self.voted_for, tuple(self.log))
-
-    def save_hard_state(self, term, voted_for):
-        self.term, self.voted_for = term, voted_for
-
-    def replace_log_suffix(self, from_index, entries):
-        del self.log[from_index - 1:]
-        self.log.extend(entries)
 
 
 @dataclass
@@ -62,7 +45,7 @@ class Result:
 
 class Sim:
     def __init__(self, n=3, seed=0, config=Config(), loss=0.0, dup=0.0, delay=(1, 30), drift=0.01,
-                 lease_slack_ms=500):
+                 lease_slack_ms=500, disk=MemFileStore):
         self.cfg = config
         self.rng = random.Random(seed)
         self.seed = seed
@@ -72,7 +55,10 @@ class Sim:
         self.t = 0.0
         self.queue: list = []
         self.counter = 0
-        self.storage = {i: MemStorage() for i in self.ids}
+        self.files = {i: disk() for i in self.ids}  # the disk of each node
+        # What each node had when it stopped. The simulator's state machine is volatile, so a
+        # restarted node has `applied` 0 and applies its log again as commits are announced.
+        self.saved = {i: Restored() for i in self.ids}
         self.rate = {i: 1.0 + self.rng.uniform(-drift, drift) for i in self.ids}
         self.nodes: Dict[str, Optional[RaftNode]] = {i: None for i in self.ids}
         self.boot: Dict[str, float] = {}
@@ -103,14 +89,23 @@ class Sim:
         return (self.t - self.boot[node_id]) * self.rate[node_id]
 
     def _start(self, node_id):
+        opened, error = Store.open(self.files[node_id])
+        if error is not None:
+            self._violate(f"recovery: {node_id} cannot start: {error}")
+            return
+        store, restored = opened
+        saved = self.saved[node_id]
+        if restored != saved:
+            self._violate(f"durability: {node_id} read back term {restored.term}, vote {restored.voted_for} and "
+                          f"{len(restored.log)} entries, but had {saved.term}, {saved.voted_for} and {len(saved.log)}")
         self.incarnation[node_id] += 1
         self.boot[node_id] = self.t
         peers = [i for i in self.ids if i != node_id]
         self.nodes[node_id] = RaftNode(
-            node_id, peers, self.cfg, self.storage[node_id],
+            node_id, peers, self.cfg, store,
             rand=lambda lo, hi: self.rng.randint(lo, hi),
             apply=lambda index, entry, nid=node_id: self._on_apply(nid, index, entry),
-            restored=self.storage[node_id].restored(),
+            restored=restored,
         )
         self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
 
@@ -118,7 +113,18 @@ class Sim:
         return self.nodes[node_id] is not None
 
     def crash(self, node_id):
+        """A power cut: the node loses its memory and every write it did not flush."""
+        node = self.nodes[node_id]
+        if node is None:
+            return
+        self.saved[node_id] = Restored(node.term, node.voted_for, tuple(node.log))
         self.nodes[node_id] = None
+        self.files[node_id].crash()
+
+    def log_of(self, node_id) -> List[Entry]:
+        """The log of a node, or the one it had when it stopped."""
+        node = self.nodes[node_id]
+        return node.log if node is not None else list(self.saved[node_id].log)
 
     def restart(self, node_id):
         if not self.is_up(node_id):
@@ -237,7 +243,7 @@ class Sim:
             for b in self.ids:
                 if a >= b:
                     continue
-                log_a, log_b = self.storage[a].log, self.storage[b].log
+                log_a, log_b = self.log_of(a), self.log_of(b)
                 for i in range(min(len(log_a), len(log_b)), 0, -1):
                     if log_a[i - 1].term == log_b[i - 1].term:
                         if log_a[:i] != log_b[:i]:
@@ -282,9 +288,9 @@ class Sim:
 
 
 def run_chaos(seed, n=3, chaos_ms=30000, heal_ms=25000, config=Config(), drift=0.01, loss_choices=(0.0, 0.05, 0.2, 0.4),
-              delay=(1, 30), lease_slack_ms=500):
+              delay=(1, 30), lease_slack_ms=500, disk=MemFileStore):
     """Random faults for `chaos_ms`, then no faults. Checks safety all the time, liveness at the end."""
-    sim = Sim(n, seed, config, loss=0.0, dup=0.05, delay=delay, drift=drift, lease_slack_ms=lease_slack_ms)
+    sim = Sim(n, seed, config, loss=0.0, dup=0.05, delay=delay, drift=drift, lease_slack_ms=lease_slack_ms, disk=disk)
     rng = sim.rng
 
     def chaos():
@@ -339,11 +345,12 @@ def run_chaos(seed, n=3, chaos_ms=30000, heal_ms=25000, config=Config(), drift=0
                     probe["index"] = sim.propose(leaders[0])
                     probe["command"] = command(sim.next_command)
                     probe["sent"] = sim.t
-            elif all(sim.nodes[i].last_applied >= probe["index"] for i in sim.ids):
+            elif all(sim.is_up(i) and sim.nodes[i].last_applied >= probe["index"] for i in sim.ids):
                 entry = sim.applied.get(probe["index"])
                 if entry is not None and entry.command == probe["command"]:
                     probe["done"] = sim.t - stop
-        if probe["fresh"] is None and all(sim.nodes[i].is_fresh(sim.local(i)) for i in sim.ids):
+        # A node that could not read its files back stays down, and the run is not live.
+        if probe["fresh"] is None and all(sim.is_up(i) and sim.nodes[i].is_fresh(sim.local(i)) for i in sim.ids):
             probe["fresh"] = sim.t - stop
 
     sim.run_for(heal_ms, hook=watch)

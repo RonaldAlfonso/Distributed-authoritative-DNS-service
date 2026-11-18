@@ -57,13 +57,13 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/zone.py` | C2 | Zone value, record sets, validity rules, the apply function of DS-03 section 2.2, zone hash | WP1.2 |
 | `core/resolver.py` | C3 | `resolve(view, now, query) -> response` | WP1.3 |
 | `core/raft.py` | C5 | Terms, elections, log, commit, step-down, lease | Spike done, to be wrapped by `node` |
-| `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Record framing done (WP2.1) |
+| `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Record framing, log entries, segments and `hardstate` done (WP2.1); snapshots, hint and recovery next |
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Request checking, signing, authorization, audit record of DS-03 section 8 | Layer L5 |
 | `core/canonical.py` | | Canonical JSON of DS-03 section 5.1, shared by C4, C6, C7 and C8 | Done |
 | `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
 | `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` and `ports/filestore.py` done |
-| `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator | Done (spike) |
+| `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator. Nodes keep their state with the store on `MemFileStore`, and a crash is a power cut | Done (spike) |
 | `adapters/storage_mem.py` | | `FileStore` in memory that knows what a crash keeps, for tests and the simulator | Done |
 | `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
 | `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | Layers L1 to L5 |
