@@ -1,0 +1,135 @@
+"""Validation spike of ADR 0001 (section 8.1): the replication core in a deterministic simulator.
+
+Set P18_SEEDS to run more seeds in the sweeps, for example `P18_SEEDS=300`.
+"""
+import os
+import unittest
+
+from p18.adapters.simcluster import Sim, run_chaos
+from p18.core.raft import EXPIRED, FRESH, STALE, Config
+
+SEEDS = int(os.environ.get("P18_SEEDS", "20"))
+
+
+def settle(sim, ms=3000):
+    sim.run_for(ms)
+    leaders = sim.leaders()
+    assert len(leaders) == 1, f"expected one leader, got {leaders}"
+    return leaders[0]
+
+
+class ScenarioTest(unittest.TestCase):
+    def test_leader_is_elected_and_writes_commit_everywhere(self):
+        sim = Sim(3, seed=7)
+        leader = settle(sim)
+        for _ in range(5):
+            sim.propose(leader)
+            sim.run_for(150)
+        sim.run_for(500)
+        self.assertEqual(sim.violations, [])
+        applied = {sim.nodes[i].last_applied for i in sim.ids}
+        self.assertEqual(applied, {6})  # the no-op of the term and five commands
+        self.assertTrue(all(sim.nodes[i].regime(sim.local(i)) == FRESH for i in sim.ids))
+
+    def test_committed_entries_survive_a_leader_crash(self):
+        sim = Sim(3, seed=11)
+        leader = settle(sim)
+        for _ in range(4):
+            sim.propose(leader)
+            sim.run_for(100)
+        sim.run_for(300)
+        before = dict(sim.committed)
+        sim.crash(leader)
+        sim.run_for(6000)
+        new_leader = sim.leaders()
+        self.assertEqual(len(new_leader), 1)
+        self.assertNotEqual(new_leader[0], leader)
+        for index, entry in before.items():
+            self.assertEqual(sim.nodes[new_leader[0]].log[index - 1], entry)
+        sim.propose(new_leader[0])
+        sim.run_for(500)
+        sim.restart(leader)
+        sim.run_for(3000)
+        self.assertEqual({sim.nodes[i].last_applied for i in sim.ids}, {sim.max_commit})
+        self.assertEqual(sim.violations, [])
+
+    def test_cut_off_follower_goes_stale_then_expired_and_does_not_disturb_the_leader(self):
+        sim = Sim(3, seed=5, config=Config(stale_window_ms=3000))
+        leader = settle(sim)
+        term = sim.nodes[leader].term
+        lonely = next(i for i in sim.ids if i != leader)
+        sim.partition([[lonely], [i for i in sim.ids if i != lonely]])
+        sim.run_for(800)
+        node = sim.nodes[lonely]
+        self.assertEqual(node.regime(sim.local(lonely)), STALE)
+        sim.run_for(4000)
+        self.assertEqual(node.regime(sim.local(lonely)), EXPIRED)
+        self.assertEqual(node.term, term, "Pre-Vote: a cut-off node must not raise the term")
+        sim.partition(None)
+        sim.run_for(3000)
+        self.assertEqual(sim.leaders(), [leader])
+        self.assertEqual(sim.nodes[leader].term, term, "the leader was not deposed on the return")
+        self.assertEqual(node.regime(sim.local(lonely)), FRESH)
+        self.assertEqual(sim.violations, [])
+
+    def test_deposed_leader_stops_being_fresh_and_loses_its_uncommitted_entries(self):
+        sim = Sim(5, seed=3)
+        leader = settle(sim)
+        sim.propose(leader)
+        sim.run_for(300)
+        follower = next(i for i in sim.ids if i != leader)
+        sim.partition([[leader, follower], [i for i in sim.ids if i not in (leader, follower)]])
+        stranded = sim.propose(leader)  # appended, can never commit on this side
+        self.assertIsNotNone(stranded)
+        sim.run_for(600)
+        self.assertNotEqual(sim.nodes[leader].regime(sim.local(leader)), FRESH)
+        self.assertNotEqual(sim.nodes[follower].regime(sim.local(follower)), FRESH)
+        sim.run_for(4000)
+        majority = [i for i in sim.leaders() if i not in (leader, follower)]
+        self.assertEqual(len(majority), 1)
+        sim.propose(majority[0])
+        sim.run_for(500)
+        sim.partition(None)
+        sim.run_for(4000)
+        self.assertEqual({sim.nodes[i].last_applied for i in sim.ids}, {sim.max_commit})
+        self.assertEqual(sim.storage[leader].log, sim.storage[majority[0]].log, "the stranded entry was replaced")
+        self.assertEqual(sim.violations, [])
+
+
+class SweepTest(unittest.TestCase):
+    """Criteria 1 to 3 of ADR 0001, section 8.1, over many seeded runs."""
+
+    def check(self, seeds, **kwargs):
+        for seed in seeds:
+            result = run_chaos(seed, **kwargs)
+            self.assertEqual(result.violations, [], f"seed {seed}")
+            self.assertTrue(result.live, f"seed {seed}: no leader or no commit after the faults stopped")
+            self.assertLess(result.recovery_ms, 10 * 2000, f"seed {seed}: liveness took too long")
+            self.assertGreater(result.committed, 0, f"seed {seed}")
+
+    def test_three_nodes(self):
+        self.check(range(1, 1 + SEEDS))
+
+    def test_five_nodes(self):
+        self.check(range(1, 1 + max(5, SEEDS // 2)), n=5)
+
+    def test_clock_drift_of_two_percent(self):
+        self.check(range(1, 1 + max(5, SEEDS // 2)), drift=0.02)
+
+
+class CheckerHasTeethTest(unittest.TestCase):
+    """The lease check must fail when the timing rule of DS-02 is broken."""
+
+    def test_a_leader_that_never_steps_down_is_caught(self):
+        found = [run_chaos(seed, n=5, config=Config(stepdown_ms=10 ** 9), chaos_ms=20000, heal_ms=5000).violations
+                 for seed in range(1, 9)]
+        self.assertTrue(any(found), "no violation found with step-down disabled")
+
+    def test_a_lease_longer_than_the_election_timeout_is_caught(self):
+        found = [run_chaos(seed, n=5, config=Config(lease_ms=1500), chaos_ms=20000, heal_ms=5000).violations
+                 for seed in range(1, 15)]
+        self.assertTrue(any(found), "no violation found with a 1500 ms lease")
+
+
+if __name__ == "__main__":
+    unittest.main()
