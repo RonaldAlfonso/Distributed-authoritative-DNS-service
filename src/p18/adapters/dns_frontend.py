@@ -4,7 +4,7 @@ Rules (docs/architecture/architecture.md section 6, requirements R3.1, R3.11, R3
 
 - UDP: one reader thread reads datagrams and puts them in a bounded work queue.
   A pool of worker threads takes them, calls ``resolve`` and sends the answer
-  from the socket that received the query, to the source address of the query.
+  from the address the query was sent to, to the source address of the query.
   When the queue is full the reader answers REFUSED at once instead of waiting,
   so a flood never blocks the reader or grows memory.
 - TCP: an acceptor thread and one thread per connection, at most ``max_tcp`` at
@@ -14,14 +14,20 @@ Rules (docs/architecture/architecture.md section 6, requirements R3.1, R3.11, R3
 - The query path takes the view from ``view_source()`` and the time from
   ``clock()``, and shares nothing else with the node (no lock, AD4).
 
-Bind to a specific address. With a wildcard address the kernel chooses the
-source address of UDP replies, which can differ from the address the query was
-sent to on a host with several addresses (R3.11).
+Reply source (R3.11). A socket bound to one address replies from it. A socket
+bound to every address asks the kernel for the packet information of each
+datagram (IP_PKTINFO, IPV6_RECVPKTINFO) and sets it as the source of the reply,
+because otherwise the kernel picks the source address and on a host with
+several addresses it may differ from the one the query was sent to. This needs
+a platform that has those options (Linux has them). Where they are missing, a
+wildcard socket falls back to a plain reply and ``pktinfo`` is False.
 """
 from __future__ import annotations
 
 import queue
 import socket
+import struct
+import sys
 import threading
 import time
 from collections import Counter
@@ -29,6 +35,10 @@ from collections import Counter
 from p18.core.resolver import refused, resolve
 
 UDP_BUFFER = 4096  # a query is far smaller; EDNS clients rarely announce more
+_WILDCARDS = ("", "0.0.0.0", "::")
+# The constant is missing from the socket module of some Python versions; on Linux it is 8.
+_IP_PKTINFO = getattr(socket, "IP_PKTINFO", 8 if sys.platform.startswith("linux") else None)
+_V4_PKTINFO = struct.Struct("=I4s4s")  # struct in_pktinfo: ifindex, ipi_spec_dst, ipi_addr
 _POLL_S = 0.2  # how often blocked threads look at the stop flag
 
 
@@ -66,12 +76,14 @@ class DnsFrontend:
         self._counts: Counter = Counter()
         self._udp: socket.socket | None = None
         self._tcp: socket.socket | None = None
+        self._family = socket.AF_INET
+        self.pktinfo = False  # True when replies on a wildcard socket carry the queried address as source
         self.address: tuple | None = None  # (host, port) once started
 
     # --- lifecycle -----------------------------------------------------------------------------
 
     def start(self) -> None:
-        family = socket.AF_INET6 if ":" in self._host else socket.AF_INET
+        family = self._family = socket.AF_INET6 if ":" in self._host else socket.AF_INET
         for attempt in range(10):
             udp = socket.socket(family, socket.SOCK_DGRAM)
             tcp = socket.socket(family, socket.SOCK_STREAM)
@@ -87,6 +99,8 @@ class DnsFrontend:
                 continue  # the ephemeral UDP port was taken on TCP: try another one
             break
         tcp.listen(socket.SOMAXCONN)
+        if self._host in _WILDCARDS:
+            self.pktinfo = self._enable_pktinfo(udp, family)
         udp.settimeout(_POLL_S)
         tcp.settimeout(_POLL_S)
         self._udp, self._tcp = udp, tcp
@@ -95,6 +109,30 @@ class DnsFrontend:
         for i in range(self._udp_workers):
             self._spawn(self._udp_worker, "dns-udp-worker-%d" % i)
         self._spawn(self._tcp_acceptor, "dns-tcp-acceptor")
+
+    @staticmethod
+    def _enable_pktinfo(udp: socket.socket, family) -> bool:
+        try:
+            if family == socket.AF_INET6:
+                udp.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO, 1)
+            elif _IP_PKTINFO is not None:
+                udp.setsockopt(socket.IPPROTO_IP, _IP_PKTINFO, 1)
+            else:
+                return False
+        except (AttributeError, OSError):
+            return False
+        return True
+
+    def _reply_source(self, ancdata):
+        """The ancillary data that makes a reply leave from the address a query arrived on, or None."""
+        for level, kind, data in ancdata:
+            if self._family == socket.AF_INET6:
+                if level == socket.IPPROTO_IPV6 and kind == socket.IPV6_PKTINFO:
+                    return [(level, kind, data)]  # in6_pktinfo: the destination address and the interface
+            elif level == socket.IPPROTO_IP and kind == _IP_PKTINFO and len(data) >= _V4_PKTINFO.size:
+                ifindex, _, destination = _V4_PKTINFO.unpack(data[:_V4_PKTINFO.size])
+                return [(level, kind, _V4_PKTINFO.pack(ifindex, destination, bytes(4)))]  # use it as the source
+        return None
 
     def stop(self) -> None:
         self._stop.set()
@@ -146,8 +184,13 @@ class DnsFrontend:
     def _udp_reader(self) -> None:
         sock = self._udp
         while not self._stop.is_set():
+            source = None
             try:
-                data, addr = sock.recvfrom(UDP_BUFFER)
+                if self.pktinfo:
+                    data, ancdata, _, addr = sock.recvmsg(UDP_BUFFER, socket.CMSG_SPACE(32))
+                    source = self._reply_source(ancdata)
+                else:
+                    data, addr = sock.recvfrom(UDP_BUFFER)
             except socket.timeout:
                 continue
             except OSError:
@@ -157,27 +200,30 @@ class DnsFrontend:
                 continue
             self._count("udp_received")
             try:
-                self._queue.put_nowait((data, addr))
+                self._queue.put_nowait((data, addr, source))
             except queue.Full:
                 self._count("udp_queue_full")
                 reply = refused(data)
                 if reply is not None:
-                    self._send(sock, reply, addr)
+                    self._send(sock, reply, addr, source)
 
     def _udp_worker(self) -> None:
         sock = self._udp
         while not self._stop.is_set():
             try:
-                data, addr = self._queue.get(timeout=_POLL_S)
+                data, addr, source = self._queue.get(timeout=_POLL_S)
             except queue.Empty:
                 continue
             reply = self._answer(data, True)
             if reply is not None:
-                self._send(sock, reply, addr)
+                self._send(sock, reply, addr, source)
 
-    def _send(self, sock: socket.socket, reply: bytes, addr) -> None:
+    def _send(self, sock: socket.socket, reply: bytes, addr, source=None) -> None:
         try:
-            sock.sendto(reply, addr)
+            if source is not None:
+                sock.sendmsg([reply], source, 0, addr)
+            else:
+                sock.sendto(reply, addr)
             self._count("udp_sent")
         except OSError:
             self._count("send_errors")
