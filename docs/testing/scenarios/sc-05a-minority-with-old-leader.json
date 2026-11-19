@@ -1,0 +1,108 @@
+{
+  "name": "SC-05a partition: the old leader is in the minority of five",
+  "nodes": 5,
+  "seed": 5,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 2,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 3000,
+      "do": "partition",
+      "groups": [
+        [
+          "$leader",
+          "$follower"
+        ],
+        [
+          "$follower2",
+          "$follower3",
+          "$follower4"
+        ]
+      ]
+    },
+    {
+      "at": 12000,
+      "do": "heal"
+    }
+  ],
+  "end": 20000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 10
+    },
+    {
+      "check": "stepped_down",
+      "node": "$leader",
+      "within_ms": 700,
+      "after": 3000
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        3400,
+        3900
+      ],
+      "not": "fresh"
+    },
+    {
+      "check": "leader_elected",
+      "among": [
+        "$follower2",
+        "$follower3",
+        "$follower4"
+      ],
+      "within_ms": 3500
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 3500,
+      "to": 7500,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "stale",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 3
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 8500,
+      "to": 11900,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "expired",
+      "rcode": "SERVFAIL",
+      "aa": false,
+      "ede": 24,
+      "min": 3
+    },
+    {
+      "check": "converged",
+      "within_ms": 4000,
+      "after": "heal"
+    }
+  ]
+}

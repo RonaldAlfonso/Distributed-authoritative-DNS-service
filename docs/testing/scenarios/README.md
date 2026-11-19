@@ -1,0 +1,101 @@
+# Scenario files
+
+Each `*.json` file here is one failure scenario of `docs/testing/test-plan.md` section 5. The reader is
+`p18.core.scenario.parse_scenario`; it says where a file is wrong. `tests/test_scenarios.py` runs every file on the simulator
+(level 2) and fails if one does not pass. To run one by hand:
+
+```python
+import json
+from p18.core.scenario import parse_scenario
+from p18.adapters.scenario_sim import run_scenario
+
+scenario, error = parse_scenario(json.load(open("docs/testing/scenarios/sc-02-leader-crash.json")))
+print(run_scenario(scenario))
+```
+
+The same seed gives the same run, byte for byte. A failing seed is kept as a file.
+
+## Time and names
+
+- Times are milliseconds from the moment the group is **stable**: a leader exists and every node is Fresh. That is time 0.
+- Nodes are `n0` to `n8`, or a name that means whoever it is at time 0: `$leader`, and `$follower`, `$follower2`, ... for the
+  other nodes in the order of their names. `"kill" "$leader"` works with any seed.
+
+## Fields
+
+| Field | Meaning |
+|-------|---------|
+| `name` | Text shown in the report |
+| `nodes` | Group size, 1 to 9 |
+| `seed` | Fixes the whole run at level 2 (default 0) |
+| `params` | Raft parameters in ms: `heartbeat_ms`, `election_min_ms`, `election_max_ms`, `lease_ms`, `stepdown_ms`, `stale_window_ms`, plus `max_batch`. The rest keep the defaults of DS-02 section 3 |
+| `setup` | Actions at the start: `create_zone`, `write`. Setup requests are sent again until the group takes them |
+| `load` | `writes_per_s`, `queries_per_s`, `names` (inside the zone `setup` creates), optional `zone`, `pairs`. Writes keep retrying with one ID each, to the leader. Every node is asked about `names` and about the SOA at `queries_per_s`. With `pairs`, every second write changes two record sets of one name in one batch and every node is asked about that name too: that is the evidence for INV-4 |
+| `faults` | Actions at a time `at` (below) |
+| `end` | When the run stops |
+| `expect` | The checks (below). INV-1 to INV-8 are judged on every run; `invariants` makes the result of that part visible |
+
+### Actions
+
+`{"at": ms, "do": ..., ...}`
+
+| `do` | Fields |
+|------|--------|
+| `create_zone` | `zone`, optional `ttl` |
+| `write` | `zone`, `name`, `value`; optional `id` (default `write-N`), `type` (`A` default, `CNAME`, `TXT`), `node` (default the leader), `if_version`, `ttl`, `tries` (send it that many times at once). Not retried: what the scenario writes is what happens |
+| `partition` | `groups`: lists of nodes, at least two. Nodes in different groups cannot talk |
+| `isolate` | `node`: it cannot talk to anyone |
+| `heal` | Every node can talk again |
+| `loss`, `duplicate` | `rate` from 0 to 1 for every frame |
+| `delay` | `min`, `max` ms for every frame |
+| `kill`, `restart` | `node`. A kill is a power cut: the disk keeps only what was flushed |
+| `pause`, `resume` | `node`: the process stops and keeps its memory (`SIGSTOP`, `SIGCONT`). It receives nothing and answers nothing |
+| `drift` | `node`, `rate` from 0.5 to 2: its clock runs at that speed |
+| `corrupt` | `node`, `zone`, `name`, `value` (an IPv4 address): changes a record without a new version |
+
+### Checks
+
+| `check` | Fields | It passes when |
+|---------|--------|----------------|
+| `invariants` | optional `ids` | none of the invariants listed (default all) was broken |
+| `regime` | `node`, `between` [from, to], `is` or `not` | in every 100 ms sample of the window the node was (or was not) in that regime: `fresh`, `stale`, `expired`, `starting`, `down` |
+| `leader_elected` | `within_ms`, optional `among`, `after` | a leader that is Fresh exists among those nodes within the time. Counts from `after`, or from the first fault |
+| `stepped_down` | `node`, `within_ms`, optional `after` | the node is not a leader within the time |
+| `answers` | `node`, `from`, `to`, optional `rcode`, `aa`, `ede` (a code or `null`), `regime`, `name`, `qtype`, `min` (default 1) | at least `min` queries of the window, and every one has the fields asked for |
+| `converged` | `within_ms`, optional `after` | one leader, every node Fresh and the same zones, within the time |
+| `outcome` | `id`, optional `status`, `code`, `duplicate`, `between` | the last reply to that ID (inside the window if given) has those fields |
+| `accepted_at_least` | `count` | that many different operation IDs were accepted |
+
+`after` is a time, or `heal`, `restart`, `resume`, `end`: the time of the first fault of that kind. If it is missing,
+the first fault counts. A check that points at a fault that did not run fails and says so.
+
+## Invariants
+
+Judged on what a client could see (replies, answers with their regime and serial, a sample of every node every 100 ms), plus
+what the simulator itself watches (applied entries, elections, leases).
+
+| ID | How it is judged |
+|----|------------------|
+| INV-1 | An accepted reply names an index that is committed and holds that operation; no node applied another entry there |
+| INV-2 | An operation ID is executed once; a repeat gets the recorded outcome |
+| INV-3 | Every node that applies an index has the same zones and outcome as every other; logs match |
+| INV-4 | The `pair` name shows both record sets or neither, and with the same counter |
+| INV-5 | Every answer fits the table of DS-02 section 6 for the regime the node had when it answered |
+| INV-6 | A Fresh node answers with a serial at least as new as the newest committed 500 ms earlier; a Stale one, W + 500 ms |
+| INV-7 | One leader per term; a new leader holds every committed entry |
+| INV-8 | The SOA serial of a node never goes down |
+
+## The files
+
+| File | Case |
+|------|------|
+| `sc-01-follower-restart` | SC-01 |
+| `sc-02-leader-crash` | SC-02 |
+| `sc-03-retry-same-id` | SC-03: retries in parallel, later, after a leader change, and with another content |
+| `sc-04-concurrent-writers` | SC-04: a CNAME and an A at one name; two writes with a stale `if_version` |
+| `sc-05a-minority-with-old-leader`, `sc-05b-minority-without-leader`, `sc-05c-three-nodes-two-and-one` | SC-05 |
+| `sc-06-lossy-network` | SC-06 |
+| `sc-10-divergent-zone` | SC-10, up to the point of marking the zone; the return to Current needs `InstallSnapshot` |
+| `sc-11a-paused-follower`, `sc-11b-paused-leader` | SC-11 |
+
+SC-07 (`crash_at`), SC-08 (snapshots and compaction) and SC-09 (damaged disk) need the storage work of L2 that is still open.

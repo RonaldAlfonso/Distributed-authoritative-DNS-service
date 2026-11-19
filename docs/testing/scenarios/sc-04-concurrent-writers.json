@@ -1,0 +1,93 @@
+{
+  "name": "SC-04 two administrators change one name",
+  "nodes": 3,
+  "seed": 4,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 0,
+    "queries_per_s": 5,
+    "names": [
+      "www.example.test."
+    ]
+  },
+  "faults": [
+    {
+      "at": 1000,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "x.example.test.",
+      "type": "CNAME",
+      "value": "www.example.test.",
+      "id": "admin-a"
+    },
+    {
+      "at": 1000,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "x.example.test.",
+      "value": "192.0.2.7",
+      "id": "admin-b"
+    },
+    {
+      "at": 3000,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.8",
+      "id": "admin-c",
+      "if_version": 1
+    },
+    {
+      "at": 3000,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.9",
+      "id": "admin-d",
+      "if_version": 1
+    }
+  ],
+  "end": 6000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "outcome",
+      "id": "admin-a",
+      "status": "accepted"
+    },
+    {
+      "check": "outcome",
+      "id": "admin-b",
+      "status": "rejected",
+      "code": "cname_conflict"
+    },
+    {
+      "check": "outcome",
+      "id": "admin-c",
+      "status": "rejected",
+      "code": "version_mismatch"
+    },
+    {
+      "check": "outcome",
+      "id": "admin-d",
+      "status": "rejected",
+      "code": "version_mismatch"
+    },
+    {
+      "check": "converged",
+      "within_ms": 1000,
+      "after": 0
+    }
+  ]
+}
