@@ -9,8 +9,9 @@ restarts, and clock drift (each node's clock runs at its own rate).
 
 A crash is a power cut. Each node keeps its term, vote and log with the real store
 (`p18.core.store.Store`) on a `MemFileStore`, and a crash loses the node's memory and every
-write it did not flush. On restart the node reads its files back, and the simulator checks
-that it got exactly what it had: everything the store returned from was durable.
+write it did not flush. On restart the node reads its files back with the recovery of
+DS-03 6.5, and the simulator checks that it got exactly what it had: everything the store
+returned from was durable.
 """
 import bisect
 import heapq
@@ -21,9 +22,10 @@ from typing import Dict, List, Optional
 from p18.adapters.storage_mem import MemFileStore
 from p18.core import raft
 from p18.core.raft import Config, Entry, RaftNode, Restored
-from p18.core.store import Store
+from p18.core.store import Meta, recover
 
 TICK_MS = 10
+GROUP = "sim"
 
 
 def command(number: int) -> bytes:
@@ -89,11 +91,11 @@ class Sim:
         return (self.t - self.boot[node_id]) * self.rate[node_id]
 
     def _start(self, node_id):
-        opened, error = Store.open(self.files[node_id])
+        recovered, error = recover(self.files[node_id], Meta(node_id, GROUP))
         if error is not None:
             self._violate(f"recovery: {node_id} cannot start: {error}")
             return
-        store, restored = opened
+        store, restored = recovered.store, recovered.restored
         saved = self.saved[node_id]
         if restored != saved:
             self._violate(f"durability: {node_id} read back term {restored.term}, vote {restored.voted_for} and "

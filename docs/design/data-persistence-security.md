@@ -223,14 +223,14 @@ Zones are small, so the leader sends a snapshot as a whole. Each node takes snap
 
 ### 6.5 Recovery procedure (R8.1, R8.2)
 
-On start, in order:
+On start, in order. The repairs (deleting `.tmp` files in step 1, cutting a torn tail in step 5, writing `meta` for a new node in step 2) are made only after every check has passed, so a node that stops leaves its files as they were, for an operator to look at:
 
 1. Delete `*.tmp` files.
-2. Read `meta`. An unknown format version stops the start with a clear error.
+2. Read `meta`. If it is missing while other files exist, or damaged, **stop** (`damaged_meta`). An unknown format version stops the start (`unknown_format`), and so does a node or group ID that differs from the configuration (`wrong_node`): the files of another node hold its votes, and a node that inherited them could vote twice in a term. A new node, with no files, writes `meta`.
 3. Read `hardstate`. If it is missing and there is no log or snapshot, the node is new (term 0, no vote). If it is missing or damaged while a log or snapshot exists, **stop** (`damaged_hardstate`): a node that cannot prove its vote must not vote [S6 §3.8].
-4. Pick the newest snapshot whose SHA-256 matches. A damaged one is skipped and the previous one is used, or the log is replayed from entry 1 if the log starts there.
+4. Pick the newest snapshot whose SHA-256 matches and that agrees with the log: its index is in the log and the entry there has the snapshot's term. Any other is skipped and the previous one is used, or the log is replayed from entry 1 if the log starts there.
 5. Read the segments after the snapshot index. Check that the indexes are consecutive.
-6. Read `hint`. If missing or damaged, `last_current_ms` is unknown and the node is Expired, and the commit hint is zero.
+6. Read `hint`. If missing or damaged, `last_current_ms` is unknown and the node is Expired, and the commit hint is zero. A commit hint beyond the end of the log counts as the end of the log.
 7. Load the snapshot and apply every entry up to the commit hint, in order. Build each zone as one value.
 8. Enter the Starting regime of DS-02, and leave it as DS-02 5.1 says.
 
@@ -241,6 +241,8 @@ On start, in order:
 | All snapshots damaged and the log does not start at 1 | Stop (`damaged_snapshot`) |
 | A `.tmp` snapshot | Ignore and delete. It never became the snapshot |
 | An entry that fails to apply because of a bug (the state machine raises) | Stop the node. Applying must never throw for a committed entry |
+
+`p18.core.store.recover` does steps 1 to 6 and returns, with what it read, a note for each repair and each skipped snapshot or hint. The node writes them to its log, since the core does no input or output itself.
 
 A node that stopped for damage is reported by the status view with the reason (R7). To return it to service, an operator wipes its directory and starts it with the same identity. **This is not safe in general**, because the node may have voted before the wipe [S6 §3.8]. The procedure for adding a node back with a new identity belongs to membership changes, which are out of scope in both deliveries [ADR N7]. In the first delivery the supported response to damage is to stop and report.
 

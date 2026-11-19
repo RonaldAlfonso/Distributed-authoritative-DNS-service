@@ -57,7 +57,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/zone.py` | C2 | Zone value, record sets, validity rules, the apply function of DS-03 section 2.2, zone hash | WP1.2 |
 | `core/resolver.py` | C3 | `resolve(view, now, query) -> response` | WP1.3 |
 | `core/raft.py` | C5 | Terms, elections, log, commit, step-down, lease | Spike done, to be wrapped by `node` |
-| `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Record framing, log entries, segments and `hardstate` done (WP2.1); snapshots, hint and recovery next |
+| `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Done (WP2.1): records, log segments, `hardstate`, snapshots, `hint`, `meta` and the recovery of DS-03 6.5. Compaction comes with catch-up (L4) |
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Request checking, signing, authorization, audit record of DS-03 section 8 | Layer L5 |
 | `core/canonical.py` | | Canonical JSON of DS-03 section 5.1, shared by C4, C6, C7 and C8 | Done |

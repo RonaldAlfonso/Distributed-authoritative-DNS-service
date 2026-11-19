@@ -11,7 +11,9 @@ Directories are created as needed and are never listed.
 Durability [DS-03 6.3, 6.5]. What `append` and `truncate` do may be lost in a crash
 until `flush` returns for that file. `replace` and `remove` are durable when they
 return. After a crash, a file that was never flushed may be missing, and bytes appended
-after the last flush may be partly present (a torn write).
+after the last flush may be partly present (a torn write). A crash in the middle of
+`replace` may also leave the new content under the name of the file plus TMP_SUFFIX;
+`list` shows such files, and recovery deletes them.
 
 Errors. A missing file is a value: `read` returns None. An input or output failure is
 not: a node that cannot trust its disk stops (P7).
@@ -45,3 +47,6 @@ class FileStore(Protocol):
 
     def truncate(self, path: str, size: int) -> None:
         """Cut an existing file to size bytes, at most its length. Not durable until flush."""
+
+
+TMP_SUFFIX = ".tmp"

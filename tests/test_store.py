@@ -1,3 +1,4 @@
+import hashlib
 import random
 import struct
 import unittest
@@ -6,8 +7,9 @@ import zlib
 from p18.adapters.storage_mem import MemFileStore
 from p18.core.canonical import encode_json
 from p18.core.raft import Entry, Restored
-from p18.core.store import (HEADER_SIZE, MAX_PAYLOAD, Record, Scan, Store, Tail, decode_entry, encode_entry,
-                            encode_record, read_records, segment_path)
+from p18.core.store import (HEADER_SIZE, MAX_PAYLOAD, Hint, Meta, Record, Scan, Snapshot, Tail, decode_entry,
+                            decode_hint, decode_meta, decode_snapshot, encode_entry, encode_meta, encode_record,
+                            encode_snapshot, read_records, recover, segment_path, snapshot_indexes, snapshot_path)
 
 
 def record(payload):
@@ -151,7 +153,8 @@ class EntryTest(unittest.TestCase):
         # The store adds i, t and k to the fields of the command, in canonical key order.
         self.assertEqual(payload_of(5, Entry(2, None)), b'{"i":5,"k":"noop","t":2}')
         command = b'{"at":1,"id":"x","op":{},"p":"admin"}'
-        self.assertEqual(payload_of(7, Entry(2, command)), b'{"at":1,"i":7,"id":"x","k":"op","op":{},"p":"admin","t":2}')
+        self.assertEqual(payload_of(7, Entry(2, command)),
+                         b'{"at":1,"i":7,"id":"x","k":"op","op":{},"p":"admin","t":2}')
 
     def test_round_trip(self):
         unicode_command, _ = encode_json({"zone": "caf" + chr(0xE9) + ".test.", "ttl": 300})
@@ -192,15 +195,23 @@ def ops(count, term=1, first=1):
     return [op(term, n) for n in range(first, first + count)]
 
 
-def open_store(files, segment_size=SMALL):
-    opened, error = Store.open(files, segment_size=segment_size)
+NODE = Meta("n1", "g1")
+
+
+def recovered_from(files, meta=NODE, segment_size=SMALL):
+    recovered, error = recover(files, meta, segment_size=segment_size)
     assert error is None, error
-    return opened
+    return recovered
 
 
-def open_error(files):
-    opened, error = Store.open(files, segment_size=SMALL)
-    assert opened is None
+def open_store(files, segment_size=SMALL):
+    recovered = recovered_from(files, segment_size=segment_size)
+    return recovered.store, recovered.restored
+
+
+def open_error(files, meta=NODE):
+    recovered, error = recover(files, meta, segment_size=SMALL)
+    assert recovered is None
     return error.code
 
 
@@ -217,9 +228,9 @@ class StoreTest(unittest.TestCase):
         self.store, restored = open_store(self.files)
         return restored
 
-    def test_a_new_store_is_empty_and_writes_nothing(self):
+    def test_a_new_node_is_empty_and_writes_only_meta(self):
         self.assertEqual(self.reopen(), Restored())
-        self.assertEqual(self.files.list(""), [])
+        self.assertEqual(files_of(self.files), {"meta": encode_meta(NODE)})
 
     def test_the_term_and_the_vote_are_read_back(self):
         self.store.save_hard_state(3, "n1")
@@ -436,7 +447,7 @@ class OpenTest(unittest.TestCase):
 
     def test_a_missing_or_damaged_hardstate_stops_a_node_that_has_a_log(self):
         good = self.files.read("hardstate")
-        for content in (None, b"", good[:-1], flip(good, 12), good + good, record(b'{"term":1}'),
+        for content in (None, b"", good[:-1], flip(good, 12), good + good, good + b"\x00", record(b'{"term":1}'),
                         record(b'{"term":-1,"voted_for":null}'), record(b'{"term":1,"voted_for":7}'), record(b"[]")):
             with self.subTest(content=content):
                 self.files.remove("hardstate")
@@ -445,11 +456,284 @@ class OpenTest(unittest.TestCase):
                 self.assertEqual(open_error(self.files), "damaged_hardstate")
 
     def test_nothing_is_changed_when_the_node_stops(self):
+        # Every check comes before any repair, so the files stay as they were for an operator.
         self.files.append(segment_path(10), b"torn")
-        self.files.remove("hardstate")
+        self.files.append("hardstate.tmp", b"half")
+        for damage, code in ((lambda: self.files.remove("hardstate"), "damaged_hardstate"),
+                             (lambda: self.files.remove("meta"), "damaged_meta")):
+            with self.subTest(code=code):
+                damage()
+                before = files_of(self.files)
+                self.assertEqual(open_error(self.files), code)
+                self.assertEqual(files_of(self.files), before)
+
+
+class RecoverTest(unittest.TestCase):
+    """The parts of DS-03 6.5 beyond the log and the hardstate."""
+
+    def setUp(self):
+        self.files = MemFileStore()
+        self.store, _ = open_store(self.files)
+        self.store.save_hard_state(2, "n1")
+        self.store.replace_log_suffix(1, ops(4) + ops(6, term=2, first=5))  # entries 1-4 in term 1, 5-10 in term 2
+
+    def recovered(self):
+        return recovered_from(self.files)
+
+    def test_a_new_node_writes_meta_and_starts_empty(self):
+        recovered = recovered_from(MemFileStore())
+        self.assertEqual((recovered.restored, recovered.snapshot, recovered.last_current_ms, recovered.notes),
+                         (Restored(), None, None, ()))
+
+    def test_the_files_of_another_node_or_group_are_refused(self):
+        for meta in (Meta("n2", "g1"), Meta("n1", "g2")):
+            with self.subTest(meta=meta):
+                self.assertEqual(open_error(self.files, meta), "wrong_node")
+
+    def test_a_missing_meta_or_another_format_stops_the_node(self):
+        self.files.replace("meta", record(b'{"format":2}'))
+        self.assertEqual(open_error(self.files), "unknown_format")
+        self.files.remove("meta")
+        self.assertEqual(open_error(self.files), "damaged_meta")
+
+    def test_tmp_files_are_deleted_and_reported(self):
+        for path in ("hardstate.tmp", "snapshots/00000000000000000008.snap.tmp"):
+            self.files.append(path, b"half")
+        recovered = self.recovered()
+        self.assertEqual([path for path in self.files.list("") if path.endswith(".tmp")], [])
+        self.assertEqual(len([note for note in recovered.notes if note.startswith("deleted")]), 2)
+
+    def test_a_crash_while_the_node_was_created_leaves_a_new_node(self):
+        files = MemFileStore()
+        files.append("meta.tmp", b"half")
+        recovered = recovered_from(files)
+        self.assertEqual(recovered.restored, Restored())
+        self.assertEqual(files_of(files), {"meta": encode_meta(NODE)})
+
+    def test_the_newest_snapshot_is_used(self):
+        self.store.save_snapshot(Snapshot(4, 1, b'{"at":4}'))
+        self.store.save_snapshot(Snapshot(8, 2, b'{"at":8}'))
+        recovered = self.recovered()
+        self.assertEqual(recovered.snapshot, Snapshot(8, 2, b'{"at":8}'))
+        self.assertEqual(recovered.restored.applied, 8)
+        self.assertEqual(len(recovered.restored.log), 10, "the whole log, until compaction exists")
+
+    def test_a_damaged_snapshot_is_skipped_for_the_previous_one_or_the_log(self):
+        self.store.save_snapshot(Snapshot(4, 1, b'{"at":4}'))
+        self.store.save_snapshot(Snapshot(8, 2, b'{"at":8}'))
+        good = self.files.read(snapshot_path(8))
+        self.files.replace(snapshot_path(8), flip(good, 30))
+        recovered = self.recovered()
+        self.assertEqual(recovered.snapshot, Snapshot(4, 1, b'{"at":4}'))
+        self.assertIn("skipped snapshots/00000000000000000008.snap: bad_snapshot", recovered.notes[0])
+        self.files.replace(snapshot_path(4), b"")
+        recovered = self.recovered()
+        self.assertIsNone(recovered.snapshot)
+        self.assertEqual((recovered.restored.applied, len(recovered.notes)), (0, 2))
+
+    def test_a_snapshot_that_does_not_match_the_log_is_skipped(self):
+        for snapshot, path in ((Snapshot(12, 2, b"{}"), snapshot_path(12)),  # beyond the end of the log
+                               (Snapshot(8, 1, b"{}"), snapshot_path(8)),  # entry 8 has term 2
+                               (Snapshot(4, 1, b"{}"), snapshot_path(9))):  # named after another entry
+            with self.subTest(snapshot=snapshot, path=path):
+                self.files.replace(path, snapshot_bytes(snapshot))
+                recovered = self.recovered()
+                self.assertIsNone(recovered.snapshot)
+                self.assertTrue(recovered.notes[0].startswith("skipped " + path))
+                self.files.remove(path)
+
+    def test_applied_is_the_snapshot_or_the_committed_entries_of_the_hint(self):
+        self.store.save_snapshot(Snapshot(4, 1, b"{}"))
+        for commit, applied in ((7, 7), (2, 4), (0, 4), (50, 10)):
+            with self.subTest(commit=commit):
+                self.store.save_hint(Hint(1000, commit))
+                recovered = self.recovered()
+                self.assertEqual((recovered.restored.applied, recovered.last_current_ms), (applied, 1000))
+        self.assertEqual(recovered.notes, ("the hint says entry 50 is committed, but the log ends at 10",))
+
+    def test_without_a_good_hint_the_node_starts_expired_and_replays_nothing(self):
+        recovered = self.recovered()
+        self.assertEqual((recovered.restored.applied, recovered.last_current_ms, recovered.notes), (0, None, ()))
+        self.files.replace("hint", b"damaged")
+        recovered = self.recovered()
+        self.assertEqual((recovered.restored.applied, recovered.last_current_ms), (0, None))
+        self.assertEqual(recovered.notes, ("ignored a damaged hint: the node starts Expired",))
+
+    def test_a_snapshot_without_a_hardstate_stops_the_node(self):
+        files = MemFileStore()
+        store, _ = open_store(files)
+        store.save_snapshot(Snapshot(4, 1, b"{}"))
+        self.assertEqual(open_error(files), "damaged_hardstate")
+
+    def test_a_torn_tail_is_reported(self):
+        self.files.append(segment_path(10), b"\x00\x00\x00")
+        end = len(record(b'{"c":10,"i":10,"k":"op","t":2}'))  # entry 10 is alone in its segment
+        self.assertEqual(self.recovered().notes, ("cut a torn tail off %s at offset %d" % (segment_path(10), end),))
+
+
+def snapshot_bytes(snapshot):
+    data, error = encode_snapshot(snapshot)
+    assert error is None, error
+    return data
+
+
+def envelope(body, extra_length=0):
+    """A snapshot file around any body, with a good digest."""
+    data = b"P18SNAP1" + struct.pack(">Q", len(body) + extra_length) + body
+    return data + hashlib.sha256(data).digest()
+
+
+class SnapshotFormatTest(unittest.TestCase):
+    def test_golden_vector(self):
+        # Fixed bytes so that the Go version can check it writes the same snapshots.
+        expected = (bytes.fromhex("503138534e4150310000000000000021") + b'{"clock_hi":7,"index":5,"term":2}'
+                    + bytes.fromhex("87ce1f0deff3bcf5192d889545998b257521def0ff71750217860bf5df600d99"))
+        self.assertEqual(snapshot_bytes(Snapshot(5, 2, b'{"clock_hi":7}')), expected)
+        self.assertEqual(envelope(b'{"clock_hi":7,"index":5,"term":2}'), expected)
+
+    def test_round_trip(self):
+        zones, _ = encode_json({"zones": {"caf" + chr(0xE9) + ".test.": {"version": 3}}, "clock_hi": 12})
+        for snapshot in (Snapshot(1, 1, b"{}"), Snapshot(5, 2, b'{"clock_hi":7}'), Snapshot(2 ** 40, 9, zones)):
+            with self.subTest(snapshot=snapshot):
+                self.assertEqual(decode_snapshot(snapshot_bytes(snapshot)), (snapshot, None))
+
+    def test_a_state_that_is_not_a_canonical_json_object_is_refused(self):
+        for snapshot in (Snapshot(1, 1, b"state"), Snapshot(1, 1, b"{ }"), Snapshot(1, 1, b"[]"),
+                         Snapshot(1, 1, b'{"index":3}'), Snapshot(1, 1, b'{"term":3}'), Snapshot(0, 1, b"{}"),
+                         Snapshot(1, 0, b"{}"), Snapshot(True, 1, b"{}")):
+            with self.subTest(snapshot=snapshot):
+                data, error = encode_snapshot(snapshot)
+                self.assertIsNone(data)
+                self.assertEqual(error.code, "bad_state")
+
+    def test_damage_is_found(self):
+        good = snapshot_bytes(Snapshot(5, 2, b'{"clock_hi":7}'))
+        for data in (b"", good[:20], good[:-1], good + b"\x00", b"P18SNAP2" + good[8:], flip(good, 15),
+                     flip(good, 20), flip(good, len(good) - 1), envelope(b'{"index":5, "term":2}'), envelope(b"[]"),
+                     envelope(b'{"index":5}'), envelope(b'{"index":0,"term":2}'),
+                     envelope(b'{"index":5,"term":2}', extra_length=1)):
+            with self.subTest(data=data):
+                snapshot, error = decode_snapshot(data)
+                self.assertIsNone(snapshot)
+                self.assertEqual(error.code, "bad_snapshot")
+
+
+class SaveSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        self.files = MemFileStore()
+        self.store, _ = open_store(self.files)
+
+    def saved(self):
+        return {index: decode_snapshot(self.files.read(snapshot_path(index)))[0]
+                for index in snapshot_indexes(self.files)}
+
+    def test_a_snapshot_is_written_and_read_back(self):
+        snapshot = Snapshot(5, 2, b'{"clock_hi":7}')
+        self.store.save_snapshot(snapshot)
+        self.assertEqual(self.files.list("snapshots/"), ["snapshots/00000000000000000005.snap"])
+        self.assertEqual(self.saved(), {5: snapshot})
+
+    def test_only_the_latest_two_are_kept(self):
+        for index in (3, 5, 9):
+            self.store.save_snapshot(Snapshot(index, 1, b"{}"))
+        self.assertEqual(snapshot_indexes(self.files), [5, 9])
+
+    def test_the_older_ones_are_deleted_after_the_new_one_is_written(self):
+        recorder = Recorder(MemFileStore())
+        store, _ = open_store(recorder)
+        store.save_snapshot(Snapshot(3, 1, b"{}"))
+        store.save_snapshot(Snapshot(5, 1, b"{}"))
+        recorder.calls.clear()
+        store.save_snapshot(Snapshot(9, 1, b"{}"))
+        self.assertEqual(recorder.calls, [("replace", snapshot_path(9)), ("remove", snapshot_path(3))])
+
+    def test_a_snapshot_survives_a_crash(self):
+        self.store.save_snapshot(Snapshot(5, 2, b'{"clock_hi":7}'))
+        self.files.crash()
+        self.assertEqual(self.saved(), {5: Snapshot(5, 2, b'{"clock_hi":7}')})
+
+    def test_a_snapshot_at_the_same_index_replaces_it(self):
+        # Two snapshots of one index are equal, because applying is deterministic (DS-03 6.4).
+        self.store.save_snapshot(Snapshot(5, 2, b'{"clock_hi":7}'))
+        self.store.save_snapshot(Snapshot(5, 2, b'{"clock_hi":7}'))
+        self.assertEqual(snapshot_indexes(self.files), [5])
+
+    def test_an_older_snapshot_or_a_bad_state_changes_nothing(self):
+        self.store.save_snapshot(Snapshot(9, 1, b"{}"))
         before = files_of(self.files)
-        self.assertEqual(open_error(self.files), "damaged_hardstate")
+        for snapshot in (Snapshot(5, 1, b"{}"), Snapshot(10, 1, b"not json")):
+            with self.subTest(snapshot=snapshot), self.assertRaises(ValueError):
+                self.store.save_snapshot(snapshot)
         self.assertEqual(files_of(self.files), before)
+
+    def test_a_tmp_file_is_not_a_snapshot(self):
+        self.files.append("snapshots/00000000000000000009.snap.tmp", b"half a snapshot")
+        for index in (3, 5):
+            self.store.save_snapshot(Snapshot(index, 1, b"{}"))
+        self.assertEqual(snapshot_indexes(self.files), [3, 5])
+
+
+class HintTest(unittest.TestCase):
+    def setUp(self):
+        self.files = MemFileStore()
+        self.store, _ = open_store(self.files)
+
+    def test_the_hint_is_one_record_read_back_after_a_crash(self):
+        self.store.save_hint(Hint(1763490727000, 12))
+        self.assertEqual(self.files.read("hint"), record(b'{"commit":12,"last_current_ms":1763490727000}'))
+        self.store.save_hint(Hint(1763490728000, 15))
+        self.files.crash()
+        self.assertEqual(decode_hint(self.files.read("hint")), Hint(1763490728000, 15))
+
+    def test_a_missing_or_damaged_hint_reads_as_none(self):
+        good = record(b'{"commit":12,"last_current_ms":5}')
+        for data in (None, b"", good[:-1], flip(good, 12), good + good, good + b"\x00", record(b'{"commit":12}'),
+                     record(b'{"commit":-1,"last_current_ms":5}'), record(b'{"commit":true,"last_current_ms":5}'),
+                     record(b'{"commit":12, "last_current_ms":5}'), record(b'{"commit":1,"last_current_ms":5,"x":0}')):
+            with self.subTest(data=data):
+                self.assertIsNone(decode_hint(data))
+
+    def test_a_bad_hint_is_refused_and_changes_nothing(self):
+        self.store.save_hint(Hint(5, 3))
+        for hint in (Hint(-1, 3), Hint(5, -1), Hint(5, True), Hint(5.0, 3)):
+            with self.subTest(hint=hint), self.assertRaises(ValueError):
+                self.store.save_hint(hint)
+        self.assertEqual(decode_hint(self.files.read("hint")), Hint(5, 3))
+
+
+class MetaTest(unittest.TestCase):
+    def test_golden_vector_and_round_trip(self):
+        data = encode_meta(Meta("n1", "g1"))
+        self.assertEqual(data, record(b'{"format":1,"group":"g1","node":"n1"}'))
+        self.assertEqual(decode_meta(data), (Meta("n1", "g1"), None))
+
+    def test_another_format_version_is_reported_as_such(self):
+        # Checked before the other fields: a later version may have different ones.
+        for payload in (b'{"format":2}', b'{"format":2,"group":"g1","node":"n1","shards":4}'):
+            with self.subTest(payload=payload):
+                meta, error = decode_meta(record(payload))
+                self.assertIsNone(meta)
+                self.assertEqual(error.code, "unknown_format")
+
+    def test_damage_is_found(self):
+        good = encode_meta(Meta("n1", "g1"))
+        for data in (b"", good[:-1], flip(good, 12), good + good, good + b"\x00", record(b"[]"),
+                     record(b'{"node":"n1"}'),
+                     record(b'{"format":0,"group":"g1","node":"n1"}'),
+                     record(b'{"format":true,"group":"g1","node":"n1"}'),
+                     record(b'{"format":1,"group":"g1"}'), record(b'{"format":1,"group":"g1","node":""}'),
+                     record(b'{"format":1,"group":"g1","node":7}'),
+                     record(b'{"format":1,"group":"g1","node":"n1","x":0}'),
+                     record(b'{"format":1, "group":"g1","node":"n1"}')):
+            with self.subTest(data=data):
+                meta, error = decode_meta(data)
+                self.assertIsNone(meta)
+                self.assertEqual(error.code, "damaged_meta")
+
+    def test_a_node_and_a_group_need_names(self):
+        for meta in (Meta("", "g1"), Meta("n1", ""), Meta(1, "g1")):
+            with self.subTest(meta=meta), self.assertRaises(ValueError):
+                encode_meta(meta)
 
 
 if __name__ == "__main__":
