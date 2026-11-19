@@ -32,6 +32,7 @@ from p18.ports.sink import NullSink
 
 from .admin_http import AdminHttp
 from .dns_frontend import DnsFrontend
+from .faults import corrupt_record
 
 FRAME_APPEND_ENTRIES = 5
 _ADMIN_QUEUE = 256
@@ -114,10 +115,16 @@ class NodeRuntime:
         admin_host: str | None = None,
         admin_port: int = 0,
         admin_allow_remote: bool = False,
+        faults=None,
     ) -> None:
-        """``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
+        """``faults`` is a ``Faults`` object, for a node that takes part in failure tests: it puts the fault wrappers around the transport and the
+        clock, and lets the node loop be paused. Without it none of that exists. ``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
         store read back (see ``NodeCore``); without them the node starts as a new one. ``recover`` does both steps."""
         self.config = config
+        self.faults = faults
+        if faults is not None:
+            transport = faults.wrap_transport(transport)
+            clock = faults.clock  # a clock that can drift, over the one given
         self._clock, self._wall = clock, wall
         self._sink = sink or NullSink()
         self._core = nodemod.NodeCore(config, storage, rand or (lambda lo, hi: random.randint(lo, hi)), self._sink, restored, state)
@@ -131,7 +138,7 @@ class NodeRuntime:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="p18-loop-" + config.node_id, daemon=True)
         self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop) for peer in config.peers}
-        self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view) if dns_host else None
+        self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view, clock=clock, paused=faults.is_paused if faults is not None else None) if dns_host else None
         self._admin_http = AdminHttp(self, admin_host, admin_port, allow_remote=admin_allow_remote) if admin_host else None
         self.stopped_reason: str | None = None
         self._stats = collections.Counter()
@@ -202,6 +209,8 @@ class NodeRuntime:
         out["node"] = {nodemod._counter_name(k): v for k, v in self._core.counters.items()}
         if self._dns is not None:
             out["dns"] = self._dns.stats()
+        if self.faults is not None:
+            out["faults"] = self.faults.state()
         return out
 
     # --- what the transport and the administrative path call ------------------------------------
@@ -242,11 +251,34 @@ class NodeRuntime:
             self._drop_future(req_id)
             return None
 
+    def fault(self, command: dict, timeout: float = 5.0) -> dict:
+        """Apply a fault command (see ``faults``). Only a node started with ``faults`` takes them."""
+        if self.faults is None:
+            return {"ok": False, "error": "this node was not started for fault injection"}
+        return self.faults.apply(command, corrupt=lambda zone, name, value: self._in_loop(lambda: corrupt_record(self._core.state, zone, name, value), timeout))
+
+    def _in_loop(self, call, timeout: float):
+        """Run ``call`` on the loop thread, which owns the core, and return what it returns."""
+        future, req_id = self._new_future()
+        try:
+            self._admin_inbox.put_nowait(_Call(req_id, call))
+        except queue.Full:
+            self._drop_future(req_id)
+            return "the node is busy"
+        try:
+            return future.result(timeout=timeout)
+        except Exception:
+            self._drop_future(req_id)
+            return "the node did not answer in time"
+
     # --- the loop ----------------------------------------------------------------------------
 
     def _run(self) -> None:
         next_tick = self._clock()
         while not self._stop.is_set():
+            if self.faults is not None and self.faults.paused:
+                time.sleep(0.005)  # a stopped process: frames and requests wait in their queues
+                continue
             now = self._clock()
             wait = max(0.0, next_tick - now) / 1000.0
             try:
@@ -268,11 +300,24 @@ class NodeRuntime:
                 except queue.Empty:
                     break
                 now = self._clock()
+                if isinstance(request, _Call):
+                    self._answer_call(request)
+                    continue
                 self._do(self._core.handle(_with_time(request, now)))
             now = self._clock()
             if now >= next_tick:
                 self._do(self._core.handle(nodemod.Tick(now)))
                 next_tick = max(next_tick + self._tick_ms, now)
+
+    def _answer_call(self, call) -> None:
+        try:
+            result = call.fn()
+        except Exception as failure:
+            result = "%s: %s" % (type(failure).__name__, failure)
+        with self._lock:
+            future = self._futures.pop(call.req_id, None)
+        if future is not None and not future.done():
+            future.set_result(result)
 
     def _do(self, actions) -> None:
         for action in actions:
@@ -310,6 +355,13 @@ class NodeRuntime:
 
     def _count_out_drop(self) -> None:
         self._stats["outbound_dropped"] += 1
+
+
+class _Call:
+    """A function for the loop thread to run (a fault that changes the state the loop owns)."""
+
+    def __init__(self, req_id, fn) -> None:
+        self.req_id, self.fn = req_id, fn
 
 
 def _with_time(request, now: float):

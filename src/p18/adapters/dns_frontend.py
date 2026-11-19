@@ -64,7 +64,9 @@ class DnsFrontend:
         queue_size: int = 1024,
         max_tcp: int = 64,
         tcp_idle_s: float = 10.0,
+        paused=None,
     ) -> None:
+        self._paused = paused  # a callable: True while the node is stopped for a test, and then it answers nothing
         self._host = host
         self._port = port
         self._view_source = view_source
@@ -175,6 +177,9 @@ class DnsFrontend:
             self._counts[key] += amount
 
     def _answer(self, query: bytes, udp: bool) -> bytes | None:
+        if self._paused is not None and self._paused():
+            self._count("paused_drops")
+            return None
         try:
             reply = resolve(self._view_source(), self._clock(), query, udp)
         except Exception:  # resolve does not raise; a bug in a view source must not kill a thread
