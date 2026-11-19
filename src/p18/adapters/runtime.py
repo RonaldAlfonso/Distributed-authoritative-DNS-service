@@ -31,6 +31,7 @@ from p18.core.names import Name
 from p18.core.store import Store
 from p18.ports.sink import NullSink
 
+from .admin_http import AdminHttp
 from .dns_frontend import DnsFrontend
 
 FRAME_APPEND_ENTRIES = 5
@@ -111,6 +112,9 @@ class NodeRuntime:
         tick_ms: float = 10.0,
         restored=None,
         state=None,
+        admin_host: str | None = None,
+        admin_port: int = 0,
+        admin_allow_remote: bool = False,
     ) -> None:
         """``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
         store read back (see ``NodeCore``); without them the node starts as a new one. ``recover`` does both steps."""
@@ -129,6 +133,7 @@ class NodeRuntime:
         self._thread = threading.Thread(target=self._run, name="p18-loop-" + config.node_id, daemon=True)
         self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop) for peer in config.peers}
         self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view) if dns_host else None
+        self._admin_http = AdminHttp(self, admin_host, admin_port, allow_remote=admin_allow_remote) if admin_host else None
         self.stopped_reason: str | None = None
         self._stats = collections.Counter()
         self._stats["recovered_entries"] = len(restored.log) if restored is not None else 0  # log entries read back from disk at start
@@ -153,11 +158,15 @@ class NodeRuntime:
         self._thread.start()
         if self._dns is not None:
             self._dns.start()
+        if self._admin_http is not None:
+            self._admin_http.start()
 
     def stop(self) -> None:
         self._stop.set()
         for out in self._out.values():
             out.stop()
+        if self._admin_http is not None:
+            self._admin_http.stop()
         if self._dns is not None:
             self._dns.stop()
         self._thread.join(timeout=2.0)
@@ -174,6 +183,10 @@ class NodeRuntime:
     @property
     def dns_address(self):
         return self._dns.address if self._dns is not None else None
+
+    @property
+    def admin_address(self):
+        return self._admin_http.address if self._admin_http is not None else None
 
     def stats(self) -> dict:
         out = dict(self._stats)
@@ -208,10 +221,10 @@ class NodeRuntime:
             return nodemod.AdminOutcome("unknown", "unknown", detail="no answer in time")
         return outcome if outcome is not None else nodemod.AdminOutcome("unknown", "unknown", detail="the node stopped")
 
-    def read(self, what: str = "status", zone: Name | None = None, timeout: float = 5.0):
+    def read(self, what: str = "status", zone: Name | None = None, timeout: float = 5.0, op_id: str | None = None):
         future, req_id = self._new_future()
         try:
-            self._admin_inbox.put_nowait(nodemod.AdminRead(0.0, req_id, "admin", what, zone))
+            self._admin_inbox.put_nowait(nodemod.AdminRead(0.0, req_id, "admin", what, zone, op_id))
         except queue.Full:
             self._drop_future(req_id)
             return None
@@ -295,4 +308,4 @@ def _with_time(request, now: float):
     """The request carries the time at which the loop takes it, not the time at which the caller made it."""
     if isinstance(request, nodemod.AdminRequest):
         return nodemod.AdminRequest(now, request.req_id, request.principal, request.op_id, request.op, request.wall_ms)
-    return nodemod.AdminRead(now, request.req_id, request.principal, request.what, request.zone)
+    return nodemod.AdminRead(now, request.req_id, request.principal, request.what, request.zone, request.op_id)
