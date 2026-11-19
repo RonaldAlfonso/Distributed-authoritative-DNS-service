@@ -1,0 +1,139 @@
+import copy
+import json
+import random
+import unittest
+
+from p18.core.scenario import parse_scenario
+
+GOOD = {
+    "name": "SC-05a minority partition with the old leader inside",
+    "nodes": 5,
+    "params": {"stale_window_ms": 5000},
+    "seed": 7,
+    "setup": [{"at": 0, "do": "create_zone", "zone": "example.test."}],
+    "load": {"writes_per_s": 2, "queries_per_s": 20, "names": ["www.example.test."]},
+    "faults": [
+        {"at": 12000, "do": "heal"},
+        {"at": 3000, "do": "partition", "groups": [["n0", "n1"], ["n2", "n3", "n4"]]},
+    ],
+    "end": 30000,
+    "expect": [
+        {"check": "invariants"},
+        {"check": "regime", "node": "n0", "between": [3300, 3900], "not": "fresh"},
+        {"check": "leader_elected", "among": ["n2", "n3", "n4"], "within_ms": 3000, "after": 3000},
+        {"check": "answers", "node": "n1", "from": 3900, "to": 8000, "rcode": "NOERROR", "aa": True, "regime": "stale"},
+        {"check": "answers", "node": "n1", "from": 8500, "to": 12000, "rcode": "SERVFAIL", "ede": 24},
+        {"check": "converged", "within_ms": 4000, "after": "heal"},
+    ],
+}
+
+
+def bad(**changes):
+    obj = copy.deepcopy(GOOD)
+    for key, value in changes.items():
+        if value is KeyError:
+            del obj[key]
+        else:
+            obj[key] = value
+    return obj
+
+
+class ParseTest(unittest.TestCase):
+    def test_the_example_of_the_test_plan_is_a_scenario(self):
+        scenario, error = parse_scenario(GOOD)
+        self.assertIsNone(error)
+        self.assertEqual((scenario.nodes, scenario.seed, scenario.end, len(scenario.expect)), (5, 7, 30000, 6))
+        self.assertEqual([f["at"] for f in scenario.faults], [3000, 12000])  # in time order, whatever the file says
+
+    def test_a_minimal_scenario(self):
+        scenario, error = parse_scenario({"name": "x", "nodes": 3, "end": 1000, "expect": [{"check": "invariants"}]})
+        self.assertIsNone(error)
+        self.assertEqual((scenario.seed, scenario.params, scenario.setup, scenario.faults, scenario.load), (0, {}, (), (), None))
+
+    def test_node_aliases_are_accepted(self):
+        obj = bad(faults=[{"at": 100, "do": "kill", "node": "$leader"}, {"at": 200, "do": "restart", "node": "$leader"}],
+                  expect=[{"check": "regime", "node": "$follower2", "between": [0, 10], "is": "fresh"}])
+        self.assertIsNone(parse_scenario(obj)[1])
+
+    def test_every_mistake_says_where(self):
+        cases = {
+            "not an object": ([], "object"),
+            "no name": (bad(name=KeyError), "name"),
+            "empty name": (bad(name=""), "name"),
+            "no nodes": (bad(nodes=KeyError), "nodes"),
+            "ten nodes": (bad(nodes=10), "nodes"),
+            "nodes as text": (bad(nodes="5"), "nodes"),
+            "no end": (bad(end=KeyError), "end"),
+            "end zero": (bad(end=0), "end"),
+            "no expect": (bad(expect=KeyError), "expect"),
+            "empty expect": (bad(expect=[]), "expect"),
+            "unknown field": (bad(extra=1), "extra"),
+            "seed negative": (bad(seed=-1), "seed"),
+            "unknown param": (bad(params={"stale": 5}), "params"),
+            "param not a number": (bad(params={"stale_window_ms": "5"}), "params"),
+            "unknown command": (bad(faults=[{"at": 1, "do": "explode"}]), "unknown command"),
+            "a fault without a time": (bad(faults=[{"do": "heal"}]), "faults[0]"),
+            "a negative time": (bad(faults=[{"at": -1, "do": "heal"}]), "faults[0]"),
+            "a time as text": (bad(faults=[{"at": "1", "do": "heal"}]), "faults[0]"),
+            "a fault after the end": (bad(faults=[{"at": 40000, "do": "heal"}]), "after the end"),
+            "a field of another command": (bad(faults=[{"at": 1, "do": "heal", "node": "n0"}]), "unknown field"),
+            "a missing field": (bad(faults=[{"at": 1, "do": "kill"}]), "missing field"),
+            "a node that does not exist": (bad(faults=[{"at": 1, "do": "kill", "node": "n9"}]), "node"),
+            "a node that is not a node": (bad(faults=[{"at": 1, "do": "kill", "node": "x"}]), "node"),
+            "one group": (bad(faults=[{"at": 1, "do": "partition", "groups": [["n0"]]}]), "groups"),
+            "an empty group": (bad(faults=[{"at": 1, "do": "partition", "groups": [["n0"], []]}]), "groups"),
+            "a rate above one": (bad(faults=[{"at": 1, "do": "loss", "rate": 2}]), "rate"),
+            "a delay backwards": (bad(faults=[{"at": 1, "do": "delay", "min": 9, "max": 3}]), "delay"),
+            "a drift too wild": (bad(faults=[{"at": 1, "do": "drift", "node": "n0", "rate": 9}]), "drift"),
+            "setup that is a fault": (bad(setup=[{"at": 0, "do": "kill", "node": "n0"}]), "unknown command"),
+            "a load without names": (bad(load={"writes_per_s": 1, "queries_per_s": 1}), "names"),
+            "a load too heavy": (bad(load={"writes_per_s": 1000, "queries_per_s": 1, "names": ["a."]}), "writes_per_s"),
+            "an unknown check": (bad(expect=[{"check": "vibes"}]), "unknown check"),
+            "a regime with both": (bad(expect=[{"check": "regime", "node": "n0", "between": [0, 1], "is": "fresh", "not": "stale"}]), "exactly one"),
+            "a regime with neither": (bad(expect=[{"check": "regime", "node": "n0", "between": [0, 1]}]), "exactly one"),
+            "a bad regime": (bad(expect=[{"check": "regime", "node": "n0", "between": [0, 1], "is": "happy"}]), "regime"),
+            "a window backwards": (bad(expect=[{"check": "regime", "node": "n0", "between": [9, 1], "is": "fresh"}]), "window"),
+            "a window past the end": (bad(expect=[{"check": "answers", "node": "n0", "from": 0, "to": 99999}]), "window"),
+            "a bad rcode": (bad(expect=[{"check": "answers", "node": "n0", "from": 0, "to": 1, "rcode": "OK"}]), "rcode"),
+            "aa as text": (bad(expect=[{"check": "answers", "node": "n0", "from": 0, "to": 1, "aa": "yes"}]), "aa"),
+            "bad invariant ids": (bad(expect=[{"check": "invariants", "ids": ["INV-9"]}]), "ids"),
+            "after nonsense": (bad(expect=[{"check": "converged", "within_ms": 1, "after": "later"}]), "after"),
+            "among empty": (bad(expect=[{"check": "leader_elected", "within_ms": 1, "among": []}]), "among"),
+        }
+        for label, (obj, fragment) in cases.items():
+            with self.subTest(label):
+                scenario, error = parse_scenario(obj)
+                self.assertIsNone(scenario)
+                self.assertIn(fragment, error)
+
+    def test_random_damage_never_raises(self):
+        rng = random.Random(2)
+        junk = [None, 0, -1, 2**70, True, "", "n0", "$leader", [], {}, [1], {"a": 1}, 1.5, "heal"]
+        for _ in range(3000):
+            obj = json.loads(json.dumps(GOOD))
+            node = obj
+            for _ in range(rng.randrange(1, 5)):
+                if isinstance(node, dict) and node:
+                    key = rng.choice(sorted(node))
+                    if rng.random() < 0.25:
+                        del node[key]
+                        break
+                    if isinstance(node[key], (dict, list)) and node[key] and rng.random() < 0.7:
+                        node = node[key]
+                        continue
+                    node[key] = rng.choice(junk)
+                    break
+                if isinstance(node, list) and node:
+                    index = rng.randrange(len(node))
+                    if isinstance(node[index], (dict, list)) and node[index] and rng.random() < 0.7:
+                        node = node[index]
+                        continue
+                    node[index] = rng.choice(junk)
+                    break
+                break
+            scenario, error = parse_scenario(obj)
+            self.assertTrue((scenario is None) != (error is None))
+
+
+if __name__ == "__main__":
+    unittest.main()
