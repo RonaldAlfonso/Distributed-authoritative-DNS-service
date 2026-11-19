@@ -60,6 +60,7 @@ class NodeSim:
         self.incarnation = {i: 0 for i in self.ids}
         self.groups: Optional[List[set]] = None
         self.violations: List[str] = []
+        self.paused: set = set()  # processes that are stopped but keep their memory (SIGSTOP)
         self.views: Dict[str, object] = {}
         self.replies: Dict[object, tuple] = {}  # req_id -> (time, node, outcome)
         self.requests: Dict[object, tuple] = {}  # req_id -> (op_id, principal, digest)
@@ -151,6 +152,84 @@ class NodeSim:
         state = self.nodes[node_id].state
         return state.last_applied, state.snapshot_body()
 
+    # ------------------------------------------------------------------ faults beyond crash and partition
+
+    def pause(self, node_id):
+        """Stop a process without losing its memory, as ``SIGSTOP`` does. Its clock keeps running."""
+        if self.is_up(node_id):
+            self.paused.add(node_id)
+
+    def resume(self, node_id):
+        self.paused.discard(node_id)
+
+    def set_drift(self, node_id, rate):
+        """Make the clock of a node run at ``rate`` times real time, without a jump."""
+        now = self.local(node_id)
+        self.rate[node_id] = rate
+        self.boot[node_id] = self.t - now / rate
+
+    def corrupt(self, node_id, zone, name, address):
+        """Change a record on one node without a new version: what a bad disk or a bug could do (SC-10)."""
+        from p18.core.codec import A, TYPE_A
+        from p18.core.zone import make_rrset
+
+        state = self.nodes[node_id].state
+        good = state._zones[zone]
+        rrset, error = make_rrset(name, TYPE_A, 60, (A(bytes(int(p) for p in address.split("."))),))
+        assert error is None, error
+        changed, error = good.with_rrset(rrset)
+        assert error is None, error
+        state._zones = {**state._zones, zone: changed.with_version(good.version)}
+        state.generation += 1
+
+    def regime_of(self, node_id):
+        """The regime a node reports now, from its published view and its own clock. None if it is down or paused."""
+        view = self.views.get(node_id)
+        if view is None or not self.is_up(node_id) or node_id in self.paused:
+            return None
+        return regime(view, self.local(node_id)).value
+
+    def query(self, node_id, name, qtype=1, edns=True):
+        """Ask a node a DNS question the way a client would, and return what a harness records of the answer.
+
+        ``None`` if the node is down or paused (nobody answers). Otherwise a dict with the node, the time, the regime it
+        was in, the response code, AA, the extended error code, the records, and the serial if the SOA was asked.
+        """
+        from p18.core.codec import CLASS_IN, Header, Message, Question, TYPE_SOA, decode_message, encode_message
+        from p18.core.names import parse_name
+        from p18.core.resolver import resolve
+
+        view = self.views.get(node_id)
+        if view is None or not self.is_up(node_id) or node_id in self.paused:
+            return None
+        qname, error = parse_name(name)
+        assert error is None, error
+        extra = ()
+        if edns:
+            from p18.core.codec import ROOT, Raw, ResourceRecord
+
+            extra = (ResourceRecord(ROOT, 41, 1232, 0, Raw(b"")),)
+        wire, error = encode_message(Message(Header(id=1), (Question(qname, qtype, CLASS_IN),), additional=extra))
+        assert error is None, error
+        local = self.local(node_id)
+        reply, _ = decode_message(resolve(view, local, wire))
+        ede = None
+        for record in reply.additional:
+            if record.rtype == 41:
+                data = record.rdata.data
+                pos = 0
+                while pos + 4 <= len(data):
+                    code, size = int.from_bytes(data[pos:pos + 2], "big"), int.from_bytes(data[pos + 2:pos + 4], "big")
+                    if code == 15:
+                        ede = int.from_bytes(data[pos + 4:pos + 6], "big")
+                    pos += 4 + size
+        serial = None
+        for record in reply.answers:
+            if record.rtype == TYPE_SOA:
+                serial = record.rdata.serial
+        return {"t": self.t, "node": node_id, "name": name, "qtype": qtype, "regime": regime(view, local).value, "rcode": reply.header.rcode,
+                "aa": reply.header.aa, "ede": ede, "answers": reply.answers, "serial": serial}
+
     def connected(self, a, b):
         return self.groups is None or any(a in g and b in g for g in self.groups)
 
@@ -189,8 +268,8 @@ class NodeSim:
             self._schedule(self.rng.uniform(*self.delay), "frame", dst, src, frame)
 
     def admin(self, node_id, op, op_id, principal="admin"):
-        """Send an administrative request to a node. Returns the request ID, or None if the node is down."""
-        if not self.is_up(node_id):
+        """Send an administrative request to a node. Returns the request ID, or None if the node is down or paused: nobody answers."""
+        if not self.is_up(node_id) or node_id in self.paused:
             return None
         self.next_req += 1
         req_id = self.next_req
@@ -203,8 +282,8 @@ class NodeSim:
         return req_id
 
     def read(self, node_id, what="status", zone=None):
-        """Read a node's status or zones now. Returns the data, or None if the node is down."""
-        if not self.is_up(node_id):
+        """Read a node's status or zones now. Returns the data, or None if the node is down or paused."""
+        if not self.is_up(node_id) or node_id in self.paused:
             return None
         request = nodemod.AdminRead(self.local(node_id), "read", "admin", what, zone)
         for action in self.nodes[node_id].handle(request):
@@ -322,13 +401,14 @@ class NodeSim:
                 node_id, incarnation = data
                 core = self.nodes[node_id]
                 if core is not None and self.incarnation[node_id] == incarnation:
-                    self._do(node_id, core.handle(nodemod.Tick(self.local(node_id))))
+                    if node_id not in self.paused:
+                        self._do(node_id, core.handle(nodemod.Tick(self.local(node_id))))
+                        self._after_event(node_id)
                     self._schedule(TICK_MS, "tick", node_id, incarnation)
-                    self._after_event(node_id)
             elif kind == "frame":
                 dst, src, frame = data
                 core = self.nodes[dst]
-                if core is not None:
+                if core is not None and dst not in self.paused:  # a stopped process receives nothing: the frame is lost
                     self._do(dst, core.handle(nodemod.Frame(self.local(dst), frame)))
                     self._after_event(dst)
             elif kind == "call":
