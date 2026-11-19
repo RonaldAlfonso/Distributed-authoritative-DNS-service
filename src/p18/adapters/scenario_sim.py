@@ -20,9 +20,9 @@ from p18.core.codec import A, SOA, TXT, NameData, TYPE_A, TYPE_CNAME, TYPE_SOA, 
 from p18.core.resolver import TYPE_ANY
 from p18.core.names import parse_name
 from p18.core.scenario import Scenario
+from p18.core.scenario_judge import CheckResult, History, Report, judge
 
 from .nodesim import NodeSim
-from .scenario_checks import CheckResult, Report, judge
 
 SAMPLE_MS = 100
 RCODES = {"NOERROR": 0, "SERVFAIL": 2, "NXDOMAIN": 3, "REFUSED": 5}
@@ -104,7 +104,7 @@ class _Run:
                 continue
             row["nodes"][node_id] = {
                 "regime": sim.regime_of(node_id) or "down", "role": core.raft.role, "term": core.raft.term, "applied": core.raft.last_applied,
-                "digests": tuple(core.state.digests()), "leader": core.raft.leader_id, "divergent": bool(core.divergent),
+                "commit": core.raft.commit_index, "last_index": core.raft.last_index(), "digests": tuple(core.state.digests()), "leader": core.raft.leader_id, "divergent": bool(core.divergent),
             }
         row["leaders"] = [n for n, v in row["nodes"].items() if v.get("role") == raft.LEADER]
         self.samples.append(row)
@@ -269,6 +269,40 @@ class _Run:
         self.at(self.now() + 200, self.retry_pending)
 
 
+# The prefixes of the simulator's own violation messages, by the invariant they break. They add to what the judge finds in the history.
+SIM_PREFIXES = {
+    "INV-1": ("honest answers", "durability", "recovery"),
+    "INV-2": ("exactly once",),
+    "INV-3": ("state machine safety", "log matching", "committed entry", "after healing"),
+    "INV-6": ("lease",),
+    "INV-7": ("election safety", "leader completeness"),
+}
+
+
+def _simulator_findings(sim) -> dict:
+    sim.check_logs()
+    found: dict = {}
+    for text in sim.violations:
+        body = text.split(": ", 1)[-1]
+        owner = next((inv for inv, prefixes in SIM_PREFIXES.items() if body.startswith(prefixes)), "INV-3")  # a node that stopped itself is a broken state machine
+        found.setdefault(owner, []).append(text)
+    return found
+
+
+def _history(run: "_Run") -> History:
+    writes: dict = {}
+    for attempt in run.attempts:
+        if attempt["req"] is not None:
+            for when, node, outcome in run.sim.replies.get(attempt["req"], []):
+                writes.setdefault(attempt["id"], []).append((when - run.t0, node, outcome))
+        else:
+            writes.setdefault(attempt["id"], [])
+    for replies in writes.values():
+        replies.sort(key=lambda r: r[0])
+    return History(run.sc.name, run.sc.end, run.config.stale_window_ms, run.load_zone.to_text() if run.load_zone else "", tuple(run.sim.ids), dict(run.aliases),
+                   run.queries, run.samples, writes, run.faults_log, run.sc.expect)
+
+
 def run_scenario(scenario: Scenario) -> Report:
     """Run a scenario and judge it. See the module docstring."""
     run = _Run(scenario)
@@ -277,6 +311,7 @@ def run_scenario(scenario: Scenario) -> Report:
     if problem:
         report.results.append(CheckResult("start", False, problem))
         return report
-    judge(run, report)
+    history = _history(run)
+    judge(history, report, _simulator_findings(run.sim))
     report.stats = {"queries": len(run.queries), "write_attempts": len(run.attempts), "committed": run.sim.max_commit, "samples": len(run.samples)}
     return report

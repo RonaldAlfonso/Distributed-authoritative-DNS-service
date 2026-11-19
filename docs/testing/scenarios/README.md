@@ -71,18 +71,20 @@ the first fault counts. A check that points at a fault that did not run fails an
 
 ## Invariants
 
-Judged on what a client could see (replies, answers with their regime and serial, a sample of every node every 100 ms), plus
-what the simulator itself watches (applied entries, elections, leases).
+The judge (`p18.core.scenario_judge`) reads a `History`: the replies a client got, every DNS answer with its regime and serial,
+and the status of every node sampled every 100 ms (role, term, commit index, applied index, last log index, and a hash of every
+zone). It has no access to anything else, so the simulator (level 2) and Ray (level 3) are judged by the same code. At level 2
+the simulator's own checks, which see the whole system, are added on top.
 
 | ID | How it is judged |
 |----|------------------|
-| INV-1 | An accepted reply names an index that is committed and holds that operation; no node applied another entry there |
-| INV-2 | An operation ID is executed once; a repeat gets the recorded outcome |
-| INV-3 | Every node that applies an index has the same zones and outcome as every other; logs match |
+| INV-1 | No two operations were accepted at one index, and every accepted index was committed at the end (some node's commit index reached it) |
+| INV-2 | All final replies to one operation ID name one index, and at most one of them is not marked as a repeat |
+| INV-3 | Two nodes that applied the same index hold the same zones. A node the injector corrupted (`corrupt`) is not held to this after that |
 | INV-4 | The `pair` name shows both record sets or neither, and with the same counter |
 | INV-5 | Every answer fits the table of DS-02 section 6 for the regime the node had when it answered |
-| INV-6 | A Fresh node answers with a serial at least as new as the newest committed 500 ms earlier; a Stale one, W + 500 ms |
-| INV-7 | One leader per term; a new leader holds every committed entry |
+| INV-6 | A Fresh node answers with a serial at least as new as the newest committed 500 ms earlier; a Stale one, W + 500 ms. "Committed" is read from the samples, so it is never later than it really was |
+| INV-7 | One leader per term; a node first seen as leader has a log that reaches every index committed before |
 | INV-8 | The SOA serial of a node never goes down |
 
 ## The files
