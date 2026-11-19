@@ -1,35 +1,57 @@
 """What a scenario run is judged on: the invariants INV-1 to INV-8 and the checks of the scenario
 (docs/testing/test-plan.md sections 5 and 6).
 
-``judge(run, report)`` reads what the runner recorded (``scenario_sim._Run``) and fills the ``Report``. It does not change the run.
+The judge reads a ``History``: what a client and an observer could see during a run, and nothing else. The simulator (level 2)
+and Ray (level 3) both record one, so the same judge serves both. It has no access to a node's memory, to the simulator's record
+of what was committed, or to the logs; at level 3 those do not exist.
+
+A ``History`` holds:
+
+- ``queries``: every DNS answer, as a dict with the time ``t`` (ms from the stable start), the ``node``, the question
+  (``name``, ``qtype``), the ``regime`` the node reported when it answered, ``rcode``, ``aa``, ``ede``, the ``answers`` (resource
+  records), the ``serial`` of an SOA answer and ``divergent`` (the node had marked that zone divergent);
+- ``samples``: the status of every node every 100 ms, ``{"t", "nodes": {id: {...}}, "leaders": [...]}``. A node that is down
+  has regime ``down``. A node that is up has ``role``, ``term``, ``commit``, ``applied``, ``last_index`` and ``digests``
+  (``(zone, version, hash)`` for every zone). A paused node has regime ``down`` but its true role;
+- ``writes``: for each operation ID, every reply to every request sent, ``(t, node, outcome)``, oldest first, where the outcome
+  has ``status``, ``code``, ``version``, ``index`` and ``duplicate``;
+- ``faults``: the commands that were executed, ``{"t", "do", ...}``.
 
 Invariants hold for every run. A violation names the invariant, the time and the node, so the reader can go to the place.
-Some invariants are read from the simulator's own checks (it watches every applied entry and every election); the others are
-computed here from what a client could see: its replies, the DNS answers, and the node status sampled every 100 ms.
+``judge`` also takes violations found by the simulator's own checks, which see more than a client does, and adds them.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from p18.core import raft
-from p18.core.codec import A, TXT, TYPE_A, TYPE_TXT
-from p18.core.resolver import TYPE_ANY
-from p18.core.state import command_from_bytes
+from . import raft
+from .codec import A, TXT, TYPE_A, TYPE_TXT
+from .resolver import TYPE_ANY
 
 RCODES = {"NOERROR": 0, "FORMERR": 1, "SERVFAIL": 2, "NXDOMAIN": 3, "NOTIMP": 4, "REFUSED": 5}
 EDE_NOT_READY, EDE_INVALID_DATA, EDE_NOT_AUTHORITATIVE = 14, 24, 20
 SERIAL_MOD = 1 << 32
 SLACK_MS = 500
 MAX_REPORTED = 5
+INVARIANTS = tuple("INV-%d" % i for i in range(1, 9))
 
-# The prefixes of the simulator's own violation messages, by the invariant they break.
-SIM_PREFIXES = {
-    "INV-1": ("honest answers", "durability", "recovery"),
-    "INV-2": ("exactly once",),
-    "INV-3": ("state machine safety", "log matching", "committed entry", "after healing", "no stop"),
-    "INV-6": ("lease",),
-    "INV-7": ("election safety", "leader completeness"),
-}
+
+@dataclass
+class History:
+    name: str
+    end: int
+    stale_window_ms: int
+    zone: str  # the zone the load writes to and asks about, as text
+    nodes: tuple
+    aliases: dict = field(default_factory=dict)  # "$leader" -> "n2" and so on
+    queries: list = field(default_factory=list)
+    samples: list = field(default_factory=list)
+    writes: dict = field(default_factory=dict)
+    faults: list = field(default_factory=list)
+    expect: tuple = ()
+
+    def node(self, ref: str) -> str:
+        return self.aliases.get(ref, ref)
 
 
 @dataclass
@@ -60,21 +82,21 @@ class Report:
         return "\n".join(lines)
 
 
-def judge(run, report) -> None:
-    """Evaluate the invariants and then the checks of the scenario."""
-    found = invariants(run)
-    report.violations = [text for ids in found.values() for text in ids]
-    for check in run.sc.expect:
-        report.results.append(evaluate(run, check, found))
+def judge(history: History, report: Report, extra: dict | None = None) -> None:
+    """Evaluate the invariants and then the checks of the scenario. ``extra`` is ``{"INV-n": [text, ...]}`` from other sources."""
+    found = invariants(history)
+    for inv, texts in (extra or {}).items():
+        found.setdefault(inv, []).extend("%s %s" % (inv, t) for t in texts)
+    report.violations = [text for inv in INVARIANTS for text in found.get(inv, [])]
+    for check in history.expect:
+        report.results.append(evaluate(history, check, found))
 
 
 # --- invariants ------------------------------------------------------------------------------------------------------
 
 
-def invariants(run) -> dict:
-    """``{"INV-n": [violation, ...]}`` for the invariants that were broken."""
-    sim = run.sim
-    sim.check_logs()
+def invariants(h: History) -> dict:
+    """``{"INV-n": [violation, ...]}`` for the invariants that were broken, judged on the history alone."""
     found: dict = {}
 
     def add(inv, text):
@@ -82,51 +104,72 @@ def invariants(run) -> dict:
         if len(bucket) < MAX_REPORTED:
             bucket.append("%s %s" % (inv, text))
 
-    for text in sim.violations:
-        body = text.split(": ", 1)[-1] if ": " in text else text
-        owner = next((inv for inv, prefixes in SIM_PREFIXES.items() if any(body.startswith(p) or (" stopped:" in body and p == "no stop") for p in prefixes)), "INV-3")
-        add(owner, text)
-    _inv1_accepted_is_committed(run, add)
-    _inv4_no_partial_change(run, add)
-    _inv5_regime_table(run, add)
-    _inv6_serial_freshness(run, add)
-    _inv8_serial_monotonic(run, add)
+    _inv1_inv2_replies(h, add)
+    _inv3_same_zones_at_one_index(h, add)
+    _inv4_no_partial_change(h, add)
+    _inv5_regime_table(h, add)
+    _inv6_serial_freshness(h, add)
+    _inv7_leaders(h, add)
+    _inv8_serial_monotonic(h, add)
     return found
 
 
-def _replies(run, op_id):
-    """Every reply to every attempt of one operation ID, oldest first: ``(time, node, outcome)``."""
-    out = []
-    for attempt in run.attempts:
-        if attempt["id"] == op_id and attempt["req"] is not None:
-            out += run.sim.replies.get(attempt["req"], [])
-    return sorted(out, key=lambda r: r[0])
+def _final(outcome) -> bool:
+    return outcome.status in ("accepted", "rejected")
 
 
-def _inv1_accepted_is_committed(run, add) -> None:
-    """An accepted operation sits at a committed index of the log, under its own ID, and every node that applied that index agrees."""
-    sim = run.sim
-    for op_id in sorted({a["id"] for a in run.attempts}):
-        for when, node, outcome in _replies(run, op_id):
-            if outcome.status != "accepted" or outcome.index is None:
+def _inv1_inv2_replies(h: History, add) -> None:
+    """From the replies a client got.
+
+    INV-2: an operation ID is executed once. Every final reply to it names the same index, and at most one of them is not marked
+    as a repeat.
+    INV-1: an accepted change sits at an index that is committed at the end (some node's commit index reached it), and no two
+    different operations were accepted at one index.
+    """
+    final_commit = max((n["commit"] for n in (h.samples[-1]["nodes"].values() if h.samples else ()) if n.get("commit") is not None), default=None)
+    by_index: dict = {}
+    for op_id in sorted(h.writes):
+        finals = [(t, node, o) for t, node, o in h.writes[op_id] if _final(o) and o.index is not None and o.code not in ("id_reused", "malformed")]
+        if len({o.index for _, _, o in finals}) > 1:
+            add("INV-2", "%s was answered at indexes %s" % (op_id, sorted({o.index for _, _, o in finals})))
+        first_runs = [(t, node, o) for t, node, o in finals if not o.duplicate]
+        if len(first_runs) > 1:
+            add("INV-2", "%s was executed more than once: %s" % (op_id, ", ".join("t=%.0f on %s" % (t, node) for t, node, _ in first_runs)))
+        for t, node, o in finals:
+            if o.status != "accepted":
                 continue
-            entry = sim.committed.get(outcome.index)
-            if entry is None:
-                add("INV-1", "t=%.0f: %s was accepted at index %d, which is not committed" % (when - run.t0, op_id, outcome.index))
+            other = by_index.setdefault(o.index, op_id)
+            if other != op_id:
+                add("INV-1", "t=%.0f %s and %s were both accepted at index %d" % (t, other, op_id, o.index))
+            if final_commit is not None and o.index > final_commit:
+                add("INV-1", "t=%.0f %s was accepted at index %d, but no node had committed more than %d at the end" % (t, op_id, o.index, final_commit))
+
+
+def _inv3_same_zones_at_one_index(h: History, add) -> None:
+    """Two nodes that have applied the same index hold the same zones. A node the injector corrupted is not held to this after that."""
+    corrupted = {}
+    for f in h.faults:
+        if f["do"] == "corrupt":
+            corrupted.setdefault(h.node(f["node"]), f["t"])
+    seen: dict = {}
+    for row in h.samples:
+        for node, n in row["nodes"].items():
+            if n.get("digests") is None or (node in corrupted and row["t"] >= corrupted[node]):
                 continue
-            command = command_from_bytes(entry.command)
-            if command.op_id != op_id:
-                add("INV-1", "t=%.0f: %s was accepted at index %d, where the entry is %s" % (when - run.t0, op_id, outcome.index, command.op_id))
+            first = seen.setdefault(n["applied"], (node, n["digests"], row["t"]))
+            if first[1] != n["digests"]:
+                add("INV-3", "t=%.0f %s and %s hold different zones at applied index %d (first seen at t=%.0f)" % (row["t"], node, first[0], n["applied"], first[2]))
+                return
 
 
 def _answer_values(answers, rtype):
     return [r.rdata for r in answers if r.rtype == rtype]
 
 
-def _inv4_no_partial_change(run, add) -> None:
+def _inv4_no_partial_change(h: History, add) -> None:
     """The pair name holds an A and a TXT that always change together in one batch (DNS-41): an answer has both or neither,
     and they carry the same counter."""
-    for q in run.queries:
+    for q in h.queries:
         if q["qtype"] != TYPE_ANY or not q["name"].startswith("pair.") or q["rcode"] != 0:
             continue
         a, txt = _answer_values(q["answers"], TYPE_A), _answer_values(q["answers"], TYPE_TXT)
@@ -139,9 +182,9 @@ def _inv4_no_partial_change(run, add) -> None:
                 add("INV-4", "t=%.0f %s answered A for change %s and TXT for change %s" % (q["t"], q["node"], counter_a, counter_t))
 
 
-def _inv5_regime_table(run, add) -> None:
+def _inv5_regime_table(h: History, add) -> None:
     """Every answer matches the table of DS-02 section 6 for the regime the node was in when it answered."""
-    for q in run.queries:
+    for q in h.queries:
         regime, rcode, aa, ede = q["regime"], q["rcode"], q["aa"], q["ede"]
         where = "t=%.0f %s %s %s in regime %s" % (q["t"], q["node"], q["name"], q["qtype"], regime)
         if regime in ("fresh", "stale"):
@@ -161,37 +204,78 @@ def _inv5_regime_table(run, add) -> None:
             add("INV-5", "%s answered rcode=%s aa=%s ede=%s" % (where, rcode, aa, ede))
 
 
-def _version_at(run, index, zone_text):
-    """The version of a zone after log index ``index``, from the first node that applied it. None if the zone did not exist."""
-    applied = run.sim.applied_state
-    while index > 0 and index not in applied:
-        index -= 1
-    if index == 0:
-        return None
-    for zone, version, _ in applied[index][1]:
-        if zone == zone_text or (hasattr(zone, "to_text") and zone.to_text() == zone_text):
-            return version
-    return None
+class _Committed:
+    """What the samples prove about the log: the highest commit index known at a time, and the version of a zone after an index."""
+
+    def __init__(self, h: History) -> None:
+        self.times: list = []
+        self.commit: list = []
+        high = 0
+        self.versions: dict = {}  # zone -> {index: version}
+        for row in h.samples:
+            for n in row["nodes"].values():
+                if n.get("commit") is not None:
+                    high = max(high, n["commit"])
+                for zone, version, _ in n.get("digests") or ():
+                    self.versions.setdefault(zone, {})[n["applied"]] = version
+            self.times.append(row["t"])
+            self.commit.append(high)
+        self._sorted = {zone: sorted(m) for zone, m in self.versions.items()}
+
+    def index_at(self, when: float) -> int:
+        """The highest commit index seen in a sample taken at or before ``when``: committed by then."""
+        from bisect import bisect_right
+
+        position = bisect_right(self.times, when)
+        return self.commit[position - 1] if position else 0
+
+    def version_after(self, zone: str, index: int):
+        """The version of the zone at the highest observed applied index that is not above ``index``, or None."""
+        from bisect import bisect_right
+
+        known = self._sorted.get(zone, [])
+        position = bisect_right(known, index)
+        return self.versions[zone][known[position - 1]] if position else None
 
 
-def _inv6_serial_freshness(run, add) -> None:
+def _inv6_serial_freshness(h: History, add) -> None:
     """A node that is Fresh answers with a serial at least as new as the newest one committed more than 500 ms earlier;
-    a Stale node, more than W + 500 ms earlier."""
-    sim, window = run.sim, run.config.stale_window_ms
-    for q in run.queries:
+    a Stale node, more than W + 500 ms earlier. "Committed" is read from the samples, so it is never later than it really was."""
+    known = _Committed(h)
+    for q in h.queries:
         if q["serial"] is None or q["regime"] not in ("fresh", "stale"):
             continue
-        slack = SLACK_MS if q["regime"] == "fresh" else window + SLACK_MS
-        index = sim._committed_before(run.t0 + q["t"] - slack)
-        needed = _version_at(run, index, run.load_zone.to_text())
+        slack = SLACK_MS if q["regime"] == "fresh" else h.stale_window_ms + SLACK_MS
+        needed = known.version_after(h.zone, known.index_at(q["t"] - slack))
         if needed is not None and q["serial"] < needed % SERIAL_MOD:
             add("INV-6", "t=%.0f %s answered serial %d in regime %s, but %d was committed more than %d ms earlier"
                 % (q["t"], q["node"], q["serial"], q["regime"], needed, slack))
 
 
-def _inv8_serial_monotonic(run, add) -> None:
+def _inv7_leaders(h: History, add) -> None:
+    """One leader per term, and a leader's log reaches every index that was committed before it was first seen as leader."""
+    owner: dict = {}
+    seen: set = set()
+    committed = 0
+    for row in h.samples:
+        for node, n in row["nodes"].items():
+            if n.get("role") != raft.LEADER or n.get("term") is None:
+                continue
+            first = owner.setdefault(n["term"], node)
+            if first != node:
+                add("INV-7", "t=%.0f %s and %s are both leaders of term %d" % (row["t"], first, node, n["term"]))
+            if (node, n["term"]) not in seen:
+                seen.add((node, n["term"]))
+                if n.get("last_index") is not None and n["last_index"] < committed:
+                    add("INV-7", "t=%.0f %s leads term %d with a log up to %d, but %d was committed before" % (row["t"], node, n["term"], n["last_index"], committed))
+        for n in row["nodes"].values():
+            if n.get("commit") is not None:
+                committed = max(committed, n["commit"])
+
+
+def _inv8_serial_monotonic(h: History, add) -> None:
     last: dict = {}
-    for q in sorted(run.queries, key=lambda q: q["t"]):
+    for q in sorted(h.queries, key=lambda q: q["t"]):
         if q["serial"] is None:
             continue
         before = last.get(q["node"])
@@ -202,51 +286,47 @@ def _inv8_serial_monotonic(run, add) -> None:
 
 # --- the checks of the scenario --------------------------------------------------------------------------------------
 
-def _node(run, ref):
-    return run.node(ref)
 
-
-def _fault_time(run, which):
+def _fault_time(h, which):
     """The time a reference such as ``heal`` points at: the first fault of that kind."""
     if isinstance(which, int):
         return which
     if which == "end":
-        return run.sc.end
-    for fault in run.faults_log:
+        return h.end
+    for fault in h.faults:
         if fault["do"] == which:
             return fault["t"]
     return None
 
 
-def _start_of(run, check):
+def _start_of(h, check):
     """Where a timed check starts counting: its ``after``, or else the first injected fault (time 0 if the run had none)."""
     if "after" in check:
-        return _fault_time(run, check["after"])
-    injected = [f["t"] for f in run.faults_log if f["do"] not in ("create_zone", "write")]
+        return _fault_time(h, check["after"])
+    injected = [f["t"] for f in h.faults if f["do"] not in ("create_zone", "write")]
     return min(injected) if injected else 0
 
 
-def evaluate(run, check, found) -> CheckResult:
+def evaluate(h, check, found) -> CheckResult:
     kind = check["check"]
-    name = kind
     try:
-        ok, detail = _CHECKS[kind](run, check, found)
+        ok, detail = _CHECKS[kind](h, check, found)
     except Exception as failure:  # a check that cannot be evaluated is a failure with a reason, not a crash of the run
         ok, detail = False, "could not evaluate: %s: %s" % (type(failure).__name__, failure)
     shown = {k: v for k, v in check.items() if k != "check"}
-    return CheckResult("%s %s" % (name, shown) if shown else name, ok, detail)
+    return CheckResult("%s %s" % (kind, shown) if shown else kind, ok, detail)
 
 
-def _check_invariants(run, check, found):
-    ids = check.get("ids") or sorted({"INV-%d" % i for i in range(1, 9)})
+def _check_invariants(h, check, found):
+    ids = check.get("ids") or list(INVARIANTS)
     broken = [text for inv in ids for text in found.get(inv, [])]
     return not broken, "; ".join(broken[:3])
 
 
-def _check_regime(run, check, found):
-    node = _node(run, check["node"])
+def _check_regime(h, check, found):
+    node = h.node(check["node"])
     low, high = check["between"]
-    rows = [(r["t"], r["nodes"][node]["regime"]) for r in run.samples if low <= r["t"] <= high]
+    rows = [(r["t"], r["nodes"][node]["regime"]) for r in h.samples if low <= r["t"] <= high]
     if not rows:
         return False, "no sample of %s between %d and %d" % (node, low, high)
     want, negate = (check["is"], False) if "is" in check else (check["not"], True)
@@ -254,32 +334,32 @@ def _check_regime(run, check, found):
     return not bad, "" if not bad else "at t=%.0f %s was %s" % (bad[0][0], node, bad[0][1])
 
 
-def _check_leader_elected(run, check, found):
-    start = _start_of(run, check)
+def _check_leader_elected(h, check, found):
+    start = _start_of(h, check)
     if start is None:
         return False, "the fault %r the check points at did not run" % check["after"]
-    among = [_node(run, n) for n in check["among"]] if "among" in check else list(run.sim.ids)
-    for row in run.samples:
+    among = [h.node(n) for n in check["among"]] if "among" in check else list(h.nodes)
+    for row in h.samples:
         if start <= row["t"] <= start + check["within_ms"]:
             if any(row["nodes"][n].get("role") == raft.LEADER and row["nodes"][n]["regime"] == "fresh" for n in among):
                 return True, "after %.0f ms" % (row["t"] - start)
     return False, "no fresh leader among %s within %d ms of t=%.0f" % (among, check["within_ms"], start)
 
 
-def _check_stepped_down(run, check, found):
-    start = _start_of(run, check)
+def _check_stepped_down(h, check, found):
+    start = _start_of(h, check)
     if start is None:
         return False, "the fault %r the check points at did not run" % check["after"]
-    node = _node(run, check["node"])
-    for row in run.samples:
+    node = h.node(check["node"])
+    for row in h.samples:
         if start <= row["t"] <= start + check["within_ms"] and row["nodes"][node].get("role") != raft.LEADER:
             return True, "after %.0f ms" % (row["t"] - start)
     return False, "%s was still a leader %d ms after t=%.0f" % (node, check["within_ms"], start)
 
 
-def _check_answers(run, check, found):
-    node, low, high = _node(run, check["node"]), check["from"], check["to"]
-    chosen = [q for q in run.queries if q["node"] == node and low <= q["t"] <= high and ("name" not in check or q["name"] == check["name"]) and ("qtype" not in check or q["qtype"] == check["qtype"])]
+def _check_answers(h, check, found):
+    node, low, high = h.node(check["node"]), check["from"], check["to"]
+    chosen = [q for q in h.queries if q["node"] == node and low <= q["t"] <= high and ("name" not in check or q["name"] == check["name"]) and ("qtype" not in check or q["qtype"] == check["qtype"])]
     if len(chosen) < check.get("min", 1):
         return False, "%d answers from %s between %d and %d, need %d" % (len(chosen), node, low, high, check.get("min", 1))
     want = {}
@@ -295,11 +375,11 @@ def _check_answers(run, check, found):
     return True, "%d answers" % len(chosen)
 
 
-def _check_converged(run, check, found):
-    start = _start_of(run, check)
+def _check_converged(h, check, found):
+    start = _start_of(h, check)
     if start is None:
         return False, "the fault %r the check points at did not run" % check["after"]
-    for row in run.samples:
+    for row in h.samples:
         if not start <= row["t"] <= start + check["within_ms"]:
             continue
         nodes = row["nodes"].values()
@@ -308,11 +388,11 @@ def _check_converged(run, check, found):
     return False, "the group was not whole within %d ms of t=%.0f" % (check["within_ms"], start)
 
 
-def _check_outcome(run, check, found):
-    replies = _replies(run, check["id"])
+def _check_outcome(h, check, found):
+    replies = list(h.writes.get(check["id"], []))
     if "between" in check:
         low, high = check["between"]
-        replies = [r for r in replies if low <= r[0] - run.t0 <= high]
+        replies = [r for r in replies if low <= r[0] <= high]
     if not replies:
         return False, "no reply to %s%s" % (check["id"], " in the window" if "between" in check else "")
     outcome = replies[-1][2]  # the last reply, of the window if there is one
@@ -322,8 +402,8 @@ def _check_outcome(run, check, found):
     return True, "%s/%s" % (outcome.status, outcome.code)
 
 
-def _check_accepted_at_least(run, check, found):
-    accepted = {a["id"] for a in run.attempts if any(o.status == "accepted" for _, _, o in _replies(run, a["id"]))}
+def _check_accepted_at_least(h, check, found):
+    accepted = {op_id for op_id, replies in h.writes.items() if any(o.status == "accepted" for _, _, o in replies)}
     return len(accepted) >= check["count"], "%d accepted" % len(accepted)
 
 

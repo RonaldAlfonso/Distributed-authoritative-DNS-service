@@ -5,11 +5,13 @@ import json
 import unittest
 from pathlib import Path
 
-from p18.adapters import scenario_sim
-from p18.adapters.scenario_checks import invariants
-from p18.adapters.scenario_sim import _Run, run_scenario
-from p18.core.codec import A, TYPE_A, TYPE_SOA
+from p18.adapters.scenario_sim import _Run, _history, _simulator_findings, run_scenario
+from dataclasses import replace
+
+from p18.core.codec import A, TYPE_A
+from p18.core.node import AdminOutcome
 from p18.core.scenario import parse_scenario
+from p18.core.scenario_judge import invariants
 from p18.core.resolver import TYPE_ANY
 
 SCENARIOS = Path(__file__).resolve().parent.parent / "docs" / "testing" / "scenarios"
@@ -98,7 +100,7 @@ class TheChecksCanFail(unittest.TestCase):
         self.assertIn("did not run", report.failures()[0].detail)
 
     def test_an_outcome_that_is_not_the_one_expected(self):
-        report = self.run_with({"check": "outcome", "id": "load-1", "status": "rejected"})
+        report = self.run_with({"check": "outcome", "id": "pair-1", "status": "rejected"})
         self.assertFalse(report.passed)
 
     def test_an_operation_that_was_never_sent(self):
@@ -111,99 +113,128 @@ class TheChecksCanFail(unittest.TestCase):
 
 
 class TheInvariantsHaveTeeth(unittest.TestCase):
-    """Change what was recorded, as a faulty node would have produced it, and ask the judge."""
+    """Change what was recorded, as a faulty node would have produced it, and ask the judge. The judge sees only the history."""
 
     @classmethod
     def setUpClass(cls):
-        cls.template = finished(small())
+        cls.sim_run = finished(small())
+        cls.template = _history(cls.sim_run)
 
-    def run_after(self, change):
-        run = copy.copy(self.template)
-        run.queries = [dict(q) for q in self.template.queries]
-        run.attempts = list(self.template.attempts)
-        change(run)
-        return invariants(run)
+    def after(self, change):
+        history = copy.deepcopy(self.template)
+        change(history)
+        return invariants(history)
 
-    def first(self, run, **match):
-        return next(q for q in run.queries if all(q[k] == v for k, v in match.items()))
+    def first(self, h, **match):
+        return next(q for q in h.queries if all(q[k] == v for k, v in match.items()))
 
     def test_a_clean_run_has_no_violations(self):
         self.assertEqual(invariants(self.template), {})
+        self.assertEqual(_simulator_findings(self.sim_run.sim), {})
 
     def test_an_expired_node_that_answers_with_data(self):
-        def change(run):
-            q = self.first(run, qtype=TYPE_A, rcode=0)
-            q["regime"] = "expired"
-        self.assertIn("INV-5", self.run_after(change))
+        self.assertIn("INV-5", self.after(lambda h: self.first(h, qtype=TYPE_A, rcode=0).update(regime="expired")))
 
     def test_a_starting_node_that_claims_authority(self):
-        def change(run):
-            q = self.first(run, qtype=TYPE_A)
-            q.update(regime="starting", rcode=2, aa=True, ede=14)
-        self.assertIn("INV-5", self.run_after(change))
+        self.assertIn("INV-5", self.after(lambda h: self.first(h, qtype=TYPE_A).update(regime="starting", rcode=2, aa=True, ede=14)))
 
     def test_servfail_from_a_node_that_proves_its_data(self):
-        def change(run):
-            q = self.first(run, qtype=TYPE_A, regime="fresh")
-            q.update(rcode=2, aa=False, ede=24, divergent=False)
-        self.assertIn("INV-5", self.run_after(change))
+        self.assertIn("INV-5", self.after(lambda h: self.first(h, qtype=TYPE_A, regime="fresh").update(rcode=2, aa=False, ede=24, divergent=False)))
 
     def test_a_negative_answer_without_authority(self):
-        def change(run):
-            self.first(run, qtype=TYPE_A, regime="fresh").update(rcode=3, aa=False)
-        self.assertIn("INV-5", self.run_after(change))
+        self.assertIn("INV-5", self.after(lambda h: self.first(h, qtype=TYPE_A, regime="fresh").update(rcode=3, aa=False)))
 
     def test_an_old_serial_from_a_fresh_node(self):
-        def change(run):
-            late = [q for q in run.queries if q["serial"] is not None and q["regime"] == "fresh" and q["t"] > 3000]
+        def change(h):
+            late = [q for q in h.queries if q["serial"] is not None and q["regime"] == "fresh" and q["t"] > 3000]
             late[-1]["serial"] = 1
-        self.assertIn("INV-6", self.run_after(change))
+        self.assertIn("INV-6", self.after(change))
 
     def test_a_serial_that_goes_back(self):
-        def change(run):
-            same = [q for q in run.queries if q["serial"] is not None and q["node"] == "n0"]
+        def change(h):
+            same = [q for q in h.queries if q["serial"] is not None and q["node"] == "n0"]
             same[-1]["serial"] = same[0]["serial"] - 1
-        self.assertIn("INV-8", self.run_after(change))
+        self.assertIn("INV-8", self.after(change))
 
     def test_half_of_a_change(self):
-        def change(run):
-            q = next(q for q in run.queries if q["qtype"] == TYPE_ANY and q["name"].startswith("pair.") and q["rcode"] == 0 and q["answers"])
+        def change(h):
+            q = next(q for q in h.queries if q["qtype"] == TYPE_ANY and q["name"].startswith("pair.") and q["rcode"] == 0 and q["answers"])
             q["answers"] = tuple(r for r in q["answers"] if r.rtype == TYPE_A)
-        self.assertIn("INV-4", self.run_after(change))
+        self.assertIn("INV-4", self.after(change))
 
     def test_two_halves_of_different_changes(self):
-        def change(run):
-            q = next(q for q in run.queries if q["qtype"] == TYPE_ANY and q["name"].startswith("pair.") and q["rcode"] == 0 and len(q["answers"]) >= 2)
-            from dataclasses import replace
+        def change(h):
+            q = next(q for q in h.queries if q["qtype"] == TYPE_ANY and q["name"].startswith("pair.") and q["rcode"] == 0 and len(q["answers"]) >= 2)
             records = list(q["answers"])
             i = next(i for i, r in enumerate(records) if r.rtype == TYPE_A)
             records[i] = replace(records[i], rdata=A(bytes([10, 2, 200, 200])))
             q["answers"] = tuple(records)
-        self.assertIn("INV-4", self.run_after(change))
+        self.assertIn("INV-4", self.after(change))
 
     def test_an_accepted_change_that_is_not_in_the_log(self):
-        def change(run):
-            from p18.core.node import AdminOutcome
-            attempt = dict(self.template.attempts[0])
-            run.sim.replies[attempt["req"]] = [(1.0, "n0", AdminOutcome("accepted", "applied", 9, 10_000))]
-        saved = dict(self.template.sim.replies)
-        try:
-            self.assertIn("INV-1", self.run_after(change))
-        finally:
-            self.template.sim.replies.clear()
-            self.template.sim.replies.update(saved)
+        self.assertIn("INV-1", self.after(lambda h: h.writes["pair-1"].append((1.0, "n0", AdminOutcome("accepted", "applied", 9, 10_000)))))
+
+    def test_two_operations_accepted_at_one_index(self):
+        def change(h):
+            index = next(o.index for _, _, o in h.writes["load-2"] if o.status == "accepted")
+            h.writes["pair-1"].append((1.0, "n0", AdminOutcome("accepted", "applied", 9, index)))
+        self.assertIn("INV-1", self.after(change))
+
+    def test_one_operation_executed_twice(self):
+        def change(h):
+            first = next(o for _, _, o in h.writes["pair-1"] if o.status == "accepted")
+            h.writes["pair-1"].append((9.0, "n1", replace(first, index=first.index + 5, duplicate=False)))
+        found = self.after(change)
+        self.assertIn("INV-2", found)
+
+    def test_a_repeat_that_ran_again(self):
+        def change(h):
+            first = next(o for _, _, o in h.writes["pair-1"] if o.status == "accepted")
+            h.writes["pair-1"].append((9.0, "n1", replace(first, duplicate=False)))
+        self.assertIn("INV-2", self.after(change))
+
+    def test_two_nodes_with_different_zones_at_one_index(self):
+        def change(h):
+            row = h.samples[-1]
+            a, b = [n for n in row["nodes"].values() if n.get("digests")][:2]
+            b["applied"] = a["applied"]
+            b["digests"] = tuple((z, v, "0" * 64) for z, v, _ in a["digests"])
+        self.assertIn("INV-3", self.after(change))
+
+    def test_a_node_the_injector_corrupted_is_not_held_to_inv3(self):
+        def change(h):
+            h.faults.append({"t": 0, "do": "corrupt", "node": "n1", "zone": "example.test.", "name": "x", "value": "1.1.1.1"})
+            for row in h.samples:
+                n = row["nodes"]["n1"]
+                if n.get("digests"):
+                    n["digests"] = tuple((z, v, "0" * 64) for z, v, _ in n["digests"])
+        self.assertNotIn("INV-3", self.after(change))
+
+    def test_two_leaders_in_one_term(self):
+        def change(h):
+            row = next(r for r in h.samples if r["leaders"])
+            leader = row["leaders"][0]
+            other = next(n for n in row["nodes"] if n != leader and row["nodes"][n].get("term") is not None)
+            row["nodes"][other].update(role="leader", term=row["nodes"][leader]["term"])
+        self.assertIn("INV-7", self.after(change))
+
+    def test_a_leader_that_lacks_committed_entries(self):
+        def change(h):
+            row = [r for r in h.samples if r["leaders"]][-1]
+            row["nodes"][row["leaders"][0]]["term"] += 100  # a new term, as if it had just been elected
+            row["nodes"][row["leaders"][0]]["last_index"] = 0
+        self.assertIn("INV-7", self.after(change))
 
     def test_what_the_simulator_saw(self):
         for text, inv in (("exactly once: operation x ran twice", "INV-2"), ("state machine safety: n1 differs", "INV-3"),
                           ("election safety: two leaders", "INV-7"), ("lease: n2 is fresh but behind", "INV-6")):
             with self.subTest(inv):
-                def change(run, text=text):
-                    run.sim.violations.append("t=1 seed=1: " + text)
-                saved = list(self.template.sim.violations)
+                saved = list(self.sim_run.sim.violations)
                 try:
-                    self.assertIn(inv, self.run_after(change))
+                    self.sim_run.sim.violations.append("t=1 seed=1: " + text)
+                    self.assertIn(inv, _simulator_findings(self.sim_run.sim))
                 finally:
-                    self.template.sim.violations[:] = saved
+                    self.sim_run.sim.violations[:] = saved
 
 
 if __name__ == "__main__":
