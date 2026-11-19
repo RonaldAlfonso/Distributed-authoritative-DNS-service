@@ -480,10 +480,31 @@ def encode_message(message: Message, compress: bool = True) -> tuple[bytes | Non
     return bytes(w.buf), None
 
 
+def encode_rdata(rtype: int, rdata: object) -> tuple[bytes | None, str | None]:
+    """The RDATA of one record in wire form, with no name compression: the form that is stored and hashed."""
+    w = _Writer(False)
+    _write_rdata(w, rtype, rdata)
+    if w.err is not None:
+        return None, w.err
+    return bytes(w.buf), None
+
+
+def decode_rdata(rtype: int, data: bytes) -> tuple[object | None, str | None]:
+    """The inverse of ``encode_rdata``. Compressed names and any other form that ``encode_rdata`` would not write are refused."""
+    r = _Reader(bytes(data))
+    rdata = _read_rdata(r, rtype, len(data))
+    if rdata is None or r.err is not None:
+        return None, r.err or "bad RDATA"
+    again, error = encode_rdata(rtype, rdata)
+    if error is not None or again != bytes(data):
+        return None, "RDATA is not in the uncompressed form"
+    return rdata, None
+
+
 __all__ = [
     "A", "AAAA", "CLASS_IN", "HEADER_LENGTH", "Header", "MX", "Message", "NameData", "OPCODE_NOTIFY",
     "OPCODE_QUERY", "Question", "RCODE_FORMERR", "RCODE_NOERROR", "RCODE_NOTIMP", "RCODE_NXDOMAIN",
     "RCODE_REFUSED", "RCODE_SERVFAIL", "ROOT", "Raw", "ResourceRecord", "SOA", "TXT", "TYPE_A",
     "TYPE_AAAA", "TYPE_CNAME", "TYPE_MX", "TYPE_NS", "TYPE_PTR", "TYPE_SOA", "TYPE_TXT",
-    "decode_message", "encode_message",
+    "decode_message", "decode_rdata", "encode_message", "encode_rdata",
 ]

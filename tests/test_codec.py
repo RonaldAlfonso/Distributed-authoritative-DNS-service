@@ -4,7 +4,7 @@ import unittest
 from p18.core.codec import (
     A, AAAA, CLASS_IN, MX, SOA, TXT, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_PTR,
     TYPE_SOA, TYPE_TXT, Header, Message, NameData, Question, Raw, ResourceRecord, decode_message,
-    encode_message,
+    decode_rdata, encode_message, encode_rdata,
 )
 from p18.core.names import make_name, parse_name
 
@@ -315,3 +315,59 @@ class FuzzTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RdataWireTest(unittest.TestCase):
+    def values(self):
+        return [
+            (TYPE_A, A(b"\x01\x02\x03\x04")),
+            (TYPE_AAAA, AAAA(bytes(range(16)))),
+            (TYPE_NS, NameData(n("Ns1.Example.com"))),
+            (TYPE_CNAME, NameData(n("target.example.com"))),
+            (TYPE_MX, MX(10, n("Mail.Example.com"))),
+            (TYPE_SOA, SOA(n("ns1.example.com"), n("admin.example.com"), 7, 3600, 600, 86400, 300)),
+            (TYPE_TXT, TXT((b"one", b"", b"three"))),
+        ]
+
+    def test_round_trip_keeps_the_case_and_never_compresses(self):
+        for rtype, rdata in self.values():
+            with self.subTest(rtype):
+                data, error = encode_rdata(rtype, rdata)
+                self.assertIsNone(error)
+                back, error = decode_rdata(rtype, data)
+                self.assertIsNone(error)
+                self.assertEqual(back, rdata)
+                if isinstance(rdata, NameData):
+                    self.assertEqual(back.name.to_text(), rdata.name.to_text())
+        data, _ = encode_rdata(TYPE_SOA, self.values()[5][1])
+        self.assertEqual(len(data), 17 + 19 + 20)  # both names in full, then five 32-bit numbers
+
+    def test_names_are_written_in_full(self):
+        data, _ = encode_rdata(TYPE_MX, MX(5, n("mail.example.com")))
+        self.assertEqual(data, b"\x00\x05\x04mail\x07example\x03com\x00")
+
+    def test_bad_input_is_refused(self):
+        self.assertIsNotNone(encode_rdata(TYPE_A, A(b"\x01"))[1])
+        self.assertIsNotNone(encode_rdata(TYPE_A, TXT((b"x",)))[1])
+        for rtype, data in (
+            (TYPE_A, b"\x01\x02\x03"),
+            (TYPE_A, b"\x01\x02\x03\x04\x05"),
+            (TYPE_NS, b"\x02ab"),  # no root label
+            (TYPE_NS, b"\x01a\x00\x00"),  # trailing octet
+            (TYPE_NS, b"\x01a\xc0\x00"),  # a compression pointer
+            (TYPE_MX, b"\x00"),
+            (TYPE_TXT, b"\x05ab"),
+            (TYPE_SOA, b""),
+        ):
+            with self.subTest(rtype=rtype, data=data):
+                value, error = decode_rdata(rtype, data)
+                self.assertIsNone(value)
+                self.assertIsNotNone(error)
+
+    def test_random_bytes_never_raise(self):
+        rng = random.Random(5)
+        for _ in range(3000):
+            data = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 40)))
+            for rtype in (TYPE_A, TYPE_AAAA, TYPE_NS, TYPE_MX, TYPE_SOA, TYPE_TXT):
+                value, error = decode_rdata(rtype, data)
+                self.assertTrue((value is None) != (error is None))

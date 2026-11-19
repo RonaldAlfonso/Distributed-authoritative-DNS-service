@@ -139,6 +139,27 @@ def make_rrset(name: Name, rtype: int, ttl: int, rdata) -> tuple[RRset | None, Z
     return (None, error) if error else (rrset, None)
 
 
+def _placement_error(apex: Name, rs: RRset) -> ZoneError | None:
+    """The rules that look at one record set alone: where its owner may be and what NS may be."""
+    if not rs.name.is_subdomain_of(apex):
+        return ZoneError("name_outside_zone", "%s is not inside %s" % (rs.name.to_text(), apex.to_text()))
+    if b"*" in rs.name.key:
+        return ZoneError("wildcard_name", "%s: wildcard owner names are not supported" % rs.name.to_text())
+    if rs.rtype == TYPE_NS and rs.name != apex:
+        return ZoneError("ns_below_apex", "%s: delegations are not supported" % rs.name.to_text())
+    return None
+
+
+def _name_error(apex: Name, name: Name, types: dict) -> ZoneError | None:
+    """The rules about what one owner name holds: a CNAME is alone, and not at the apex."""
+    if TYPE_CNAME in types:
+        if name == apex:
+            return ZoneError("apex_cname", "the apex cannot have a CNAME")
+        if len(types) > 1:
+            return ZoneError("cname_conflict", "%s has a CNAME and other data" % name.to_text())
+    return None
+
+
 class Zone:
     """An immutable zone. Build with make_zone; change with with_rrset, without_rrset, with_version."""
 
@@ -189,22 +210,46 @@ class Zone:
         return Zone(self.apex, version, self._by_name, self._count)
 
     def with_rrset(self, rrset: RRset) -> tuple[Zone | None, ZoneError | None]:
-        """Add the record set or replace the one with the same owner and type."""
-        merged = list(self.rrsets())
-        for i, old in enumerate(merged):
-            if old.name == rrset.name and old.rtype == rrset.rtype:
-                merged[i] = rrset
-                break
-        else:
-            merged.append(rrset)
-        return make_zone(self.apex, merged, self.version)
+        """Add the record set or replace the one with the same owner and type.
+
+        Only what the change can break is checked, because the zone before it was valid: the new set, the
+        record count, and the other data at the same owner. The result is the one ``make_zone`` would accept
+        or refuse, with the same error, in time that does not grow with the size of the zone.
+        """
+        error = _check_rrset(rrset) or _placement_error(self.apex, rrset)
+        if error:
+            return None, error
+        old_types = self._by_name.get(rrset.name, {})
+        replaced = old_types.get(rrset.rtype)
+        count = self._count - (len(replaced.rdata) if replaced is not None else 0) + len(rrset.rdata)
+        if count > MAX_RECORDS_PER_ZONE:
+            return None, ZoneError("limit_exceeded", "more than %d records in a zone" % MAX_RECORDS_PER_ZONE)
+        types = dict(old_types)
+        types[rrset.rtype] = rrset
+        error = _name_error(self.apex, rrset.name, types)
+        if error:
+            return None, error
+        by_name = dict(self._by_name)
+        by_name[rrset.name] = types
+        return Zone(self.apex, self.version, by_name, count), None
 
     def without_rrset(self, name: Name, rtype: int) -> tuple[Zone | None, ZoneError | None]:
         """Remove a record set. The result must still be a valid zone."""
-        if self.rrset(name, rtype) is None:
+        old_types = self._by_name.get(name, {})
+        removed = old_types.get(rtype)
+        if removed is None:
             return None, ZoneError("no_such_rrset", "%s type %d" % (name.to_text(), rtype))
-        kept = [rs for rs in self.rrsets() if not (rs.name == name and rs.rtype == rtype)]
-        return make_zone(self.apex, kept, self.version)
+        if name == self.apex and rtype == TYPE_SOA:
+            return None, ZoneError("soa_invalid", "the apex has no SOA record")
+        if name == self.apex and rtype == TYPE_NS:
+            return None, ZoneError("last_apex_ns", "the apex has no NS record")
+        types = {t: rs for t, rs in old_types.items() if t != rtype}
+        by_name = dict(self._by_name)
+        if types:
+            by_name[name] = types
+        else:
+            del by_name[name]
+        return Zone(self.apex, self.version, by_name, self._count - len(removed.rdata)), None
 
 
 def make_zone(apex: Name, rrsets, version: int = 0) -> tuple[Zone | None, ZoneError | None]:
@@ -215,26 +260,20 @@ def make_zone(apex: Name, rrsets, version: int = 0) -> tuple[Zone | None, ZoneEr
         error = _check_rrset(rs)
         if error:
             return None, error
-        where = "%s type %d" % (rs.name.to_text(), rs.rtype)
-        if not rs.name.is_subdomain_of(apex):
-            return None, ZoneError("name_outside_zone", "%s is not inside %s" % (rs.name.to_text(), apex.to_text()))
-        if b"*" in rs.name.key:
-            return None, ZoneError("wildcard_name", "%s: wildcard owner names are not supported" % rs.name.to_text())
-        if rs.rtype == TYPE_NS and rs.name != apex:
-            return None, ZoneError("ns_below_apex", "%s: delegations are not supported" % rs.name.to_text())
+        error = _placement_error(apex, rs)
+        if error:
+            return None, error
         types = by_name.setdefault(rs.name, {})
         if rs.rtype in types:
-            return None, ZoneError("duplicate_rrset", where)
+            return None, ZoneError("duplicate_rrset", "%s type %d" % (rs.name.to_text(), rs.rtype))
         types[rs.rtype] = rs
         count += len(rs.rdata)
         if count > MAX_RECORDS_PER_ZONE:
             return None, ZoneError("limit_exceeded", "more than %d records in a zone" % MAX_RECORDS_PER_ZONE)
     for name, types in by_name.items():
-        if TYPE_CNAME in types:
-            if name == apex:
-                return None, ZoneError("apex_cname", "the apex cannot have a CNAME")
-            if len(types) > 1:
-                return None, ZoneError("cname_conflict", "%s has a CNAME and other data" % name.to_text())
+        error = _name_error(apex, name, types)
+        if error:
+            return None, error
     apex_types = by_name.get(apex, {})
     if TYPE_SOA not in apex_types:
         return None, ZoneError("soa_invalid", "the apex has no SOA record")
