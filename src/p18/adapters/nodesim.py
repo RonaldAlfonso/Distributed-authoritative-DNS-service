@@ -170,17 +170,10 @@ class NodeSim:
 
     def corrupt(self, node_id, zone, name, address):
         """Change a record on one node without a new version: what a bad disk or a bug could do (SC-10)."""
-        from p18.core.codec import A, TYPE_A
-        from p18.core.zone import make_rrset
+        from .faults import corrupt_record
 
-        state = self.nodes[node_id].state
-        good = state._zones[zone]
-        rrset, error = make_rrset(name, TYPE_A, 60, (A(bytes(int(p) for p in address.split("."))),))
+        error = corrupt_record(self.nodes[node_id].state, zone, name, address)
         assert error is None, error
-        changed, error = good.with_rrset(rrset)
-        assert error is None, error
-        state._zones = {**state._zones, zone: changed.with_version(good.version)}
-        state.generation += 1
 
     def regime_of(self, node_id):
         """The regime a node reports now, from its published view and its own clock. None if it is down or paused."""
