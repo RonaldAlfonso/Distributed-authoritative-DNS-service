@@ -7,9 +7,9 @@ import zlib
 from p18.adapters.storage_mem import MemFileStore
 from p18.core.canonical import encode_json
 from p18.core.raft import Entry, Restored
-from p18.core.store import (HEADER_SIZE, MAX_PAYLOAD, Hint, Meta, Record, Scan, Snapshot, Store, Tail, decode_entry,
+from p18.core.store import (HEADER_SIZE, MAX_PAYLOAD, Hint, Meta, Record, Scan, Snapshot, Tail, decode_entry,
                             decode_hint, decode_meta, decode_snapshot, encode_entry, encode_meta, encode_record,
-                            encode_snapshot, read_records, segment_path, snapshot_indexes, snapshot_path)
+                            encode_snapshot, read_records, recover, segment_path, snapshot_indexes, snapshot_path)
 
 
 def record(payload):
@@ -195,15 +195,23 @@ def ops(count, term=1, first=1):
     return [op(term, n) for n in range(first, first + count)]
 
 
-def open_store(files, segment_size=SMALL):
-    opened, error = Store.open(files, segment_size=segment_size)
+NODE = Meta("n1", "g1")
+
+
+def recovered_from(files, meta=NODE, segment_size=SMALL):
+    recovered, error = recover(files, meta, segment_size=segment_size)
     assert error is None, error
-    return opened
+    return recovered
 
 
-def open_error(files):
-    opened, error = Store.open(files, segment_size=SMALL)
-    assert opened is None
+def open_store(files, segment_size=SMALL):
+    recovered = recovered_from(files, segment_size=segment_size)
+    return recovered.store, recovered.restored
+
+
+def open_error(files, meta=NODE):
+    recovered, error = recover(files, meta, segment_size=SMALL)
+    assert recovered is None
     return error.code
 
 
@@ -220,9 +228,9 @@ class StoreTest(unittest.TestCase):
         self.store, restored = open_store(self.files)
         return restored
 
-    def test_a_new_store_is_empty_and_writes_nothing(self):
+    def test_a_new_node_is_empty_and_writes_only_meta(self):
         self.assertEqual(self.reopen(), Restored())
-        self.assertEqual(self.files.list(""), [])
+        self.assertEqual(files_of(self.files), {"meta": encode_meta(NODE)})
 
     def test_the_term_and_the_vote_are_read_back(self):
         self.store.save_hard_state(3, "n1")
@@ -448,11 +456,119 @@ class OpenTest(unittest.TestCase):
                 self.assertEqual(open_error(self.files), "damaged_hardstate")
 
     def test_nothing_is_changed_when_the_node_stops(self):
+        # Every check comes before any repair, so the files stay as they were for an operator.
         self.files.append(segment_path(10), b"torn")
-        self.files.remove("hardstate")
-        before = files_of(self.files)
-        self.assertEqual(open_error(self.files), "damaged_hardstate")
-        self.assertEqual(files_of(self.files), before)
+        self.files.append("hardstate.tmp", b"half")
+        for damage, code in ((lambda: self.files.remove("hardstate"), "damaged_hardstate"),
+                             (lambda: self.files.remove("meta"), "damaged_meta")):
+            with self.subTest(code=code):
+                damage()
+                before = files_of(self.files)
+                self.assertEqual(open_error(self.files), code)
+                self.assertEqual(files_of(self.files), before)
+
+
+class RecoverTest(unittest.TestCase):
+    """The parts of DS-03 6.5 beyond the log and the hardstate."""
+
+    def setUp(self):
+        self.files = MemFileStore()
+        self.store, _ = open_store(self.files)
+        self.store.save_hard_state(2, "n1")
+        self.store.replace_log_suffix(1, ops(4) + ops(6, term=2, first=5))  # entries 1-4 in term 1, 5-10 in term 2
+
+    def recovered(self):
+        return recovered_from(self.files)
+
+    def test_a_new_node_writes_meta_and_starts_empty(self):
+        recovered = recovered_from(MemFileStore())
+        self.assertEqual((recovered.restored, recovered.snapshot, recovered.last_current_ms, recovered.notes),
+                         (Restored(), None, None, ()))
+
+    def test_the_files_of_another_node_or_group_are_refused(self):
+        for meta in (Meta("n2", "g1"), Meta("n1", "g2")):
+            with self.subTest(meta=meta):
+                self.assertEqual(open_error(self.files, meta), "wrong_node")
+
+    def test_a_missing_meta_or_another_format_stops_the_node(self):
+        self.files.replace("meta", record(b'{"format":2}'))
+        self.assertEqual(open_error(self.files), "unknown_format")
+        self.files.remove("meta")
+        self.assertEqual(open_error(self.files), "damaged_meta")
+
+    def test_tmp_files_are_deleted_and_reported(self):
+        for path in ("hardstate.tmp", "snapshots/00000000000000000008.snap.tmp"):
+            self.files.append(path, b"half")
+        recovered = self.recovered()
+        self.assertEqual([path for path in self.files.list("") if path.endswith(".tmp")], [])
+        self.assertEqual(len([note for note in recovered.notes if note.startswith("deleted")]), 2)
+
+    def test_a_crash_while_the_node_was_created_leaves_a_new_node(self):
+        files = MemFileStore()
+        files.append("meta.tmp", b"half")
+        recovered = recovered_from(files)
+        self.assertEqual(recovered.restored, Restored())
+        self.assertEqual(files_of(files), {"meta": encode_meta(NODE)})
+
+    def test_the_newest_snapshot_is_used(self):
+        self.store.save_snapshot(Snapshot(4, 1, b'{"at":4}'))
+        self.store.save_snapshot(Snapshot(8, 2, b'{"at":8}'))
+        recovered = self.recovered()
+        self.assertEqual(recovered.snapshot, Snapshot(8, 2, b'{"at":8}'))
+        self.assertEqual(recovered.restored.applied, 8)
+        self.assertEqual(len(recovered.restored.log), 10, "the whole log, until compaction exists")
+
+    def test_a_damaged_snapshot_is_skipped_for_the_previous_one_or_the_log(self):
+        self.store.save_snapshot(Snapshot(4, 1, b'{"at":4}'))
+        self.store.save_snapshot(Snapshot(8, 2, b'{"at":8}'))
+        good = self.files.read(snapshot_path(8))
+        self.files.replace(snapshot_path(8), flip(good, 30))
+        recovered = self.recovered()
+        self.assertEqual(recovered.snapshot, Snapshot(4, 1, b'{"at":4}'))
+        self.assertIn("skipped snapshots/00000000000000000008.snap: bad_snapshot", recovered.notes[0])
+        self.files.replace(snapshot_path(4), b"")
+        recovered = self.recovered()
+        self.assertIsNone(recovered.snapshot)
+        self.assertEqual((recovered.restored.applied, len(recovered.notes)), (0, 2))
+
+    def test_a_snapshot_that_does_not_match_the_log_is_skipped(self):
+        for snapshot, path in ((Snapshot(12, 2, b"{}"), snapshot_path(12)),  # beyond the end of the log
+                               (Snapshot(8, 1, b"{}"), snapshot_path(8)),  # entry 8 has term 2
+                               (Snapshot(4, 1, b"{}"), snapshot_path(9))):  # named after another entry
+            with self.subTest(snapshot=snapshot, path=path):
+                self.files.replace(path, snapshot_bytes(snapshot))
+                recovered = self.recovered()
+                self.assertIsNone(recovered.snapshot)
+                self.assertTrue(recovered.notes[0].startswith("skipped " + path))
+                self.files.remove(path)
+
+    def test_applied_is_the_snapshot_or_the_committed_entries_of_the_hint(self):
+        self.store.save_snapshot(Snapshot(4, 1, b"{}"))
+        for commit, applied in ((7, 7), (2, 4), (0, 4), (50, 10)):
+            with self.subTest(commit=commit):
+                self.store.save_hint(Hint(1000, commit))
+                recovered = self.recovered()
+                self.assertEqual((recovered.restored.applied, recovered.last_current_ms), (applied, 1000))
+        self.assertEqual(recovered.notes, ("the hint says entry 50 is committed, but the log ends at 10",))
+
+    def test_without_a_good_hint_the_node_starts_expired_and_replays_nothing(self):
+        recovered = self.recovered()
+        self.assertEqual((recovered.restored.applied, recovered.last_current_ms, recovered.notes), (0, None, ()))
+        self.files.replace("hint", b"damaged")
+        recovered = self.recovered()
+        self.assertEqual((recovered.restored.applied, recovered.last_current_ms), (0, None))
+        self.assertEqual(recovered.notes, ("ignored a damaged hint: the node starts Expired",))
+
+    def test_a_snapshot_without_a_hardstate_stops_the_node(self):
+        files = MemFileStore()
+        store, _ = open_store(files)
+        store.save_snapshot(Snapshot(4, 1, b"{}"))
+        self.assertEqual(open_error(files), "damaged_hardstate")
+
+    def test_a_torn_tail_is_reported(self):
+        self.files.append(segment_path(10), b"\x00\x00\x00")
+        end = len(record(b'{"c":10,"i":10,"k":"op","t":2}'))  # entry 10 is alone in its segment
+        self.assertEqual(self.recovered().notes, ("cut a torn tail off %s at offset %d" % (segment_path(10), end),))
 
 
 def snapshot_bytes(snapshot):

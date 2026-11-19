@@ -1,8 +1,8 @@
 """Store core (C6): the on-disk formats of DS-03 section 6.
 
 This module holds the record framing, the encoding of log entries, snapshots, the hint
-and `meta`, and the `Store` that keeps them in files. The recovery procedure that reads
-them all back comes next, in the same module.
+and `meta`, the `Store` that keeps them in files, and `recover`, which reads them all
+back when a node starts.
 
 Every file of a node except snapshots is a sequence of records [DS-03 6.2]:
 
@@ -38,7 +38,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from p18.core.canonical import decode_json, encode_json
 from p18.core.raft import Entry, Restored
-from p18.ports.filestore import FileStore
+from p18.ports.filestore import TMP_SUFFIX, FileStore
 
 HEADER_SIZE = 8
 MAX_PAYLOAD = 1024 * 1024 + 4 * 1024  # one log entry (1 MiB) plus room for its fields
@@ -382,39 +382,15 @@ class Store:
       * a segment is flushed before anything is written to the next one, so a crash
         cannot keep the bytes of a later segment and lose those of an earlier one.
 
-    Snapshots, the hint, `meta` and the cleanup of `.tmp` files come with the rest of the
-    recovery procedure of DS-03 6.5.
+    The snapshots, the hint and `meta` are written by the node through this store too.
+    `recover` reads all the files back and builds it.
     """
 
     def __init__(self, files: FileStore, segments: List[_Segment], segment_size: int):
-        """Use `Store.open`, which reads the segments first."""
+        """Use `recover`, which reads the segments first."""
         self._files = files
         self._segments = segments
         self._segment_size = segment_size
-
-    @classmethod
-    def open(cls, files: FileStore, segment_size: int = SEGMENT_SIZE
-             ) -> Tuple[Optional[Tuple["Store", Restored]], Optional[StoreError]]:
-        """Read the term, the vote and the log back. Returns the store and what it read.
-
-        A torn tail of the last segment is cut off: those entries were never acknowledged,
-        because entries are acknowledged only after `flush` [DS-03 6.5]. Any other damage is
-        an error, `damaged_hardstate` or `damaged_log`, and then no file is changed.
-        """
-        paths = files.list(LOG_DIR)
-        hard, error = _read_hardstate(files.read(HARDSTATE), has_log=bool(paths))
-        if error is not None:
-            return None, error
-        log, error = _read_log(files, paths)
-        if error is not None:
-            return None, error
-        (term, voted_for), (segments, entries, torn) = hard, log
-        if segments and not segments[-1].starts:
-            files.remove(segments.pop().path)  # started, but no whole entry reached it
-        elif torn:
-            files.truncate(segments[-1].path, segments[-1].size)
-            files.flush(segments[-1].path)
-        return (cls(files, segments, segment_size), Restored(term, voted_for, tuple(entries))), None
 
     def last_index(self) -> int:
         return self._segments[-1].last if self._segments else 0
@@ -484,6 +460,118 @@ class Store:
         return segment
 
 
+@dataclass(frozen=True)
+class Recovered:
+    """What a node reads back when it starts [DS-03 6.5].
+
+    The node loads ``snapshot`` (or starts from an empty state), applies the entries of
+    ``restored.log`` after it up to ``restored.applied``, builds each zone as one value,
+    and passes ``restored`` to Raft.
+    """
+
+    store: Store
+    restored: Restored  # the term, the vote, the log from entry 1, and the index the state will hold
+    snapshot: Optional[Snapshot]  # the newest good snapshot that matches the log
+    last_current_ms: Optional[int]  # None if unknown: the node starts Expired
+    notes: Tuple[str, ...]  # what recovery repaired or skipped, for the node to log
+
+
+def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
+            ) -> Tuple[Optional[Recovered], Optional[StoreError]]:
+    """Read back everything a node keeps, as DS-03 6.5 says, or why it must not start.
+
+    Every check comes before any repair, so a node that stops leaves its files exactly as
+    they were, for an operator to look at. The repairs are deleting the `.tmp` files a
+    crash left, cutting a torn tail off the last segment, and writing `meta` for a new node.
+    """
+    meta_data = encode_meta(meta)  # a bad name in the configuration fails before any file is touched
+    paths = files.list("")
+    leftovers = [path for path in paths if path.endswith(TMP_SUFFIX)]
+    kept = [path for path in paths if not path.endswith(TMP_SUFFIX)]
+    new_node = not kept
+
+    if not new_node:
+        error = _check_meta(files.read(META), meta)
+        if error is not None:
+            return None, error
+    log_paths = [path for path in kept if path.startswith(LOG_DIR)]
+    snapshots = snapshot_indexes(files)
+    hard, error = _read_hardstate(files.read(HARDSTATE), has_data=bool(log_paths or snapshots))
+    if error is not None:
+        return None, error
+    log, error = _read_log(files, log_paths)
+    if error is not None:
+        return None, error
+    (term, voted_for), (segments, entries, torn) = hard, log
+
+    # The newest snapshot that is whole and matches the log. Until compaction exists (layer
+    # L4) the log starts at entry 1, so without one the log is replayed from there, and
+    # `damaged_snapshot` cannot happen yet.
+    notes: List[str] = []
+    snapshot = None
+    for index in reversed(snapshots):
+        found, error = decode_snapshot(files.read(snapshot_path(index)) or b"")
+        problem = str(error) if found is None else _mismatch(found, index, entries)
+        if problem is None:
+            snapshot = found
+            break
+        notes.append("skipped %s: %s" % (snapshot_path(index), problem))
+
+    hint_data = files.read(HINT)
+    hint = decode_hint(hint_data)
+    if hint is None and hint_data is not None:
+        notes.append("ignored a damaged hint: the node starts Expired")
+    commit = hint.commit if hint is not None else 0
+    if commit > len(entries):
+        notes.append("the hint says entry %d is committed, but the log ends at %d" % (commit, len(entries)))
+    applied = max(snapshot.index if snapshot is not None else 0, min(commit, len(entries)))
+
+    for path in leftovers:
+        files.remove(path)
+        notes.append("deleted %s, left by a crash in the middle of a replace" % path)
+    if segments and not segments[-1].starts:
+        files.remove(segments[-1].path)
+        notes.append("deleted %s: no whole entry reached it" % segments.pop().path)
+    elif torn:
+        files.truncate(segments[-1].path, segments[-1].size)
+        files.flush(segments[-1].path)
+        notes.append("cut a torn tail off %s at offset %d" % (segments[-1].path, segments[-1].size))
+    if new_node:
+        files.replace(META, meta_data)
+
+    return Recovered(
+        store=Store(files, segments, segment_size),
+        restored=Restored(term, voted_for, tuple(entries), applied),
+        snapshot=snapshot,
+        last_current_ms=hint.last_current_ms if hint is not None else None,
+        notes=tuple(notes),
+    ), None
+
+
+def _check_meta(data: Optional[bytes], meta: Meta) -> Optional[StoreError]:
+    if data is None:
+        return StoreError("damaged_meta", "missing while other files exist")
+    found, error = decode_meta(data)
+    if error is not None:
+        return error
+    if found != meta:
+        # Another node's votes must not be inherited: it could vote twice in one term.
+        return StoreError("wrong_node", "the files are of node %r in group %r, not of node %r in group %r"
+                          % (found.node, found.group, meta.node, meta.group))
+    return None
+
+
+def _mismatch(snapshot: Snapshot, index: int, entries: List[Entry]) -> Optional[str]:
+    """Why a whole snapshot cannot be used with this log, or None."""
+    if snapshot.index != index:
+        return "it holds the state at entry %d" % snapshot.index
+    if snapshot.index > len(entries):
+        return "the log ends at entry %d" % len(entries)
+    if entries[snapshot.index - 1].term != snapshot.term:
+        return "entry %d has term %d in the log, not %d" % (index, entries[index - 1].term, snapshot.term)
+    return None
+
+
 def _framed(payload: Optional[bytes], error: object) -> bytes:
     """The record of a payload the store built."""
     return _or_raise(*encode_record(_or_raise(payload, error)))
@@ -496,11 +584,11 @@ def _or_raise(value: Optional[bytes], error: object) -> bytes:
     return value
 
 
-def _read_hardstate(data: Optional[bytes], has_log: bool
+def _read_hardstate(data: Optional[bytes], has_data: bool
                     ) -> Tuple[Optional[Tuple[int, Optional[str]]], Optional[StoreError]]:
     if data is None:
-        if has_log:  # a node appends entries only after it saved a term
-            return None, StoreError("damaged_hardstate", "missing while a log exists")
+        if has_data:  # a node writes entries and snapshots only after it saved a term
+            return None, StoreError("damaged_hardstate", "missing while a log or a snapshot exists")
         return (0, None), None  # a new node
     value = _single_record(data)
     if not (isinstance(value, dict) and value.keys() == {"term", "voted_for"}
