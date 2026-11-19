@@ -1,0 +1,515 @@
+"""A deterministic simulator for whole nodes: ``NodeCore`` instances that talk through real frames.
+
+Same idea as ``simcluster`` (the spike), one level up. There the objects under test were bare Raft
+nodes passing opaque commands. Here they are ``NodeCore`` instances that apply real administrative
+operations to real zones and exchange the byte frames of ``msg``, so the codec, the state machine,
+the deduplication table, the view and the divergence check run inside the chaos as well.
+
+The simulator owns the clock (each node reads a local clock that runs a little fast or slow), the
+network (loss, duplication, delay, partitions) and the nodes' lives (crash, restart with their stored
+log but an empty state). Everything is drawn from one seeded generator, so a failing seed replays.
+
+Invariants it checks all the time, each reported as a violation string:
+
+- **state machine safety**: every node that applies index *i* reaches the same zones (same hashes) and
+  the same outcome as every other node;
+- **exactly once**: an operation ID is executed at most once, however often it is retried and on how many
+  leaders: a second entry with the same ID must return the recorded outcome;
+- **honest answers**: an Accepted reply names an index whose outcome was that very operation;
+- **election safety** and **leader completeness**, as in the spike;
+- **lease**: a node whose view says Fresh has applied everything committed more than a slack ago, and is
+  not on the side of a leader that has been replaced;
+- **no Stop**: no node hit an invariant of its own.
+"""
+from __future__ import annotations
+
+import bisect
+import heapq
+import random
+from typing import Dict, List, Optional
+
+from p18.core import node as nodemod, raft
+from p18.core.state import OP, ReplicatedState
+from p18.core.view import Regime, regime
+
+from p18.adapters.storage_mem import MemFileStore
+from p18.core.store import Store
+
+TICK_MS = 10
+
+
+class NodeSim:
+    def __init__(self, n=3, seed=0, config: raft.Config = raft.Config(), loss=0.0, dup=0.0, delay=(1, 30), drift=0.01,
+                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", **node_options):
+        self.seed = seed
+        self.rng = random.Random(seed)
+        self.cfg = config
+        self.ids = [f"n{i}" for i in range(n)]
+        self.loss, self.dup, self.delay = loss, dup, delay
+        self.lease_slack_ms = lease_slack_ms
+        self.key, self.cluster = key, cluster
+        self.node_options = node_options
+        self.t = 0.0
+        self.queue: list = []
+        self.counter = 0
+        self.files = {i: MemFileStore() for i in self.ids}  # the disk of each node: a crash is a power cut that loses what was not flushed
+        self.saved = {i: raft.Restored() for i in self.ids}  # what each node had when it stopped, to check that it reads it back
+        self.rate = {i: 1.0 + self.rng.uniform(-drift, drift) for i in self.ids}
+        self.nodes: Dict[str, Optional[nodemod.NodeCore]] = {i: None for i in self.ids}
+        self.boot: Dict[str, float] = {}
+        self.incarnation = {i: 0 for i in self.ids}
+        self.groups: Optional[List[set]] = None
+        self.violations: List[str] = []
+        self.views: Dict[str, object] = {}
+        self.replies: Dict[object, tuple] = {}  # req_id -> (time, node, outcome)
+        self.requests: Dict[object, tuple] = {}  # req_id -> (op_id, principal, digest)
+        self.next_req = 0
+        # What each node applied, to compare them.
+        self.applied_state: Dict[int, tuple] = {}  # index -> (outcome, digests) as first applied
+        self.effects: Dict[str, int] = {}  # op_id -> index where it took effect
+        self.outcome_at: Dict[int, tuple] = {}  # index -> (op_id, principal)
+        # As in the spike.
+        self.leader_of_term: Dict[int, str] = {}
+        self.seen_leader = set()
+        self.committed: Dict[int, object] = {}
+        self.commit_times: List[float] = []
+        self.commit_max: List[int] = []
+        self.commit_term: List[int] = []
+        self.max_commit = 0
+        self.frames_sent = 0
+        for i in self.ids:
+            self._start(i)
+
+    # ------------------------------------------------------------------ plumbing
+
+    def _schedule(self, delay, kind, *data):
+        self.counter += 1
+        heapq.heappush(self.queue, (self.t + delay, self.counter, kind, data))
+
+    def local(self, node_id):
+        return (self.t - self.boot[node_id]) * self.rate[node_id]
+
+    def _start(self, node_id, snapshot=None):
+        """Start a node from what its storage holds. With ``snapshot`` (the pair ``take_snapshot`` returns) its state starts
+        from that snapshot and the log entries up to its index are not applied again."""
+        self.incarnation[node_id] += 1
+        self.boot[node_id] = self.t
+        peers = tuple(i for i in self.ids if i != node_id)
+        config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, **self.node_options)
+        opened, error = Store.open(self.files[node_id])
+        if error is not None:
+            self._violate(f"recovery: {node_id} cannot start: {error}")
+            return
+        store, restored = opened
+        if restored != self.saved[node_id]:
+            self._violate(f"durability: {node_id} read back other term, vote or log than it had when it stopped")
+        state = None
+        if snapshot is not None:
+            applied, body = snapshot
+            state, error = ReplicatedState.from_snapshot(body)
+            assert error is None, error
+            restored = raft.Restored(restored.term, restored.voted_for, restored.log, applied)
+        core = nodemod.NodeCore(config, store, rand=lambda lo, hi: self.rng.randint(lo, hi), restored=restored, state=state)
+        self.nodes[node_id] = core
+        self._do(node_id, core.start(0.0))
+        self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
+        original = core.state.apply
+
+        def watched(index, term, command, nid=node_id, core=core, original=original):
+            outcome = original(index, term, command)
+            self._on_apply(nid, core, index, command, outcome)
+            return outcome
+
+        core.state.apply = watched
+
+    def is_up(self, node_id):
+        return self.nodes[node_id] is not None
+
+    def crash(self, node_id):
+        """A power cut: the node loses its memory and every write it did not flush."""
+        core = self.nodes[node_id]
+        if core is None:
+            return
+        self.saved[node_id] = raft.Restored(core.raft.term, core.raft.voted_for, tuple(core.raft.log))
+        self.nodes[node_id] = None
+        self.views.pop(node_id, None)
+        self.files[node_id].crash()
+
+    def log_of(self, node_id):
+        """The log of a node, or the one it had when it stopped."""
+        core = self.nodes[node_id]
+        return core.raft.log if core is not None else list(self.saved[node_id].log)
+
+    def restart(self, node_id, snapshot=None):
+        if not self.is_up(node_id):
+            self._start(node_id, snapshot)
+
+    def take_snapshot(self, node_id):
+        """``(applied index, snapshot body)`` of a running node: what the store would have written to disk."""
+        state = self.nodes[node_id].state
+        return state.last_applied, state.snapshot_body()
+
+    def connected(self, a, b):
+        return self.groups is None or any(a in g and b in g for g in self.groups)
+
+    def partition(self, groups):
+        self.groups = [set(g) for g in groups] if groups else None
+
+    def leaders(self):
+        return [i for i in self.ids if self.is_up(i) and self.nodes[i].raft.role == raft.LEADER]
+
+    def leader(self):
+        found = self.leaders()
+        if not found:
+            return None
+        return max(found, key=lambda i: self.nodes[i].raft.term)
+
+    # ------------------------------------------------------------------ doing what a node asks
+
+    def _do(self, node_id, actions):
+        for action in actions:
+            if isinstance(action, nodemod.Send):
+                self._send(node_id, action.dst, action.frame)
+            elif isinstance(action, nodemod.AdminReply):
+                self.replies.setdefault(action.req_id, []).append((self.t, node_id, action.outcome))
+                self._check_reply(node_id, action)
+            elif isinstance(action, nodemod.Publish):
+                self.views[node_id] = action.view
+            elif isinstance(action, nodemod.Stop):
+                self._violate(f"{node_id} stopped: {action.reason}")
+
+    def _send(self, src, dst, frame):
+        self.frames_sent += 1
+        if not self.connected(src, dst) or self.rng.random() < self.loss:
+            return
+        self._schedule(self.rng.uniform(*self.delay), "frame", dst, src, frame)
+        if self.rng.random() < self.dup:
+            self._schedule(self.rng.uniform(*self.delay), "frame", dst, src, frame)
+
+    def admin(self, node_id, op, op_id, principal="admin"):
+        """Send an administrative request to a node. Returns the request ID, or None if the node is down."""
+        if not self.is_up(node_id):
+            return None
+        self.next_req += 1
+        req_id = self.next_req
+        from p18.core import ops
+
+        self.requests[req_id] = (op_id, principal, ops.digest(op))
+        request = nodemod.AdminRequest(self.local(node_id), req_id, principal, op_id, op, int(self.t))
+        self._do(node_id, self.nodes[node_id].handle(request))
+        self._after_event(node_id)
+        return req_id
+
+    def read(self, node_id, what="status", zone=None):
+        """Read a node's status or zones now. Returns the data, or None if the node is down."""
+        if not self.is_up(node_id):
+            return None
+        request = nodemod.AdminRead(self.local(node_id), "read", "admin", what, zone)
+        for action in self.nodes[node_id].handle(request):
+            if isinstance(action, nodemod.ReadReply):
+                return action.data
+        return None
+
+    def outcomes(self, req_id):
+        return [outcome for _, _, outcome in self.replies.get(req_id, [])]
+
+    # ------------------------------------------------------------------ invariants
+
+    def _violate(self, text):
+        if len(self.violations) < 8:
+            self.violations.append(f"t={self.t:.0f} seed={self.seed}: {text}")
+
+    def _on_apply(self, node_id, core, index, command, outcome):
+        digests = tuple(core.state.digests())
+        seen = self.applied_state.get(index)
+        if seen is None:
+            self.applied_state[index] = (outcome, digests)
+        else:
+            if seen[1] != digests:
+                self._violate(f"state machine safety: {node_id} has other zones than the first node that applied index {index}")
+            if seen[0] != outcome:
+                self._violate(f"state machine safety: index {index} had outcome {seen[0]} and on {node_id} {outcome}")
+        if command.kind == OP:
+            self.outcome_at.setdefault(index, (command.op_id, command.principal))
+            # An ID may be executed once. A second entry with the same ID must come back as the recorded outcome
+            # (``duplicate``) or as ``id_reused``; if it ran again, the deduplication failed.
+            if outcome is not None and not outcome.duplicate and outcome.code not in ("id_reused", "malformed"):
+                previous = self.effects.setdefault(command.op_id, index)
+                if previous != index:
+                    self._violate(f"exactly once: operation {command.op_id} was executed at indexes {previous} and {index}")
+
+    def _check_reply(self, node_id, action):
+        outcome = action.outcome
+        request = self.requests.get(action.req_id)
+        if outcome.status in ("accepted", "rejected") and outcome.index is not None and request is not None:
+            who = self.outcome_at.get(outcome.index)
+            if who is not None and who != (request[0], request[1]):
+                self._violate(f"honest answers: request {action.req_id} ({request[0]}) was answered with index {outcome.index}, which is {who}")
+
+    def _after_event(self, node_id):
+        core = self.nodes[node_id]
+        if core is None:
+            return
+        r = core.raft
+        if r.role == raft.LEADER:
+            owner = self.leader_of_term.setdefault(r.term, node_id)
+            if owner != node_id:
+                self._violate(f"election safety: {owner} and {node_id} are both leaders of term {r.term}")
+            key = (node_id, r.term, self.incarnation[node_id])
+            if key not in self.seen_leader:
+                self.seen_leader.add(key)
+                for index, entry in self.committed.items():
+                    if index > len(r.log) or r.log[index - 1] != entry:
+                        self._violate(f"leader completeness: {node_id} leader of term {r.term} lacks committed entry {index}")
+                        break
+        self._scan_commits()
+        view = self.views.get(node_id)
+        if view is not None and regime(view, self.local(node_id)) is Regime.FRESH:
+            newest = self._newest_committing_term()
+            if r.term < newest:
+                self._violate(f"lease: {node_id} is fresh in term {r.term}, but a leader of term {newest} already committed")
+            needed = self._committed_before(self.t - self.lease_slack_ms)
+            if r.last_applied < needed:
+                self._violate(f"lease: {node_id} is fresh at applied {r.last_applied}, but {needed} was committed more than {self.lease_slack_ms} ms ago")
+
+    def _scan_commits(self):
+        for node_id in self.leaders():
+            r = self.nodes[node_id].raft
+            if r.commit_index <= self.max_commit:
+                continue
+            for index in range(self.max_commit + 1, r.commit_index + 1):
+                entry = r.log[index - 1]
+                if self.committed.get(index, entry) != entry:
+                    self._violate(f"committed entry {index} changed")
+                self.committed[index] = entry
+            self.max_commit = r.commit_index
+            self.commit_times.append(self.t)
+            self.commit_max.append(self.max_commit)
+            self.commit_term.append(max(r.term, self.commit_term[-1] if self.commit_term else 0))
+
+    def _committed_before(self, when):
+        position = bisect.bisect_right(self.commit_times, when)
+        return self.commit_max[position - 1] if position else 0
+
+    def _newest_committing_term(self):
+        position = bisect.bisect_left(self.commit_times, self.t)
+        return self.commit_term[position - 1] if position else 0
+
+    def check_logs(self):
+        """Log matching: the same term at an index means the same log up to that index."""
+        for a in self.ids:
+            for b in self.ids:
+                if a >= b:
+                    continue
+                log_a, log_b = self.log_of(a), self.log_of(b)
+                for i in range(min(len(log_a), len(log_b)), 0, -1):
+                    if log_a[i - 1].term == log_b[i - 1].term:
+                        if log_a[:i] != log_b[:i]:
+                            self._violate(f"log matching: {a} and {b} differ before index {i}")
+                        break
+
+    # ------------------------------------------------------------------ the loop
+
+    def run_for(self, duration, hook=None):
+        end = self.t + duration
+        next_check = self.t
+        while self.queue and self.queue[0][0] <= end:
+            when, _, kind, data = heapq.heappop(self.queue)
+            self.t = when
+            if kind == "tick":
+                node_id, incarnation = data
+                core = self.nodes[node_id]
+                if core is not None and self.incarnation[node_id] == incarnation:
+                    self._do(node_id, core.handle(nodemod.Tick(self.local(node_id))))
+                    self._schedule(TICK_MS, "tick", node_id, incarnation)
+                    self._after_event(node_id)
+            elif kind == "frame":
+                dst, src, frame = data
+                core = self.nodes[dst]
+                if core is not None:
+                    self._do(dst, core.handle(nodemod.Frame(self.local(dst), frame)))
+                    self._after_event(dst)
+            elif kind == "call":
+                data[0]()
+            if self.t >= next_check:
+                self.check_logs()
+                next_check = self.t + 100
+            if hook is not None:
+                hook()
+        self.t = end
+
+    def at(self, delay, fn):
+        self._schedule(delay, "call", fn)
+
+    def run_until(self, condition, limit_ms, step_ms=50):
+        """Run until ``condition()`` is true or ``limit_ms`` have passed. Returns whether it became true."""
+        waited = 0.0
+        while waited < limit_ms:
+            if condition():
+                return True
+            self.run_for(step_ms)
+            waited += step_ms
+        return condition()
+
+
+# ---------------------------------------------------------------------- scenario
+
+
+class Result:
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def __repr__(self):
+        return "Result(%s)" % ", ".join("%s=%r" % kv for kv in self.__dict__.items())
+
+
+class _Clients:
+    """Administrators that retry: each request has one ID and is sent again, to the leader if a node names one,
+    until it gets a final answer or runs out of attempts."""
+
+    def __init__(self, sim, rng, zones):
+        from p18.core import ops
+        from p18.core.codec import A, SOA, TXT, TYPE_A, TYPE_TXT
+        from p18.core.names import parse_name
+
+        self.sim, self.rng, self.ops = sim, rng, ops
+        self.A, self.SOA, self.TXT, self.TYPE_A, self.TYPE_TXT, self.parse = A, SOA, TXT, TYPE_A, TYPE_TXT, parse_name
+        self.zones = [parse_name(z)[0] for z in zones]
+        self.pending: Dict[str, dict] = {}
+        self.final: Dict[str, str] = {}
+        self.issued = 0
+
+    def _op(self):
+        r, ops_ = self.rng, self.ops
+        zone = r.choice(self.zones)
+        name = self.parse("h%d.%s" % (r.randrange(6), zone.to_text()))[0]
+        roll = r.random()
+        if roll < 0.1:
+            soa = self.SOA(self.parse("ns1." + zone.to_text())[0], self.parse("admin." + zone.to_text())[0], r.randrange(100), 3600, 600, 86400, 120)
+            return ops_.make_create_zone(zone, soa, 300, [self.parse("ns1." + zone.to_text())[0]], 300)[0]
+        if roll < 0.14:
+            return ops_.make_delete_zone(zone)[0]
+        if roll < 0.3:
+            items = [ops_.make_put(name, self.TYPE_A, 60, [self.A(bytes([10, 0, r.randrange(3), r.randrange(3)]))])[0] for _ in range(r.randrange(1, 4))]
+            items = [i for i in items if i is not None]
+            return ops_.make_batch(zone, items)[0]
+        if roll < 0.4:
+            return ops_.make_delete_rrset(zone, ops_.make_delete(name, self.TYPE_A)[0])[0]
+        put = ops_.make_put(name, r.choice([self.TYPE_A, self.TYPE_TXT]), r.choice([30, 60]), [self.A(bytes([10, 0, 0, r.randrange(4)])) if r.random() < 0.7 else self.TXT((b"t",))])[0]
+        if put is None or (put.rtype == self.TYPE_A and any(not isinstance(v, self.A) for v in put.rdata)) or (put.rtype == self.TYPE_TXT and any(not isinstance(v, self.TXT) for v in put.rdata)):
+            put = ops_.make_put(name, self.TYPE_A, 60, [self.A(bytes([10, 9, 9, 9]))])[0]
+        return ops_.make_put_rrset(zone, put, if_version=None if r.random() < 0.8 else r.randrange(1, 40))[0]
+
+    def new(self):
+        self.issued += 1
+        op_id = "req-%d" % self.issued
+        op = self._op()
+        if op is None:
+            return
+        self.pending[op_id] = {"op": op, "tries": 0, "req": None, "sent": None, "target": None}
+        self._send(op_id, self.rng.choice(self.sim.ids))
+
+    def _send(self, op_id, target):
+        entry = self.pending[op_id]
+        entry["tries"] += 1
+        entry["target"] = target
+        entry["req"] = self.sim.admin(target, entry["op"], op_id)
+        entry["sent"] = self.sim.t
+
+    def step(self):
+        for op_id, entry in list(self.pending.items()):
+            replies = self.sim.outcomes(entry["req"]) if entry["req"] is not None else []
+            reply = replies[-1] if replies else None
+            if reply is not None and reply.status in ("accepted", "rejected"):
+                self.final[op_id] = reply.status + ":" + reply.code
+                del self.pending[op_id]
+                continue
+            waited = self.sim.t - entry["sent"]
+            lost = waited > (400 if entry["req"] is None else 2500)  # a node that is down answers nothing
+            if reply is not None or lost:
+                if entry["tries"] >= 30:
+                    self.final[op_id] = "gave_up"
+                    del self.pending[op_id]
+                    continue
+                if reply is not None and reply.status == "refused" and reply.code == "not_leader" and reply.leader:
+                    target = reply.leader
+                elif reply is not None and reply.code == "id_reused":
+                    self.final[op_id] = "id_reused"
+                    del self.pending[op_id]
+                    continue
+                else:
+                    target = self.sim.leader() or self.rng.choice(self.sim.ids)
+                self._send(op_id, target)
+
+
+def run_chaos(seed, n=3, chaos_ms=30000, heal_ms=20000, config=raft.Config(), drift=0.01, loss_choices=(0.0, 0.05, 0.2, 0.4), delay=(1, 30),
+              lease_slack_ms=500, key=None):
+    """Random faults and retrying clients for ``chaos_ms``, then no faults. Checks safety all the time, and at the end that the group
+    is whole again: a leader, every node fresh, the same zones everywhere."""
+    sim = NodeSim(n, seed, config, loss=0.0, dup=0.05, delay=delay, drift=drift, lease_slack_ms=lease_slack_ms, key=key, admin_timeout_ms=2000)
+    rng = sim.rng
+    clients = _Clients(sim, rng, ["alpha.test.", "beta.test."])
+
+    def chaos():
+        action = rng.random()
+        if action < 0.25:
+            ids = sim.ids[:]
+            rng.shuffle(ids)
+            cut = rng.randint(1, n - 1)
+            sim.partition([ids[:cut], ids[cut:]])
+        elif action < 0.40:
+            leaders = sim.leaders()
+            if leaders:
+                alone = rng.choice(leaders)
+                sim.partition([[alone], [i for i in sim.ids if i != alone]])
+        elif action < 0.60:
+            sim.partition(None)
+        elif action < 0.85:
+            up = [i for i in sim.ids if sim.is_up(i)]
+            if up:
+                victim = rng.choice(up)
+                sim.crash(victim)
+                sim.at(rng.uniform(300, 6000), lambda v=victim: sim.restart(v))
+        else:
+            sim.loss = rng.choice(loss_choices)
+        sim.at(rng.uniform(200, 2000), chaos)
+
+    def writer():
+        if len(clients.pending) < 6:
+            clients.new()
+        sim.at(rng.uniform(40, 250), writer)
+
+    def retry():
+        clients.step()
+        sim.at(100, retry)
+
+    sim.at(500, chaos)
+    sim.at(100, writer)
+    sim.at(150, retry)
+    sim.run_for(chaos_ms)
+
+    # Stop the faults and the new requests; keep retrying what is pending.
+    stop = sim.t
+    sim.queue = [e for e in sim.queue if e[2] in ("tick", "msg", "frame") or (e[2] == "call" and getattr(e[3][0], "__name__", "") == "retry")]
+    heapq.heapify(sim.queue)
+    sim.partition(None)
+    sim.loss = 0.0
+    sim.dup = 0.0
+    for i in sim.ids:
+        sim.restart(i)
+    sim.at(100, retry)
+
+    def whole():
+        return (sim.leader() is not None and not clients.pending
+                and all(sim.nodes[i].raft.is_fresh(sim.local(i)) for i in sim.ids)
+                and len({sim.nodes[i].raft.last_applied for i in sim.ids}) == 1)
+
+    settled = sim.run_until(whole, heal_ms, step_ms=100)
+    sim.check_logs()
+    same = len({tuple(sim.nodes[i].state.digests()) for i in sim.ids}) == 1
+    if settled and not same:
+        sim._violate("after healing the nodes hold different zones")
+    return Result(
+        seed=seed, violations=sim.violations, elections=len(sim.leader_of_term), committed=sim.max_commit, issued=clients.issued,
+        final=dict(clients.final), live=settled and same, recovery_ms=(sim.t - stop) if settled else None, frames=sim.frames_sent,
+    )

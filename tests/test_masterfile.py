@@ -2,6 +2,7 @@ import unittest
 
 from p18.core.codec import A, AAAA, MX, SOA, TXT, NameData
 from p18.core.codec import TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_SOA, TYPE_TXT
+from p18.core import masterfile
 from p18.core.masterfile import format_zone, load_zone
 from p18.core.names import parse_name
 
@@ -221,6 +222,59 @@ class RejectTest(unittest.TestCase):
         zone, error = load_zone(HEAD + "x PTR y\n")
         self.assertIsNone(zone)
         self.assertIsNotNone(error)
+
+
+class TextFormHelpersTest(unittest.TestCase):
+    """The pieces the administrative interface uses to read and write one name or one value as text."""
+
+    ORIGIN = n("example.com.")
+
+    def rdata(self, rtype, text):
+        value, error = masterfile.parse_rdata_text(rtype, text, self.ORIGIN)
+        self.assertIsNone(error, text)
+        return value
+
+    def test_types_by_mnemonic_in_any_case(self):
+        self.assertEqual([masterfile.type_number(m) for m in ("A", "aaaa", "Ns", "CNAME", "soa", "MX", "txt")], [1, 28, 2, 5, 6, 15, 16])
+        self.assertEqual([masterfile.type_name(t) for t in (1, 28, 2, 5, 6, 15, 16)], ["A", "AAAA", "NS", "CNAME", "SOA", "MX", "TXT"])
+        for bad in ("PTR", "", "ANY", 5, None):
+            self.assertIsNone(masterfile.type_number(bad))
+        self.assertIsNone(masterfile.type_name(12))
+
+    def test_times(self):
+        self.assertEqual([masterfile.parse_time(v) for v in (0, 300, "300", "1h", "1h30m", "1w")], [0, 300, 300, 3600, 5400, 604800])
+        for bad in (-1, True, False, 1.5, "soon", "", None, [], "1x"):
+            self.assertIsNone(masterfile.parse_time(bad), bad)
+
+    def test_names_relative_to_the_origin(self):
+        for text, expected in (("www", "www.example.com."), ("@", "example.com."), ("a.b.org.", "a.b.org."), (".", "."), ("a\\.b", "a\\.b.example.com.")):
+            name, error = masterfile.parse_name_text(text, self.ORIGIN)
+            self.assertIsNone(error, text)
+            self.assertEqual(name.to_text(), expected)
+        for bad in ("a..b", "", 5, None):
+            self.assertIsNotNone(masterfile.parse_name_text(bad, self.ORIGIN)[1], bad)
+        self.assertIsNotNone(masterfile.parse_name_text("www", None)[1])  # a relative name needs an origin
+
+    def test_rdata_as_text_round_trips_with_format_rdata(self):
+        cases = {1: ["192.0.2.1"], 28: ["2001:db8::1", "::1"], 2: ["ns1.example.com."], 5: ["www.example.com."], 15: ["10 mail.example.com."],
+                 16: ['"hello"', '"a b" "c;d" "e\\"f"'], 6: ["ns1.example.com. h.example.com. 1 3600 600 86400 120"]}
+        for rtype, texts in cases.items():
+            for text in texts:
+                with self.subTest(rtype=rtype, text=text):
+                    value = self.rdata(rtype, text)
+                    again = masterfile.format_rdata(rtype, value)
+                    self.assertEqual(self.rdata(rtype, again), value)
+
+    def test_relative_names_inside_rdata_use_the_origin(self):
+        self.assertEqual(masterfile.format_rdata(15, self.rdata(15, "10 mail")), "10 mail.example.com.")
+        self.assertEqual(masterfile.format_rdata(2, self.rdata(2, "ns1")), "ns1.example.com.")
+
+    def test_rdata_that_is_not_one_value_is_refused(self):
+        for rtype, bad in ((1, "10.0.0"), (1, "10.0.0.1 10.0.0.2"), (1, ""), (1, "10.0.0.1\n10.0.0.2"), (15, "x mail"), (16, ""), (28, "fe80::1%eth0"), (6, "ns1 h 1"), (1, 5)):
+            with self.subTest(rtype=rtype, text=bad):
+                value, error = masterfile.parse_rdata_text(rtype, bad, self.ORIGIN)
+                self.assertIsNone(value)
+                self.assertTrue(error)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,11 @@ class Command:
 NOOP_COMMAND = Command(NOOP)
 
 
+def valid_op_id(text) -> bool:
+    """An operation ID is 1 to 64 characters from ``A-Z a-z 0-9 - _`` (DS-03 4.1)."""
+    return isinstance(text, str) and _ID.fullmatch(text) is not None
+
+
 @dataclass(frozen=True, slots=True)
 class Outcome:
     """The result of applying one operation entry."""
@@ -239,6 +244,7 @@ class ReplicatedState:
         self._hashes: dict[Name, tuple[Zone, str]] = {}
         self.clock_hi = 0
         self.last_applied = 0
+        self.generation = 0  # grows every time the zones change, so a caller can tell cheaply
 
     def zones(self) -> Mapping[Name, Zone]:
         """A read-only snapshot of the zones. It never changes afterwards: a later change builds a new mapping."""
@@ -340,6 +346,7 @@ class ReplicatedState:
         copy = dict(self._zones)
         change(copy)
         self._zones = copy
+        self.generation += 1
 
     # --- snapshots -----------------------------------------------------------------------------
 
