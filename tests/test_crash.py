@@ -5,6 +5,10 @@ is killed with SIGKILL in three ways: at random moments, which mostly land insid
 fsync; just before each of its file writes in turn, which covers the short gaps between
 two writes; and inside `FsFileStore.replace`, before the rename.
 
+A kill -9 loses nothing the kernel already has, so it cannot show a missing flush. The
+power cut sweep makes the same calls on a `MemFileStore` and cuts the power just before
+each write, losing what was not flushed (crash_at of TS-01 SC-07).
+
 Set P18_KILLS to kill the writer more times at random, for example `P18_KILLS=200`.
 """
 import os
@@ -20,8 +24,12 @@ from dataclasses import dataclass, replace
 from typing import List, Optional, Tuple
 
 from p18.adapters.storage_fs import FsFileStore
+from p18.adapters.storage_mem import MemFileStore
 from p18.core.raft import Entry
-from p18.core.store import Meta, Snapshot, recover
+from p18.core.store import HEADER_SIZE, Meta, Snapshot, recover
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from crash_writer import StopAt, run  # noqa: E402  (a helper next to this file)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "src")
@@ -29,9 +37,10 @@ WRITER = os.path.join(HERE, "crash_writer.py")
 META = Meta("n1", "g1")  # the same as in the writer
 KILLS = int(os.environ.get("P18_KILLS", "10"))
 
-# The run the sweep kills at each write: 20 calls of seed 1, with segments of about four
-# entries. It has every kind of call and a cut that removes six segments.
-SWEEP_SEED, SWEEP_CALLS, SWEEP_SEGMENT_SIZE = 1, 20, 128
+# The run the sweeps stop at each write: 20 calls of seed 35, with segments of about four
+# entries. It has every kind of call, a cut that removes three segments and two cuts that
+# add no entry, in 54 file writes.
+SWEEP_SEED, SWEEP_CALLS, SWEEP_SEGMENT_SIZE = 35, 20, 128
 
 
 @dataclass(frozen=True)
@@ -195,6 +204,65 @@ class KillSweepTest(unittest.TestCase):
             again = state_of(self.recover(directory))
             self.assertEqual(again, replace(found, term=found.term + 1, vote=None, log=found.log + (entry,)),
                              "after the kill before write %d" % kill_at)
+
+
+class PowerCut(Exception):
+    """The power went off: nothing runs after this point."""
+
+
+def cut_the_power() -> None:
+    raise PowerCut()
+
+
+# How many of the bytes appended since the last flush a power cut keeps, in each file.
+# MemFileStore bounds the value by what was appended, so "everything" is any large number.
+KEEPS = (
+    ("nothing", None),
+    ("everything", lambda path, pending: pending),
+    ("one byte", lambda path, pending: 1),
+    ("a header but one byte", lambda path, pending: HEADER_SIZE - 1),
+    ("a header and one byte", lambda path, pending: HEADER_SIZE + 1),
+    ("half", lambda path, pending: pending // 2),
+    ("all but one byte", lambda path, pending: pending - 1),
+)
+
+
+class PowerCutSweepTest(unittest.TestCase):
+    """A power cut just before each file write of the sweep run, keeping none, some or all
+    of the bytes not yet flushed. Everything a call that returned wrote must stay."""
+
+    def recover(self, files):
+        recovered, error = recover(files, META, segment_size=SWEEP_SEGMENT_SIZE)
+        self.assertIsNone(error)
+        self.assertEqual([note for note in recovered.notes if note.startswith(("skipped", "ignored"))], [])
+        return recovered
+
+    def test_a_power_cut_before_each_write_keeps_every_call_that_returned(self):
+        counter = StopAt(MemFileStore(), 0, cut_the_power)
+        run(self.recover(counter), SWEEP_SEED, lambda line: None, SWEEP_CALLS)
+        for cut_at in range(1, counter.writes + 2):  # the last one: after every write
+            for name, keep in KEEPS:
+                disk = MemFileStore()
+                lines: List[str] = []
+                try:
+                    run(self.recover(StopAt(disk, cut_at, cut_the_power)), SWEEP_SEED, lines.append, SWEEP_CALLS)
+                except PowerCut:
+                    pass
+                disk.crash(keep=keep)
+                acknowledged, pending = replay(State(), lines)
+                recovered = self.recover(disk)
+                found = state_of(recovered)
+                allowed = outcomes(acknowledged, pending) if pending is not None else [acknowledged]
+                if found not in allowed:
+                    self.fail("power cut before write %d keeping %s, during %r: recovered %s; allowed: %s"
+                              % (cut_at, name, pending, found.summary(), "; ".join(s.summary() for s in allowed)))
+                # Write once more and read back: a repair that recovery left undone shows here.
+                entry = Entry(found.term + 1, b'{"c":0}')
+                recovered.store.save_hard_state(found.term + 1, None)
+                recovered.store.replace_log_suffix(len(found.log) + 1, [entry])
+                again = state_of(self.recover(disk))
+                self.assertEqual(again, replace(found, term=found.term + 1, vote=None, log=found.log + (entry,)),
+                                 "after the power cut before write %d keeping %s" % (cut_at, name))
 
 
 KILL_IN_REPLACE = """
