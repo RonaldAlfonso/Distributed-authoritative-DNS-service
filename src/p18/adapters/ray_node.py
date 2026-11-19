@@ -27,6 +27,7 @@ import time
 from p18.core import node as nodemod, ops, raft
 from p18.core.names import parse_name
 
+from .faults import Faults
 from .runtime import NodeRuntime
 from .storage_fs import FsFileStore
 from .storage_mem import MemFileStore
@@ -40,7 +41,7 @@ def actor_name(cluster: str, node_id: str) -> str:
 
 
 def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, raft_config: raft.Config | None = None, key: bytes | None = None,
-              data_dir: str | None = None, admin_port: int | None = None) -> dict:
+              data_dir: str | None = None, admin_port: int | None = None, faults: bool = False) -> dict:
     return {
         "cluster": cluster,
         "node_id": node_id,
@@ -51,6 +52,7 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
         "key": key.hex() if key else None,
         "data_dir": data_dir,
         "admin_port": admin_port,
+        "faults": faults,  # opt in to fault injection: the node then takes ``fault`` commands
     }
 
 
@@ -87,7 +89,8 @@ def make_actor_class(ray):
             # With a data directory the node keeps its term, vote and log in files, so a restart reads them back. Without
             # one the disk is in memory and a restart is blank.
             files = FsFileStore(os.path.join(spec["data_dir"], spec["node_id"])) if spec.get("data_dir") else MemFileStore()
-            self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi),
+            faults = Faults(lambda: time.monotonic() * 1000.0, seed=seed) if spec.get("faults") else None
+            self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi), faults=faults,
                                                 dns_host=spec["dns_host"], dns_port=spec["dns_port"],
                                                 admin_host=spec["dns_host"] if spec.get("admin_port") is not None else None, admin_port=spec.get("admin_port") or 0)
             self._runtime.start()
@@ -110,6 +113,9 @@ def make_actor_class(ray):
             if what == "zone" and data is not None:
                 return {"apex": data.apex.to_text(), "version": data.version, "records": data.record_count}
             return data
+
+        def fault(self, command: dict) -> dict:
+            return self._runtime.fault(command)
 
         def dns_address(self):
             return self._runtime.dns_address

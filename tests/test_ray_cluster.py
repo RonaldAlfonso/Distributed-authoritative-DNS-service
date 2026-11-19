@@ -70,13 +70,14 @@ class RayCase(unittest.TestCase):
     key = None
     durable = False  # True: the nodes keep their term, vote and log in files, so a restart reads them back
     admin_http = False  # True: every node also serves the administrative HTTP endpoint
+    faults = False  # True: every node takes fault commands (a test cluster for failure scenarios)
 
     @classmethod
     def setUpClass(cls):
         from p18.adapters.cluster import RayCluster
 
         cls.data_dir = tempfile.mkdtemp(prefix="p18-ray-") if cls.durable else None
-        cls.cluster = RayCluster(cls.size, raft_config=FAST, key=cls.key, data_dir=cls.data_dir, admin=cls.admin_http).start()
+        cls.cluster = RayCluster(cls.size, raft_config=FAST, key=cls.key, data_dir=cls.data_dir, admin=cls.admin_http, faults=cls.faults).start()
         cls.leader = cls.cluster.wait_for_leader(40)
         assert cls.leader is not None, "no leader"
         assert cls.cluster.wait_until(cls.cluster.all_fresh, 20), "nodes did not become fresh"
@@ -94,6 +95,11 @@ class RayCase(unittest.TestCase):
 
 
 class HealthyClusterTest(RayCase):
+    def test_a_node_not_started_for_fault_injection_refuses_fault_commands(self):
+        answer = self.cluster.fault(self.cluster.ids[0], {"do": "pause"})
+        self.assertFalse(answer["ok"])
+        self.assertIn("fault injection", answer["error"])
+
     def test_a_change_made_on_the_leader_is_answered_by_dig_on_every_node(self):
         c = self.cluster
         self.assertEqual(c.admin(self.leader, create(), "zone-1").code, "applied")
@@ -231,6 +237,67 @@ class AdminApiTest(RayCase):
         self.assertEqual({r["name"]: r["rdata"] for r in zone["records"] if r["type"] == "A"}, {"www.example.com.": ["192.0.2.7"]})
         status, state = http(c.admin_port(follower), "GET", "/v1/ops/r1")
         self.assertEqual((status, state["status"]), (200, "accepted"))
+
+
+class FaultInjectionTest(RayCase):
+    """The faults of docs/testing/test-plan.md section 7, sent to real actors with ``fault``."""
+
+    faults = True
+
+    def setUp(self):
+        c = self.cluster
+        self.leader = c.wait_for_leader(20)
+        self.assertEqual(c.admin(self.leader, create(), "z-%d" % time.monotonic_ns()).status in ("accepted", "rejected"), True)
+
+    def tearDown(self):
+        c = self.cluster
+        for node_id in c.ids:
+            c.fault(node_id, {"do": "reset"})
+        self.assertTrue(c.wait_until(lambda: c.all_fresh() and c.leader() is not None, 30), "the group did not recover after the test")
+
+    def test_a_command_that_makes_no_sense_is_answered_with_an_error(self):
+        answer = self.cluster.fault(self.cluster.ids[0], {"do": "explode"})
+        self.assertFalse(answer["ok"])
+        self.assertIn("error", answer)
+
+    def test_a_partition_of_blocks_isolates_the_old_leader_and_heals(self):
+        c = self.cluster
+        old = c.wait_for_leader(20)
+        rest = [i for i in c.ids if i != old]
+        c.partition([[old], rest])
+        self.assertTrue(c.wait_until(lambda: c.leader() in rest and c.all_fresh(rest), 20), "the majority did not elect a leader")
+        self.assertTrue(c.wait_until(lambda: c.status(old)["regime"] != "fresh", 5))
+        self.assertTrue(c.wait_until(lambda: c.status(old)["role"] != "leader", 5), "the cut-off leader did not step down")
+        c.heal()
+        self.assertTrue(c.wait_until(lambda: c.all_fresh() and self.same_zones(), 20))
+
+    def test_a_paused_node_is_silent_and_catches_up_when_it_resumes(self):
+        c = self.cluster
+        leader = c.wait_for_leader(20)
+        follower = next(i for i in c.ids if i != leader)
+        self.assertTrue(c.fault(follower, {"do": "pause"})["ok"])
+        self.assertIn("no servers could be reached", dig(c.dns_port(follower), "www.example.com"))  # no answer at all, not even SERVFAIL
+        self.assertEqual(c.admin(leader, put("www.example.com.", 9), "pw-%d" % time.monotonic_ns()).code, "applied")
+        self.assertTrue(c.fault(follower, {"do": "resume"})["ok"])
+        self.assertTrue(c.wait_until(lambda: dig(c.dns_port(follower), "www.example.com") == "10.0.0.9", 15))
+
+
+class CorruptedRecordTest(RayCase):
+    """Apart from the other fault tests: a corrupted record is not repaired by ``reset``, so this group is not reused."""
+
+    faults = True
+
+    def test_a_corrupted_record_is_found_and_answered_with_servfail_by_dig(self):
+        c = self.cluster
+        leader = c.wait_for_leader(20)
+        self.assertIn(c.admin(leader, create(), "z-corrupt").status, ("accepted", "rejected"))
+        self.assertEqual(c.admin(leader, put("www.example.com.", 5), "cw-%d" % time.monotonic_ns()).code, "applied")
+        victim = next(i for i in c.ids if i != leader)
+        self.assertTrue(c.wait_until(lambda: dig(c.dns_port(victim), "www.example.com") == "10.0.0.5", 10))
+        self.assertTrue(c.fault(victim, {"do": "corrupt", "zone": "example.com.", "name": "www.example.com.", "value": "10.9.9.9"})["ok"])
+        self.assertTrue(c.wait_until(lambda: c.status(victim)["divergent"] == ["example.com."], 10), "the node did not find the divergence")
+        self.assertEqual(dig(c.dns_port(victim), "www.example.com"), "")  # SERVFAIL has no answer line
+        self.assertEqual(dig(c.dns_port(leader), "www.example.com"), "10.0.0.5")
 
 
 class AuthenticatedClusterTest(RayCase):

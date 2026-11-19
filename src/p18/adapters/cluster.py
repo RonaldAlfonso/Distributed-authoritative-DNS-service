@@ -44,7 +44,7 @@ def free_ports(count: int, host: str = "127.0.0.1") -> list:
 class RayCluster:
     def __init__(self, size: int = 3, cluster: str = "p18", raft_config: raft.Config | None = None, key: bytes | None = None,
                  dns_host: str = "127.0.0.1", dns_ports=None, num_cpus: int = 8, data_dir: str | None = None,
-                 admin: bool = False) -> None:
+                 admin: bool = False, faults: bool = False) -> None:
         import ray
 
         self.ray = ray
@@ -54,6 +54,7 @@ class RayCluster:
         self.dns_host = dns_host
         self.ports = list(dns_ports) if dns_ports else free_ports(size, dns_host)
         self.admin_ports = free_ports(size, dns_host) if admin else [None] * size  # an HTTP port per node, when asked for
+        self.faults = faults  # nodes take ``fault`` commands (docs/testing/test-plan.md section 7)
         self.actors: dict = {}
         self._started = False
 
@@ -67,7 +68,7 @@ class RayCluster:
         actor_class = make_actor_class(ray)
         for node_id, port in zip(self.ids, self.ports):
             peers = [i for i in self.ids if i != node_id]
-            spec = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key, self.data_dir, self.admin_ports[self.ids.index(node_id)])
+            spec = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key, self.data_dir, self.admin_ports[self.ids.index(node_id)], self.faults)
             self.actors[node_id] = actor_class.options(name=actor_name(self.cluster, node_id), namespace=NAMESPACE).remote(spec)
         ray.get([a.ping.remote() for a in self.actors.values()], timeout=timeout)
         self._started = True
@@ -126,3 +127,22 @@ class RayCluster:
 
     def stats(self, node_id: str):
         return self.ray.get(self.actors[node_id].stats.remote(), timeout=5)
+
+    # --- faults ------------------------------------------------------------------------------
+
+    def fault(self, node_id: str, command: dict, timeout: float = 10.0) -> dict:
+        """Send a fault command to one node; ``{"ok": False, ...}`` if it could not be applied. See ``faults``."""
+        try:
+            return self.ray.get(self.actors[node_id].fault.remote(command), timeout=timeout)
+        except Exception as failure:  # the actor is down: the command did not reach it
+            return {"ok": False, "error": "%s: %s" % (type(failure).__name__, failure)}
+
+    def partition(self, groups) -> None:
+        """Nodes in different groups cannot talk: each node blocks the nodes outside its own group."""
+        for group in groups:
+            for node_id in group:
+                self.fault(node_id, {"do": "block", "peers": [i for i in self.ids if i not in group]})
+
+    def heal(self) -> None:
+        for node_id in self.ids:
+            self.fault(node_id, {"do": "heal"})
