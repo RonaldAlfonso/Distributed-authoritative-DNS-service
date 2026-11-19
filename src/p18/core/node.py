@@ -97,8 +97,9 @@ class AdminRead:
     now_ms: float
     req_id: object
     principal: str
-    what: str  # "status", "zones" or "zone"
+    what: str  # "status", "zones", "zone" or "op"
     zone: Name | None = None
+    op_id: str | None = None  # for "op": the ID to look up in the deduplication table
 
 
 # --- actions -------------------------------------------------------------------------------------
@@ -291,6 +292,10 @@ class NodeCore:
             data = self.state.digests()
         elif request.what == "zone":
             data = self.state.zones().get(request.zone)
+        elif request.what == "op":
+            record = self.state.lookup(request.op_id) if isinstance(request.op_id, str) else None
+            data = None if record is None else {"principal": record.principal, "accepted": record.accepted, "code": record.code,
+                                                "version": record.version, "index": record.index, "at": record.at}
         else:
             view = self._view
             data = {

@@ -1,0 +1,255 @@
+import json
+import os
+import random
+import socket
+import sys
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+from p18.adapters import admin_http
+from p18.adapters.admin_http import AdminHttp
+from p18.adapters.localnet import LocalNet
+from p18.adapters.runtime import NodeRuntime
+from p18.adapters.storage_mem import MemFileStore
+from p18.core import node as nodemod, raft
+from p18.core.codec import A, TYPE_A
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_runtime import FAST, Cluster, wait_for  # noqa: E402
+
+CREATE = {"kind": "create_zone", "zone": "example.com.", "ttl": 300, "ns": ["ns1"],
+          "soa": {"mname": "ns1", "rname": "hostmaster", "refresh": "1h", "retry": "10m", "expire": "1d", "minimum": 120}}
+
+
+def put(name, address, **extra):
+    return {"kind": "put_rrset", "zone": "example.com.", "name": name, "type": "A", "ttl": 60, "rdata": [address], **extra}
+
+
+def call(runtime, method, path, body=None, raw=None):
+    """One HTTP request to the administrative endpoint of a runtime. Returns (status, decoded JSON)."""
+    host, port = runtime.admin_address
+    data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+    request = urllib.request.Request("http://%s:%d%s" % (host, port, path), data=data, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def post(runtime, op_id, op):
+    return call(runtime, "POST", "/v1/ops", {"id": op_id, "op": op})
+
+
+class HttpCase(unittest.TestCase):
+    def setUp(self):
+        self.cluster = Cluster(3, admin_host="127.0.0.1").start()
+        self.addCleanup(self.cluster.stop)
+        self.assertTrue(wait_for(lambda: self.cluster.leader() and self.cluster.fresh()), "no stable leader")
+        self.leader = self.cluster.runtimes[self.cluster.leader()]
+        self.followers = [r for i, r in self.cluster.runtimes.items() if i != self.cluster.leader()]
+
+
+class WritesTest(HttpCase):
+    def test_a_zone_is_created_and_a_record_is_added_and_dns_answers_it_on_every_node(self):
+        status, body = post(self.leader, "create-1", CREATE)
+        self.assertEqual((status, body["status"], body["code"]), (200, "accepted", "applied"))
+        status, body = post(self.leader, "www-1", put("www", "192.0.2.7"))
+        self.assertEqual((status, body["code"], body["version"]), (200, "applied", body["index"]))
+        for node_id in self.cluster.ids:
+            self.assertTrue(wait_for(lambda: self.cluster.dig(node_id, "www.example.com.").header.rcode == 0), node_id)
+            self.assertEqual(self.cluster.dig(node_id, "www.example.com.").answers[0].rdata, A(bytes([192, 0, 2, 7])))
+
+    def test_a_follower_answers_421_and_names_the_leader(self):
+        status, body = post(self.followers[0], "x-1", CREATE)
+        self.assertEqual((status, body["status"], body["code"], body["leader"]), (421, "refused", "not_leader", self.cluster.leader()))
+
+    def test_a_retry_is_200_and_marked_as_a_duplicate_and_changes_nothing(self):
+        post(self.leader, "create-1", CREATE)
+        first = post(self.leader, "www-1", put("www", "192.0.2.7"))[1]
+        status, again = post(self.leader, "www-1", put("www", "192.0.2.7"))
+        self.assertEqual((status, again["duplicate"], again["index"]), (200, True, first["index"]))
+        self.assertEqual(call(self.leader, "GET", "/v1/status")[1]["last_applied"], first["index"])
+
+    def test_the_same_id_with_other_content_is_409_id_reused(self):
+        post(self.leader, "create-1", CREATE)
+        post(self.leader, "www-1", put("www", "192.0.2.7"))
+        status, body = post(self.leader, "www-1", put("www", "192.0.2.8"))
+        self.assertEqual((status, body["code"]), (409, "id_reused"))
+
+    def test_an_operation_that_breaks_a_rule_is_409_with_the_code(self):
+        post(self.leader, "create-1", CREATE)
+        post(self.leader, "www-1", put("www", "192.0.2.7"))
+        status, body = post(self.leader, "bad-1", {"kind": "put_rrset", "zone": "example.com.", "name": "www", "type": "CNAME", "ttl": 60, "rdata": ["x"]})
+        self.assertEqual((status, body["status"], body["code"]), (409, "rejected", "cname_conflict"))
+        status, body = post(self.leader, "bad-2", {"kind": "batch", "zone": "example.com.", "items": [
+            {"kind": "put_rrset", "name": "ok", "type": "A", "ttl": 60, "rdata": ["10.0.0.1"]}, {"kind": "put_rrset", "name": "*", "type": "A", "ttl": 60, "rdata": ["10.0.0.2"]}]})
+        self.assertEqual((status, body["code"]), (409, "wildcard_name"))
+        self.assertIn("item 1", body["detail"])
+
+    def test_if_version_is_honored(self):
+        post(self.leader, "create-1", CREATE)
+        version = post(self.leader, "www-1", put("www", "192.0.2.7"))[1]["version"]
+        status, body = post(self.leader, "www-2", put("www", "192.0.2.8", if_version=version - 1))
+        self.assertEqual((status, body["code"]), (409, "version_mismatch"))
+        status, body = post(self.leader, "www-3", put("www", "192.0.2.8", if_version=version))
+        self.assertEqual((status, body["code"]), (200, "applied"))
+
+
+class ReadsTest(HttpCase):
+    def setUp(self):
+        super().setUp()
+        post(self.leader, "create-1", CREATE)
+        post(self.leader, "www-1", put("www", "192.0.2.7"))
+        self.assertTrue(wait_for(lambda: all(r._core.raft.last_applied >= 3 for r in self.cluster.runtimes.values())))
+
+    def test_the_state_of_an_operation_from_any_node(self):
+        for runtime in self.cluster.runtimes.values():
+            status, body = call(runtime, "GET", "/v1/ops/www-1")
+            self.assertEqual((status, body["status"], body["code"]), (200, "accepted", "applied"))
+        status, body = call(self.leader, "GET", "/v1/ops/nobody")
+        self.assertEqual((status, body["status"]), (404, "not_found"))
+
+    def test_the_list_of_zones_and_the_content_of_one(self):
+        status, body = call(self.followers[0], "GET", "/v1/zones")
+        self.assertEqual((status, body["regime"], [z["zone"] for z in body["zones"]]), (200, "fresh", ["example.com."]))
+        status, zone = call(self.followers[0], "GET", "/v1/zones/example.com.")
+        self.assertEqual((status, zone["zone"], zone["regime"]), (200, "example.com.", "fresh"))
+        records = {(r["name"], r["type"]): r["rdata"] for r in zone["records"]}
+        self.assertEqual(records[("www.example.com.", "A")], ["192.0.2.7"])
+        self.assertEqual(records[("example.com.", "NS")], ["ns1.example.com."])
+        self.assertEqual(zone["version"], body["zones"][0]["version"])
+        status, missing = call(self.leader, "GET", "/v1/zones/other.test.")
+        self.assertEqual((status, missing["status"]), (404, "not_found"))
+
+    def test_the_status_of_a_node(self):
+        status, body = call(self.leader, "GET", "/v1/status")
+        self.assertEqual((status, body["role"], body["regime"], body["divergent"], body["starting"]), (200, "leader", "fresh", [], False))
+        self.assertGreaterEqual(body["last_applied"], 3)
+        self.assertEqual(body["zones"][0][0], "example.com.")
+
+    def test_a_node_that_is_cut_off_still_answers_reads_with_its_regime(self):
+        victim = next(i for i in self.cluster.ids if i != self.cluster.leader())
+        self.cluster.net.isolate(victim)
+        runtime = self.cluster.runtimes[victim]
+        self.assertTrue(wait_for(lambda: call(runtime, "GET", "/v1/status")[1]["regime"] != "fresh", 5.0))
+        status, zone = call(runtime, "GET", "/v1/zones/example.com.")
+        self.assertEqual((status, zone["regime"]), (200, "stale"))  # administration works in every regime
+
+
+class BadRequestsTest(HttpCase):
+    def test_what_is_wrong_with_the_request_is_a_4xx_with_a_reason(self):
+        cases = [
+            ("not json", b"{nope", 400), ("a list", b"[1]", 400), ("a float", b'{"id":"a","op":{"kind":"delete_zone","zone":"x.test.","if_version":1.5}}', 400),
+            ("a duplicate key", b'{"id":"a","id":"b","op":{}}', 400), ("NaN", b'{"id":"a","op":NaN}', 400),
+            ("an unknown field", b'{"id":"a","op":{"kind":"delete_zone","zone":"x.test.","x":1}}', 400),
+            ("no id", b'{"op":{"kind":"delete_zone","zone":"x.test."}}', 400), ("empty", b"", 400), ("not UTF-8", b'{"id":"\xff"}', 400),
+        ]
+        for label, raw, expected in cases:
+            with self.subTest(label):
+                status, body = call(self.leader, "POST", "/v1/ops", raw=raw)
+                self.assertEqual((status, body["code"]), (expected, "malformed"))
+
+    def test_routes_and_methods(self):
+        self.assertEqual(call(self.leader, "GET", "/")[0], 404)
+        self.assertEqual(call(self.leader, "GET", "/v2/status")[0], 404)
+        self.assertEqual(call(self.leader, "GET", "/v1/nothing")[0], 404)
+        self.assertEqual(call(self.leader, "POST", "/v1/status", body={})[0], 404)
+        self.assertEqual(call(self.leader, "PUT", "/v1/ops", body={})[0], 405)
+        self.assertEqual(call(self.leader, "DELETE", "/v1/ops/x")[0], 405)
+        self.assertEqual(call(self.leader, "GET", "/v1/ops/a%20b")[0], 400)
+        self.assertEqual(call(self.leader, "GET", "/v1/zones/bad..name")[0], 400)
+
+    def test_a_body_that_is_too_large_is_413_without_reading_it(self):
+        host, port = self.leader.admin_address
+        with socket.create_connection((host, port), timeout=5) as sock:
+            sock.sendall(b"POST /v1/ops HTTP/1.0\r\nContent-Length: 300000\r\n\r\n")  # and no body at all
+            data = sock.recv(4096)
+        self.assertIn(b" 413 ", data.split(b"\r\n")[0])
+
+    def test_a_post_without_a_length_is_400(self):
+        host, port = self.leader.admin_address
+        with socket.create_connection((host, port), timeout=5) as sock:
+            sock.sendall(b"POST /v1/ops HTTP/1.0\r\n\r\n")
+            self.assertIn(b" 400 ", sock.recv(4096).split(b"\r\n")[0])
+
+    def test_a_pile_of_random_requests_never_gives_a_server_error(self):
+        rng = random.Random(8)
+        seeds = [{"id": "r1", "op": put("www", "10.0.0.1")}, {"id": "r2", "op": CREATE}, {"id": "r3", "op": {"kind": "delete_zone", "zone": "example.com."}}]
+        junk = [None, 0, -1, "", "zz", [], {}, [1], "10.0.0.1", 1.5, True, "a b"]
+        statuses = set()
+        for i in range(200):
+            body = json.loads(json.dumps(rng.choice(seeds)))
+            target = body["op"] if rng.random() < 0.8 else body
+            if target:
+                target[rng.choice(sorted(target))] = rng.choice(junk)
+            status, _ = call(self.leader, "POST", "/v1/ops", body=body)
+            statuses.add(status)
+        self.assertFalse({s for s in statuses if s >= 500} - {503}, statuses)  # 503 only if there is no leader at that moment
+        self.assertIn(400, statuses)
+
+    def test_a_slow_client_is_cut_off_and_does_not_hold_the_server(self):
+        original = admin_http.SOCKET_TIMEOUT_S
+        admin_http.SOCKET_TIMEOUT_S = 0.5
+        try:
+            runtime = self.cluster.runtimes[self.cluster.ids[0]]
+            server = AdminHttp(runtime, port=0)
+            server.start()
+            self.addCleanup(server.stop)
+        finally:
+            admin_http.SOCKET_TIMEOUT_S = original
+        host, port = server.address
+        slow = socket.create_connection((host, port), timeout=5)
+        self.addCleanup(slow.close)
+        slow.sendall(b"POST /v1/ops HTTP/1.0\r\nContent-Length: 50\r\n\r\n{")  # promises 50 bytes, sends one
+        request = urllib.request.Request("http://%s:%d/v1/status" % (host, port))
+        with urllib.request.urlopen(request, timeout=5) as response:  # another client is served meanwhile
+            self.assertEqual(response.status, 200)
+        started = time.monotonic()
+        slow.settimeout(5)
+        slow.recv(4096)  # the server gives up on it
+        self.assertLess(time.monotonic() - started, 3.0)
+
+
+class SafetyTest(unittest.TestCase):
+    def runtime(self):
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        return NodeRuntime.recover(config, MemFileStore(), LocalNet().transport("n0"))
+
+    def test_there_is_no_authentication_yet_so_only_the_loopback_address_is_accepted(self):
+        runtime = self.runtime()
+        for host in ("0.0.0.0", "192.168.1.5", "::"):
+            with self.assertRaises(ValueError):
+                AdminHttp(runtime, host=host)
+        AdminHttp(runtime, host="127.0.0.1").stop()
+        remote = AdminHttp(runtime, host="0.0.0.0", allow_remote=True)  # an explicit choice
+        remote.stop()
+
+    def test_stopping_right_after_starting_never_blocks(self):
+        """http.server's own shutdown() can wait for ever when it is called before the serving loop has begun."""
+        import threading
+
+        def cycle():
+            for _ in range(60):
+                server = AdminHttp(self.runtime(), port=0)
+                server.start()
+                server.stop()
+
+        worker = threading.Thread(target=cycle, daemon=True)
+        worker.start()
+        worker.join(30)
+        self.assertFalse(worker.is_alive(), "start followed by stop blocked")
+
+    def test_stopping_frees_the_port(self):
+        server = AdminHttp(self.runtime(), port=0)
+        port = server.address[1]
+        server.start()
+        server.stop()
+        again = AdminHttp(self.runtime(), port=port)
+        again.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

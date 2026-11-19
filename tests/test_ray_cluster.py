@@ -7,11 +7,14 @@ Needs Ray, which the system Python of this project does not have. Run it with th
 Without Ray every test here is skipped.
 """
 import importlib.util
+import json
 import shutil
 import subprocess
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 
 from p18.core import ops, raft
 from p18.core.codec import A, SOA, TYPE_A
@@ -66,13 +69,14 @@ class RayCase(unittest.TestCase):
     size = 3
     key = None
     durable = False  # True: the nodes keep their term, vote and log in files, so a restart reads them back
+    admin_http = False  # True: every node also serves the administrative HTTP endpoint
 
     @classmethod
     def setUpClass(cls):
         from p18.adapters.cluster import RayCluster
 
         cls.data_dir = tempfile.mkdtemp(prefix="p18-ray-") if cls.durable else None
-        cls.cluster = RayCluster(cls.size, raft_config=FAST, key=cls.key, data_dir=cls.data_dir).start()
+        cls.cluster = RayCluster(cls.size, raft_config=FAST, key=cls.key, data_dir=cls.data_dir, admin=cls.admin_http).start()
         cls.leader = cls.cluster.wait_for_leader(40)
         assert cls.leader is not None, "no leader"
         assert cls.cluster.wait_until(cls.cluster.all_fresh, 20), "nodes did not become fresh"
@@ -192,6 +196,41 @@ class BlankRestartTest(RayCase):
         self.assertTrue(c.wait_until(lambda: restarted_and_fresh(c, follower, boot_before), 40))
         self.assertEqual(c.stats(follower)["recovered_entries"], 0)  # nothing was on disk
         self.assertTrue(c.wait_until(lambda: dig(c.dns_port(follower), "blank.example.com") == "10.0.0.8", 20))
+
+
+def http(port, method, path, body=None):
+    request = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=None if body is None else json.dumps(body).encode(), method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+class AdminApiTest(RayCase):
+    """The administrative endpoint, on a real Ray group: write through HTTP, read through the real dig."""
+
+    admin_http = True
+
+    def test_a_zone_made_over_http_is_answered_by_dig_on_every_node(self):
+        c = self.cluster
+        port = c.admin_port(self.leader)
+        status, body = http(port, "POST", "/v1/ops", {"id": "z1", "op": {
+            "kind": "create_zone", "zone": "example.com.", "ttl": 300, "ns": ["ns1"],
+            "soa": {"mname": "ns1", "rname": "hostmaster", "refresh": "1h", "retry": "10m", "expire": "1d", "minimum": 120}}})
+        self.assertEqual((status, body["code"]), (200, "applied"))
+        status, body = http(port, "POST", "/v1/ops", {"id": "r1", "op": {"kind": "put_rrset", "zone": "example.com.", "name": "www", "type": "A", "ttl": 60, "rdata": ["192.0.2.7"]}})
+        self.assertEqual((status, body["status"]), (200, "accepted"))
+        for node_id in c.ids:
+            self.assertTrue(c.wait_until(lambda: dig(c.dns_port(node_id), "www.example.com") == "192.0.2.7", 10), node_id)
+        follower = next(i for i in c.ids if i != self.leader)
+        status, body = http(c.admin_port(follower), "POST", "/v1/ops", {"id": "r2", "op": {"kind": "delete_zone", "zone": "example.com."}})
+        self.assertEqual((status, body["code"], body["leader"]), (421, "not_leader", self.leader))
+        status, zone = http(c.admin_port(follower), "GET", "/v1/zones/example.com.")
+        self.assertEqual((status, zone["regime"]), (200, "fresh"))
+        self.assertEqual({r["name"]: r["rdata"] for r in zone["records"] if r["type"] == "A"}, {"www.example.com.": ["192.0.2.7"]})
+        status, state = http(c.admin_port(follower), "GET", "/v1/ops/r1")
+        self.assertEqual((status, state["status"]), (200, "accepted"))
 
 
 class AuthenticatedClusterTest(RayCase):

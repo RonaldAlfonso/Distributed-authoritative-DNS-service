@@ -40,7 +40,7 @@ def actor_name(cluster: str, node_id: str) -> str:
 
 
 def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, raft_config: raft.Config | None = None, key: bytes | None = None,
-              data_dir: str | None = None) -> dict:
+              data_dir: str | None = None, admin_port: int | None = None) -> dict:
     return {
         "cluster": cluster,
         "node_id": node_id,
@@ -50,6 +50,7 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
         "raft": dataclasses.asdict(raft_config or raft.Config()),
         "key": key.hex() if key else None,
         "data_dir": data_dir,
+        "admin_port": admin_port,
     }
 
 
@@ -87,7 +88,8 @@ def make_actor_class(ray):
             # one the disk is in memory and a restart is blank.
             files = FsFileStore(os.path.join(spec["data_dir"], spec["node_id"])) if spec.get("data_dir") else MemFileStore()
             self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi),
-                                                dns_host=spec["dns_host"], dns_port=spec["dns_port"])
+                                                dns_host=spec["dns_host"], dns_port=spec["dns_port"],
+                                                admin_host=spec["dns_host"] if spec.get("admin_port") is not None else None, admin_port=spec.get("admin_port") or 0)
             self._runtime.start()
 
         def deliver(self, frame: bytes) -> None:
@@ -102,15 +104,18 @@ def make_actor_class(ray):
                 return {"status": "refused", "code": "malformed", "detail": error}
             return dataclasses.asdict(self._runtime.admin(op, op_id, principal, timeout))
 
-        def read(self, what: str = "status", zone: str | None = None):
+        def read(self, what: str = "status", zone: str | None = None, op_id: str | None = None):
             name = parse_name(zone)[0] if zone else None
-            data = self._runtime.read(what, name)
+            data = self._runtime.read(what, name, op_id=op_id)
             if what == "zone" and data is not None:
                 return {"apex": data.apex.to_text(), "version": data.version, "records": data.record_count}
             return data
 
         def dns_address(self):
             return self._runtime.dns_address
+
+        def admin_address(self):
+            return self._runtime.admin_address
 
         def stats(self) -> dict:
             return self._runtime.stats()
