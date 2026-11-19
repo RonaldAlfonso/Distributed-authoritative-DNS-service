@@ -9,6 +9,9 @@ A kill -9 loses nothing the kernel already has, so it cannot show a missing flus
 power cut sweep makes the same calls on a `MemFileStore` and cuts the power just before
 each write, losing what was not flushed (crash_at of TS-01 SC-07).
 
+The damaged disk test edits the files of a stopped node directly, as the `corrupt` command
+of TS-01 does, and checks the four cases of SC-09.
+
 Set P18_KILLS to kill the writer more times at random, for example `P18_KILLS=200`.
 """
 import os
@@ -26,7 +29,7 @@ from typing import List, Optional, Tuple
 from p18.adapters.storage_fs import FsFileStore
 from p18.adapters.storage_mem import MemFileStore
 from p18.core.raft import Entry
-from p18.core.store import HEADER_SIZE, Meta, Snapshot, recover
+from p18.core.store import HEADER_SIZE, Hint, Meta, Snapshot, recover, segment_path, snapshot_path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from crash_writer import StopAt, run  # noqa: E402  (a helper next to this file)
@@ -263,6 +266,108 @@ class PowerCutSweepTest(unittest.TestCase):
                 again = state_of(self.recover(disk))
                 self.assertEqual(again, replace(found, term=found.term + 1, vote=None, log=found.log + (entry,)),
                                  "after the power cut before write %d keeping %s" % (cut_at, name))
+
+
+def op(number: int) -> Entry:
+    return Entry(1, b'{"c":%d}' % number)
+
+
+class DamagedDiskTest(unittest.TestCase):
+    """SC-09 of TS-01 on real files: no node ever answers from damaged data."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = os.path.join(tmp.name, "node-n1")
+        store = self.recover().store
+        store.save_hard_state(2, "n1")
+        store.replace_log_suffix(1, [op(n) for n in range(1, 13)])  # segments 1, 5 and 9, of four entries
+        store.save_snapshot(Snapshot(4, 1, b'{"n":4}'))
+        store.save_snapshot(Snapshot(8, 1, b'{"n":8}'))
+        store.save_hint(Hint(1000, 8))
+
+    def recover(self):
+        recovered, error = recover(FsFileStore(self.directory), META, segment_size=SWEEP_SEGMENT_SIZE)
+        self.assertIsNone(error)
+        return recovered
+
+    def stopped_with(self, code):
+        """The node must not start, and its files must stay as they are for an operator."""
+        before = self.files()
+        recovered, error = recover(FsFileStore(self.directory), META)
+        self.assertIsNone(recovered)
+        self.assertEqual(error.code, code)
+        self.assertEqual(self.files(), before)
+
+    def path(self, name):
+        return os.path.join(self.directory, *name.split("/"))
+
+    def files(self):
+        found = {}
+        for directory, _, names in os.walk(self.directory):
+            for name in names:
+                with open(os.path.join(directory, name), "rb") as f:
+                    found[os.path.relpath(os.path.join(directory, name), self.directory)] = f.read()
+        return found
+
+    def flip(self, name, offset):
+        with open(self.path(name), "r+b") as f:
+            f.seek(offset)
+            byte = f.read(1)[0]
+            f.seek(offset)
+            f.write(bytes([byte ^ 0x01]))
+
+    def test_the_undamaged_files_are_read_back(self):
+        recovered = self.recover()
+        self.assertEqual((recovered.restored.term, recovered.restored.voted_for), (2, "n1"))
+        self.assertEqual(list(recovered.restored.log), [op(n) for n in range(1, 13)])
+        self.assertEqual((recovered.snapshot, recovered.restored.applied, recovered.notes),
+                         (Snapshot(8, 1, b'{"n":8}'), 8, ()))
+        self.assertEqual(sorted(self.files()), ["hardstate", "hint", os.path.join("log", "00000000000000000001.seg"),
+                                                os.path.join("log", "00000000000000000005.seg"),
+                                                os.path.join("log", "00000000000000000009.seg"), "meta",
+                                                os.path.join("snapshots", "00000000000000000004.snap"),
+                                                os.path.join("snapshots", "00000000000000000008.snap")])
+
+    def test_a_cut_last_record_is_truncated_and_the_node_starts(self):
+        # (a) The write of entry 12 was cut short. It was never acknowledged, so dropping it is safe.
+        last = self.path(segment_path(9))
+        whole = os.path.getsize(last)
+        os.truncate(last, whole - 5)
+        recovered = self.recover()
+        self.assertEqual(list(recovered.restored.log), [op(n) for n in range(1, 12)])
+        start_of_12 = whole - len(b'{"c":12,"i":12,"k":"op","t":1}') - HEADER_SIZE
+        self.assertEqual(recovered.notes, ("cut a torn tail off %s at offset %d" % (segment_path(9), start_of_12),))
+        self.assertEqual(os.path.getsize(last), start_of_12)
+        recovered.store.replace_log_suffix(12, [op(12)])
+        self.assertEqual(list(self.recover().restored.log), [op(n) for n in range(1, 13)])
+
+    def test_a_flipped_byte_in_the_middle_of_the_log_stops_the_node(self):
+        # (b) Entries after the damage may be committed: dropping them is not safe.
+        for name, offset in ((segment_path(5), 36 + HEADER_SIZE + 3),  # entry 6, inside a segment
+                             (segment_path(9), HEADER_SIZE + 3),  # entry 9, the first of the last segment
+                             (segment_path(1), 2)):  # the length of entry 1
+            with self.subTest(name=name, offset=offset):
+                self.flip(name, offset)
+                self.stopped_with("damaged_log")
+                self.flip(name, offset)
+                self.recover()
+
+    def test_a_damaged_newest_snapshot_falls_back_to_the_older_one(self):
+        # (c) And with both damaged, the log is replayed from entry 1, which it still holds.
+        self.flip(snapshot_path(8), 40)
+        recovered = self.recover()
+        self.assertEqual(recovered.snapshot, Snapshot(4, 1, b'{"n":4}'))
+        self.assertTrue(recovered.notes[0].startswith("skipped %s: bad_snapshot" % snapshot_path(8)))
+        self.flip(snapshot_path(4), 20)
+        recovered = self.recover()
+        self.assertIsNone(recovered.snapshot)
+        self.assertEqual((len(recovered.restored.log), recovered.restored.applied), (12, 8))
+
+    def test_a_deleted_hardstate_stops_the_node(self):
+        # (d) A node that cannot prove its vote must not vote.
+        os.remove(self.path("hardstate"))
+        self.stopped_with("damaged_hardstate")
 
 
 KILL_IN_REPLACE = """
