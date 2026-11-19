@@ -399,3 +399,54 @@ def format_zone(zone: Zone) -> str:
         for rd in rs.rdata:
             lines.append("%s %d IN %s %s" % (rs.name.to_text(), rs.ttl, _TYPE_NAMES[rs.rtype], _rdata_text(rs.rtype, rd)))
     return "\n".join(lines) + "\n"
+
+
+# --- the pieces other modules need to read and write the text form of single values ----------------
+# The administrative interface takes a name or an rdata value as text, in the same form as a master file.
+
+
+def type_number(mnemonic: str) -> int | None:
+    """The number of a record type from its mnemonic (``"A"``, ``"MX"``), or None if it is not supported."""
+    return _TYPE_NUMBERS.get(mnemonic.upper()) if isinstance(mnemonic, str) else None
+
+
+def type_name(number: int) -> str | None:
+    return _TYPE_NAMES.get(number)
+
+
+def parse_time(text) -> int | None:
+    """Seconds from an integer or from the master-file form (``"300"``, ``"1h30m"``). None if it is not a time."""
+    if isinstance(text, bool):
+        return None
+    if isinstance(text, int):
+        return text if text >= 0 else None
+    return _parse_ttl(text) if isinstance(text, str) else None
+
+
+def parse_name_text(text: str, origin: Name | None) -> tuple[Name | None, str | None]:
+    """A name as in a master file: absolute with a final dot, ``@`` for the origin, otherwise relative to it."""
+    if not isinstance(text, str):
+        return None, "a name is a string"
+    try:
+        return _resolve_name(text, origin, 1), None
+    except _Fail as failure:
+        return None, failure.error.detail.split(": ", 1)[-1]
+
+
+def parse_rdata_text(rtype: int, text: str, origin: Name | None) -> tuple[object | None, str | None]:
+    """The rdata of one record from its text form (``"10 mail"``, ``"192.0.2.1"``, ``'"a" "b"'``). Names are
+    relative to ``origin``."""
+    if not isinstance(text, str):
+        return None, "rdata is a string"
+    try:
+        entries = _tokenize(text)
+        if len(entries) != 1 or not entries[0].tokens:
+            return None, "rdata is one value on one line"
+        return _parse_rdata(rtype, entries[0].tokens, origin, 1), None
+    except _Fail as failure:
+        return None, failure.error.detail.split(": ", 1)[-1]
+
+
+def format_rdata(rtype: int, rdata) -> str:
+    """The text form of one value, as ``parse_rdata_text`` reads it."""
+    return _rdata_text(rtype, rdata)
