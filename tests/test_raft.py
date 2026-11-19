@@ -5,7 +5,8 @@ Set P18_SEEDS to run more seeds in the sweeps, for example `P18_SEEDS=300`.
 import os
 import unittest
 
-from p18.adapters.simcluster import MemStorage, Sim, run_chaos
+from p18.adapters.simcluster import Sim, run_chaos
+from p18.adapters.storage_mem import MemFileStore
 from p18.core.raft import EXPIRED, FRESH, STALE, AppendEntries, Config, Entry, RaftNode, Restored
 
 SEEDS = int(os.environ.get("P18_SEEDS", "20"))
@@ -92,18 +93,28 @@ class ScenarioTest(unittest.TestCase):
         sim.partition(None)
         sim.run_for(4000)
         self.assertEqual({sim.nodes[i].last_applied for i in sim.ids}, {sim.max_commit})
-        self.assertEqual(sim.storage[leader].log, sim.storage[majority[0]].log, "the stranded entry was replaced")
+        self.assertEqual(sim.log_of(leader), sim.log_of(majority[0]), "the stranded entry was replaced")
         self.assertEqual(sim.violations, [])
+
+
+class NullStorage:
+    """For the tests that give Raft its state directly and read nothing back."""
+
+    def save_hard_state(self, term, voted_for):
+        pass
+
+    def replace_log_suffix(self, from_index, entries):
+        pass
 
 
 class RestoredStateTest(unittest.TestCase):
     """The node reads its state back (DS-03 6.5) and gives it to Raft, which never reads the disk."""
 
-    LOG = (Entry(1, None), Entry(1, "c1"), Entry(2, None), Entry(2, "c2"))
+    LOG = (Entry(1, None), Entry(1, b'{"c":1}'), Entry(2, None), Entry(2, b'{"c":2}'))
 
     def node(self, restored=Restored()):
         self.applied = []
-        return RaftNode("a", ["b", "c"], Config(), MemStorage(), rand=lambda low, high: low,
+        return RaftNode("a", ["b", "c"], Config(), NullStorage(), rand=lambda low, high: low,
                         apply=lambda index, entry: self.applied.append((index, entry)), restored=restored)
 
     def test_a_new_node_starts_empty(self):
@@ -149,8 +160,26 @@ class SweepTest(unittest.TestCase):
         self.check(range(1, 1 + max(5, SEEDS // 2)), drift=0.02)
 
 
+class LyingDisk(MemFileStore):
+    """A disk whose flush returns without making anything durable."""
+
+    def flush(self, path):
+        pass
+
+
 class CheckerHasTeethTest(unittest.TestCase):
-    """The lease check must fail when the timing rule of DS-02 is broken."""
+    """The checks must fail when the timing rule of DS-02 or the write rule of DS-03 is broken."""
+
+    def test_a_disk_that_ignores_flush_is_caught(self):
+        # Entries acknowledged but not durable are lost in a power cut. The restarted node
+        # reads back less than it had (DS-03 6.3).
+        found = []
+        for seed in range(1, 6):
+            try:
+                found += run_chaos(seed, disk=LyingDisk, chaos_ms=20000, heal_ms=5000).violations
+            except AssertionError:  # Raft refused to overwrite an entry it knew was committed
+                found.append("raft assertion")
+        self.assertTrue(any("durability" in text for text in found), "no lost write found with a lying disk")
 
     def test_a_leader_that_never_steps_down_is_caught(self):
         found = [run_chaos(seed, n=5, config=Config(stepdown_ms=10 ** 9), chaos_ms=20000, heal_ms=5000).violations

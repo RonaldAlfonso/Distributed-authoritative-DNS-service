@@ -37,7 +37,9 @@ class Config:
 @dataclass(frozen=True)
 class Entry:
     term: int
-    command: Optional[str]  # None is the no-op entry of a new leader
+    # The operation as a canonical JSON object, written by the node and never read by Raft
+    # (DS-03 4.4). None is the no-op entry of a new leader.
+    command: Optional[bytes]
 
 
 @dataclass(frozen=True)
