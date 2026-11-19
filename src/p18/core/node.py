@@ -306,6 +306,7 @@ class NodeCore:
                 "regime": regime(view, now).value,
                 "starting": self._starting,
                 "commit_index": self.raft.commit_index,
+                "last_index": self.raft.last_index(),
                 "last_applied": self.raft.last_applied,
                 "fresh_until": view.fresh_until,
                 "divergent": sorted(z.to_text() for z in self.divergent),

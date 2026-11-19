@@ -33,6 +33,16 @@ def stable(seed=3, **kw):
     return sim, leader
 
 
+class StatusTest(unittest.TestCase):
+    def test_the_status_says_how_far_the_log_and_the_commit_reach(self):
+        sim, leader = stable()
+        for node in sim.ids:
+            status = sim.read(node)
+            self.assertEqual(status["last_index"], len(sim.nodes[node].raft.log))
+            self.assertGreaterEqual(status["last_index"], status["commit_index"])
+            self.assertGreaterEqual(status["commit_index"], status["last_applied"])
+
+
 class QueryTest(unittest.TestCase):
     def test_a_query_records_what_a_harness_needs(self):
         sim, leader = stable()
