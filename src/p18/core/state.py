@@ -60,6 +60,11 @@ class Command:
 NOOP_COMMAND = Command(NOOP)
 
 
+def valid_op_id(text) -> bool:
+    """An operation ID is 1 to 64 characters from ``A-Z a-z 0-9 - _`` (DS-03 4.1)."""
+    return isinstance(text, str) and _ID.fullmatch(text) is not None
+
+
 @dataclass(frozen=True, slots=True)
 class Outcome:
     """The result of applying one operation entry."""
@@ -93,21 +98,23 @@ def command_to_json(command: Command) -> dict:
     return {"k": OP, "id": command.op_id, "p": command.principal, "at": command.at, "op": ops.to_json(command.op)}
 
 
+def entry_to_json(index: int, term: int, command: Command) -> dict:
+    """The entry as a JSON-ready dict: the fields ``i t k id p at op`` of DS-03 4.4."""
+    return {"i": index, "t": term, **command_to_json(command)}
+
+
 def encode_entry(index: int, term: int, command: Command) -> bytes:
-    """The canonical bytes of a log entry: what the log file and the wire hold."""
-    obj = {"i": index, "t": term, **command_to_json(command)}
-    data, error = canonical.encode_json(obj)
+    """The canonical bytes of a log entry: what the log file holds."""
+    data, error = canonical.encode_json(entry_to_json(index, term, command))
     if error is not None:
         raise ValueError(error)
     return data
 
 
-def decode_entry(data: bytes) -> tuple[tuple[int, int, Command] | None, str | None]:
-    """Read an entry. An entry whose operation cannot be read still decodes, with ``malformed`` set, because
-    it is in the log and every node must reject it the same way. An entry whose frame is damaged does not."""
-    obj, error = canonical.decode_json(data)
-    if error is not None:
-        return None, error
+def entry_from_json(obj) -> tuple[tuple[int, int, Command] | None, str | None]:
+    """Read an entry from a decoded JSON object. An entry whose operation cannot be read still comes back, with
+    ``malformed`` set, because if it is in the log every node must reject it the same way. An entry whose
+    frame is damaged does not."""
     if not isinstance(obj, dict):
         return None, "an entry must be an object"
     index, term, kind = obj.get("i"), obj.get("t"), obj.get("k")
@@ -131,6 +138,12 @@ def decode_entry(data: bytes) -> tuple[tuple[int, int, Command] | None, str | No
     if problem is not None:
         return (index, term, Command(OP, "", "", 0, None, problem)), None
     return (index, term, command), None
+
+
+def decode_entry(data: bytes) -> tuple[tuple[int, int, Command] | None, str | None]:
+    """Read an entry from its canonical bytes. See ``entry_from_json``."""
+    obj, error = canonical.decode_json(data)
+    return (None, error) if error is not None else entry_from_json(obj)
 
 
 def command_to_bytes(command: Command) -> bytes:
@@ -158,8 +171,7 @@ def command_from_bytes(data) -> Command:
         return Command(OP, malformed=error)
     if not isinstance(fields, dict) or set(fields) != {"id", "p", "at", "op"}:
         return Command(OP, malformed="a command has the fields id p at op")
-    record, _ = canonical.encode_json({"i": 0, "t": 0, "k": OP, **fields})  # cannot fail: these fields were just read as canonical JSON
-    decoded, _ = decode_entry(record)
+    decoded, _ = entry_from_json({"i": 0, "t": 0, "k": OP, **fields})
     return decoded[2]
 
 
@@ -232,6 +244,7 @@ class ReplicatedState:
         self._hashes: dict[Name, tuple[Zone, str]] = {}
         self.clock_hi = 0
         self.last_applied = 0
+        self.generation = 0  # grows every time the zones change, so a caller can tell cheaply
 
     def zones(self) -> Mapping[Name, Zone]:
         """A read-only snapshot of the zones. It never changes afterwards: a later change builds a new mapping."""
@@ -333,6 +346,7 @@ class ReplicatedState:
         copy = dict(self._zones)
         change(copy)
         self._zones = copy
+        self.generation += 1
 
     # --- snapshots -----------------------------------------------------------------------------
 

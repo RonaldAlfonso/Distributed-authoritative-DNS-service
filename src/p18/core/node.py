@@ -1,0 +1,492 @@
+"""The node core (components C4 node-fsm and C5 repl-logic; docs/architecture/architecture.md section 3).
+
+A node is a function from events to actions. The runtime (the Ray actor, or the simulator) feeds it
+events and carries out the actions it returns; the core itself reads no clock, draws no random number,
+touches no disk and sends nothing:
+
+    Tick(now_ms)                          the loop checks every deadline
+    Frame(now_ms, data)                   a frame arrived from a peer
+    AdminRequest(...)                     an operation from the administrative path, already authenticated
+    AdminRead(...)                        a read of the node's status or zones
+
+    Send(dst, frame)                      give the frame to the transport
+    AdminReply(req_id, outcome)           the answer to an administrative request
+    ReadReply(req_id, data)               the answer to a read
+    Publish(view)                         replace the view the DNS threads read
+    Stop(reason)                          a fault the node cannot survive
+
+Inside it joins three things that were built apart: the replicated log (``raft.RaftNode``), the replicated
+state that applies committed entries (``state.ReplicatedState``) and the frame codec (``msg``).
+
+**Administrative writes** (DS-03 4.2, 4.3; architecture 3.4). Only the leader takes them, and only once it
+has committed an entry of its own term (``ready``). It first looks the ID up in the table and in the
+entries appended but not yet applied, so a retry gets the recorded outcome. A new request is appended and
+replicated, and its reply is sent when the entry is applied, as Accepted or Rejected. If the node stops
+being leader, or the entry does not apply within ``admin_timeout_ms``, the reply is Unknown, and the
+client retries with the same ID.
+
+**The view.** After every event the core computes ``fresh_until``: the time until which the node proves it is
+current. For a follower it is the end of its lease, and only while it has applied everything the leader
+announced; for a leader it is the (quorum-1)-th newest acknowledgement plus the step-down time. It
+publishes a new view when that changes, when the zones change, when a zone is found divergent, and
+about every ``view_refresh_ms`` while fresh, so ``last_current`` stays close to the truth. A node is
+Starting, and answers SERVFAIL, until it has been fresh once: a restarted node has only the state of its snapshot
+(an empty one if it has none) until the leader's commit index lets it apply the rest of its log.
+
+**Divergence.** The leader sends a hash of each zone with its heartbeats. A follower that holds the same
+version of a zone compares hashes; a different one marks the zone divergent and the view makes the node
+answer SERVFAIL for it, until a later comparison matches (DS-02 4.5).
+
+All times are the node's own monotonic milliseconds. The wall clock appears only in the ``at`` of an
+entry, supplied by the runtime with the request, and in the ``boot`` of the frames.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+
+from p18.ports.sink import NullSink
+
+from . import msg, ops, raft
+from .names import Name
+from .state import NOOP_COMMAND, OP, ReplicatedState, command_from_bytes, command_to_bytes, encode_entry, make_operation_command
+from .view import Regime, View, regime
+
+INF = 2**62
+
+
+@dataclass(frozen=True)
+class NodeConfig:
+    cluster: str
+    node_id: str
+    peers: tuple
+    boot_ms: int  # wall-clock time at which this process started: a larger value is a newer process
+    key: bytes | None = None  # cluster key for the MAC of frames; None disables it
+    raft: raft.Config = raft.Config()
+    admin_timeout_ms: int = 5000
+    view_refresh_ms: int = 50
+    max_entry_bytes: int = 1_000_000
+
+
+# --- events --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Tick:
+    now_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class Frame:
+    now_ms: float
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class AdminRequest:
+    now_ms: float
+    req_id: object
+    principal: str
+    op_id: str
+    op: ops.Operation
+    wall_ms: int  # the runtime's wall clock: stored in the entry as ``at``
+
+
+@dataclass(frozen=True, slots=True)
+class AdminRead:
+    now_ms: float
+    req_id: object
+    principal: str
+    what: str  # "status", "zones", "zone" or "op"
+    zone: Name | None = None
+    op_id: str | None = None  # for "op": the ID to look up in the deduplication table
+
+
+# --- actions -------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Send:
+    dst: str
+    frame: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class AdminOutcome:
+    status: str  # "accepted", "rejected", "refused" or "unknown"
+    code: str  # applied, no_change, a rejection code of DS-03 2.2, a refusal code, or "unknown"
+    version: int | None = None
+    index: int | None = None
+    detail: str = ""
+    leader: str | None = None  # on not_leader: who to ask instead
+    duplicate: bool = False  # the ID had been applied before: this is the recorded outcome
+
+
+@dataclass(frozen=True, slots=True)
+class AdminReply:
+    req_id: object
+    outcome: AdminOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class ReadReply:
+    req_id: object
+    data: object
+
+
+@dataclass(frozen=True, slots=True)
+class Publish:
+    view: View
+
+
+@dataclass(frozen=True, slots=True)
+class Stop:
+    reason: str
+
+
+@dataclass
+class _Waiter:
+    req_id: object
+    op_id: str
+    principal: str
+    deadline: float
+
+
+# --- the node ------------------------------------------------------------------------------------
+
+
+class NodeCore:
+    def __init__(self, config: NodeConfig, storage, rand, sink=None, restored: raft.Restored | None = None, state: ReplicatedState | None = None) -> None:
+        """``restored`` is what the node read back from its disk (term, vote, log, and ``applied``, the index up to which
+        its state already holds the entries); it defaults to a new node. ``state`` is that state, rebuilt from a
+        snapshot, and is required exactly when ``restored.applied`` is not zero."""
+        self.cfg = config
+        self.sink = sink or NullSink()
+        restored = restored if restored is not None else raft.Restored()
+        self.state = state if state is not None else ReplicatedState()
+        if self.state.last_applied != restored.applied:
+            raise ValueError("the restored log says %d entries are applied, but the state holds %d" % (restored.applied, self.state.last_applied))
+        self.sender = msg.Sender(config.cluster, config.node_id, config.boot_ms, config.key)
+        self.tracker = msg.PeerTracker()
+        self.raft = raft.RaftNode(config.node_id, config.peers, config.raft, storage, rand, self._apply, restored)
+        self.counters: Counter = Counter()
+        self.divergent: set = set()
+        self._waiters: dict[int, _Waiter] = {}
+        self._out: list = []
+        self._stopped = False
+        self._starting = True
+        self._last_current = 0
+        self._view: View | None = None
+        self._signature = None
+        self._seen_role = (raft.FOLLOWER, None, 0)
+        self._was_fresh = False
+
+    # --- the interface -----------------------------------------------------------------------
+
+    def start(self, now_ms: float) -> list:
+        """The first view: Starting, so the node answers SERVFAIL until it has been fresh."""
+        self._out = []
+        self._refresh(now_ms, force=True)
+        return self._take()
+
+    def view(self) -> View:
+        return self._view
+
+    def handle(self, event) -> list:
+        if self._stopped:
+            return []
+        self._out = []
+        if self._view is None:
+            self._refresh(getattr(event, "now_ms", 0), force=True)
+        try:
+            if isinstance(event, Tick):
+                self._on_tick(event.now_ms)
+            elif isinstance(event, Frame):
+                self._on_frame(event.now_ms, event.data)
+            elif isinstance(event, AdminRequest):
+                self._on_admin(event)
+            elif isinstance(event, AdminRead):
+                self._on_read(event)
+            else:
+                self._count("unknown_event")
+            self._refresh(getattr(event, "now_ms", 0))
+        except (AssertionError, ValueError) as failure:  # an invariant of the log or the state broke: stop, do not guess
+            self._stopped = True
+            self._out.append(Stop("%s: %s" % (type(failure).__name__, failure)))
+            self.sink.log({"event": "stop", "node": self.cfg.node_id, "reason": str(failure)})
+        return self._take()
+
+    # --- events ------------------------------------------------------------------------------
+
+    def _on_tick(self, now: float) -> None:
+        self._send_all(self.raft.tick(now), now)
+        for index, waiter in list(self._waiters.items()):
+            if now >= waiter.deadline:
+                del self._waiters[index]
+                self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="no answer in time"))
+
+    def _on_frame(self, now: float, data: bytes) -> None:
+        envelope, error = msg.decode_frame(data, self.cfg.cluster, self.cfg.key)
+        if error is not None:
+            self._count("frame_dropped", reason=error.code)
+            return
+        if envelope.sender not in self.cfg.peers:
+            self._count("frame_dropped", reason="unknown_sender")
+            return
+        verdict = self.tracker.check(envelope)
+        if not verdict.process:
+            self._count("frame_dropped", reason="old_boot")
+            return
+        message = envelope.message
+        self._count("frame_received", type=type(message).__name__)
+        wire = self._from_wire(message)
+        if wire is None:
+            return
+        lease_before = self.raft.lease_until
+        sends = self.raft.receive(now, envelope.sender, wire)
+        if not verdict.extend_lease:
+            self.raft.lease_until = lease_before  # a repeated or late heartbeat is no sign of life
+            self._count("heartbeat_not_newer")
+        if isinstance(message, msg.AppendEntries) and message.term == self.raft.term and self.raft.leader_id == envelope.sender:
+            self._check_digests(message.digests)
+        self._send_all(sends, now)
+
+    def _on_admin(self, request: AdminRequest) -> None:
+        now, r = request.now_ms, self.raft
+        if r.role != raft.LEADER:
+            if r.leader_id:
+                return self._reply(request.req_id, AdminOutcome("refused", "not_leader", leader=r.leader_id))
+            return self._reply(request.req_id, AdminOutcome("refused", "no_leader"))
+        if r.commit_index < r.term_start_index:
+            return self._reply(request.req_id, AdminOutcome("refused", "not_ready"))
+        command, problem = make_operation_command(request.op_id, request.principal, request.wall_ms, request.op)
+        if problem is not None:
+            return self._reply(request.req_id, AdminOutcome("refused", "malformed", detail=problem))
+        if len(encode_entry(r._last_index() + 1, r.term, command)) > self.cfg.max_entry_bytes:
+            return self._reply(request.req_id, AdminOutcome("refused", "too_large"))
+        digest = ops.digest(request.op)
+        seen = self.state.lookup(request.op_id)
+        if seen is not None:
+            if seen.principal == request.principal and seen.digest == digest:
+                outcome = AdminOutcome("accepted" if seen.accepted else "rejected", seen.code, seen.version, seen.index, duplicate=True)
+                return self._reply(request.req_id, outcome)
+            return self._reply(request.req_id, AdminOutcome("refused", "id_reused"))
+        for op_id, principal, other in self._unapplied():
+            if op_id == request.op_id:
+                if principal == request.principal and other == digest:
+                    return self._reply(request.req_id, AdminOutcome("unknown", "unknown", detail="the same request is already in the log"))
+                return self._reply(request.req_id, AdminOutcome("refused", "id_reused"))
+        expected = r._last_index() + 1
+        # The waiter goes in first: in a group of one the entry commits, and is applied, inside ``propose``.
+        self._waiters[expected] = _Waiter(request.req_id, request.op_id, request.principal, now + self.cfg.admin_timeout_ms)
+        index, sends = r.propose(now, command_to_bytes(command))
+        if index is None:
+            del self._waiters[expected]
+            return self._reply(request.req_id, AdminOutcome("refused", "not_leader"))
+        self._count("admin_appended")
+        self._send_all(sends, now)
+
+    def _on_read(self, request: AdminRead) -> None:
+        now = request.now_ms
+        if request.what == "zones":
+            data = self.state.digests()
+        elif request.what == "zone":
+            data = self.state.zones().get(request.zone)
+        elif request.what == "op":
+            record = self.state.lookup(request.op_id) if isinstance(request.op_id, str) else None
+            data = None if record is None else {"principal": record.principal, "accepted": record.accepted, "code": record.code,
+                                                "version": record.version, "index": record.index, "at": record.at}
+        else:
+            view = self._view
+            data = {
+                "node": self.cfg.node_id,
+                "role": self.raft.role,
+                "term": self.raft.term,
+                "leader": self.raft.leader_id,
+                "regime": regime(view, now).value,
+                "starting": self._starting,
+                "commit_index": self.raft.commit_index,
+                "last_applied": self.raft.last_applied,
+                "fresh_until": view.fresh_until,
+                "divergent": sorted(z.to_text() for z in self.divergent),
+                "zones": self.state.digests(),
+                "counters": {_counter_name(k): v for k, v in self.counters.items()},
+            }
+        self._out.append(ReadReply(request.req_id, data))
+
+    # --- the state machine -------------------------------------------------------------------
+
+    def _apply(self, index: int, entry) -> None:
+        """Called by the replicated log, once per committed entry, in order."""
+        command = command_from_bytes(entry.command)
+        outcome = self.state.apply(index, entry.term, command)
+        self._count("entry_applied", kind=command.kind)
+        waiter = self._waiters.pop(index, None)
+        if outcome is not None:
+            self._count("operation", code=outcome.code)
+        if waiter is None:
+            return
+        mine = command.kind == OP and command.op_id == waiter.op_id and command.principal == waiter.principal
+        if not mine or outcome is None:
+            self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="the entry was replaced by another leader"))
+            return
+        status = "accepted" if outcome.accepted else "rejected"
+        self._reply(waiter.req_id, AdminOutcome(status, outcome.code, outcome.version, outcome.index, outcome.detail, duplicate=outcome.duplicate))
+
+    def _unapplied(self):
+        """(id, principal, digest) of the operations in the log that are not applied yet."""
+        for entry in self.raft.log[self.raft.last_applied:]:
+            command = command_from_bytes(entry.command)
+            if command.kind == OP and command.op is not None:
+                yield command.op_id, command.principal, ops.digest(command.op)
+
+    def _check_digests(self, digests) -> None:
+        """Compare the leader's zone hashes with ours, for the zones where we hold the same version."""
+        mine = {text: (version, digest) for text, version, digest in self.state.digests()}
+        by_text = {zone.to_text(): zone for zone in self.state.zones()}
+        for text, version, theirs in digests:
+            have = mine.get(text)
+            if have is None or have[0] != version:
+                continue
+            apex = by_text[text]
+            if have[1] != theirs and apex not in self.divergent:
+                self.divergent.add(apex)
+                self._count("divergence_detected")
+                self.sink.log({"event": "divergence", "node": self.cfg.node_id, "zone": text, "version": version})
+            elif have[1] == theirs and apex in self.divergent:
+                self.divergent.discard(apex)
+                self.sink.log({"event": "divergence_cleared", "node": self.cfg.node_id, "zone": text, "version": version})
+
+    # --- frames ------------------------------------------------------------------------------
+
+    def _from_wire(self, message):
+        """The message of the codec as the message of the log, or None if it cannot be used."""
+        if isinstance(message, msg.PreVote):
+            return raft.PreVote(message.term, message.candidate, message.last_log_index, message.last_log_term)
+        if isinstance(message, msg.PreVoteReply):
+            return raft.PreVoteReply(message.term, message.for_term, message.granted)
+        if isinstance(message, msg.RequestVote):
+            return raft.RequestVote(message.term, message.candidate, message.last_log_index, message.last_log_term)
+        if isinstance(message, msg.VoteReply):
+            return raft.VoteReply(message.term, message.granted)
+        if isinstance(message, msg.AppendReply):
+            return raft.AppendReply(message.term, message.success, message.match_index, message.sent_us / 1000, message.hint)
+        if isinstance(message, msg.AppendEntries):
+            entries = []
+            for position, (index, term, command) in enumerate(message.entries):
+                if index != message.prev_index + 1 + position:
+                    self._count("frame_dropped", reason="entry_index")
+                    return None
+                entries.append(raft.Entry(term, command_to_bytes(command) if command.kind == OP else None))
+            return raft.AppendEntries(message.term, message.leader, message.prev_index, message.prev_term, tuple(entries),
+                                      message.commit, message.ready, message.sent_us / 1000)
+        self._count("frame_dropped", reason="unsupported_type")  # snapshots arrive with layer L4
+        return None
+
+    def _to_wire(self, message, shorten: int | None = None):
+        if isinstance(message, raft.PreVote):
+            return msg.PreVote(message.term, message.candidate, message.last_log_index, message.last_log_term)
+        if isinstance(message, raft.PreVoteReply):
+            return msg.PreVoteReply(message.term, message.for_term, message.granted)
+        if isinstance(message, raft.RequestVote):
+            return msg.RequestVote(message.term, message.candidate, message.last_log_index, message.last_log_term)
+        if isinstance(message, raft.VoteReply):
+            return msg.VoteReply(message.term, message.granted)
+        if isinstance(message, raft.AppendReply):
+            return msg.AppendReply(message.term, message.success, message.match_index, round(message.sent_at * 1000), message.hint)
+        entries = message.entries if shorten is None else message.entries[:shorten]
+        wire = tuple((message.prev_index + 1 + k, e.term, command_from_bytes(e.command)) for k, e in enumerate(entries))
+        if any(command.malformed for _, _, command in wire):
+            return None  # the log holds an entry nobody can read: it is not sent, and the caller counts it
+        return msg.AppendEntries(message.term, message.leader, message.prev_index, message.prev_term, wire, message.commit,
+                                 message.ready, round(message.sent_at * 1000), tuple(self.state.digests()[: msg.MAX_DIGESTS]))
+
+    def _send_all(self, sends, now: float) -> None:
+        for dst, message in sends:
+            shorten = None
+            while True:
+                wire = self._to_wire(message, shorten)
+                if wire is None:
+                    self._count("frame_not_built", reason="unreadable_entry")
+                    break
+                data, error = self.sender.frame(wire)
+                if error is not None and error.code == "too_large" and isinstance(message, raft.AppendEntries):
+                    count = len(message.entries) if shorten is None else shorten
+                    if count > 1:
+                        shorten = count // 2  # fewer entries per message: the follower acknowledges what it got and the leader goes on
+                        continue
+                break
+            if wire is None:
+                continue
+            if error is not None:
+                self._count("frame_not_built", reason=error.code)
+                continue
+            self._count("frame_sent", type=type(message).__name__)
+            self._out.append(Send(dst, data))
+
+    # --- the view ----------------------------------------------------------------------------
+
+    def _fresh_until(self, now: float) -> float:
+        r = self.raft
+        if r.role == raft.LEADER:
+            if r.commit_index < r.term_start_index:
+                return now
+            need = r.quorum - 1
+            if need == 0:
+                return INF
+            acks = sorted((r.ack_sent_at.get(p, -INF) for p in r.peers), reverse=True)
+            return acks[need - 1] + r.cfg.stepdown_ms
+        if r.leader_ready and r.last_applied >= r.announced_commit:
+            return r.lease_until
+        return now
+
+    def _refresh(self, now: float, force: bool = False) -> None:
+        r = self.raft
+        if r.role != raft.LEADER and self._waiters:
+            for index, waiter in list(self._waiters.items()):  # no longer the leader: the entry may or may not commit
+                self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="this node stopped being the leader"))
+            self._waiters.clear()
+        seen = (r.role, r.leader_id, r.term)
+        if seen != self._seen_role:
+            if seen[0] != self._seen_role[0] or seen[1] != self._seen_role[1]:
+                self.sink.log({"event": "role", "node": self.cfg.node_id, "role": r.role, "leader": r.leader_id, "term": r.term})
+            if seen[2] != self._seen_role[2]:
+                self._count("term_changed")
+            self._seen_role = seen
+        self.divergent &= set(self.state.zones())  # a zone that was deleted is no longer divergent
+        fresh_until = self._fresh_until(now)
+        fresh = now < fresh_until
+        if fresh:
+            self._starting = False
+        previous = self._view
+        signature = (self.state.generation, frozenset(self.divergent), self._starting, fresh_until, fresh)
+        due = previous is not None and fresh and now - previous.last_current >= self.cfg.view_refresh_ms
+        if not force and previous is not None and signature == self._signature and not due:
+            return
+        if fresh:
+            self._last_current = now
+        self._signature = signature
+        self._view = View(self.state.zones(), fresh_until, self._last_current, r.cfg.stale_window_ms, frozenset(self.divergent), self._starting)
+        self._out.append(Publish(self._view))
+        if previous is None or fresh != self._was_fresh:
+            self.sink.metric("node_fresh", 1 if fresh else 0, {"node": self.cfg.node_id})
+        self._was_fresh = fresh
+
+    # --- small helpers -----------------------------------------------------------------------
+
+    def _reply(self, req_id, outcome: AdminOutcome) -> None:
+        self._count("admin_reply", status=outcome.status, code=outcome.code)
+        self._out.append(AdminReply(req_id, outcome))
+
+    def _count(self, name: str, **labels) -> None:
+        self.counters[(name, tuple(sorted(labels.items())))] += 1
+        self.sink.metric(name, 1, dict(labels, node=self.cfg.node_id))
+
+    def _take(self) -> list:
+        out, self._out = self._out, []
+        return out
+
+
+def _counter_name(key) -> str:
+    name, labels = key
+    return name + "".join(",%s=%s" % pair for pair in labels)

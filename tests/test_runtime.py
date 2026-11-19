@@ -1,0 +1,297 @@
+import socket
+import threading
+import time
+import unittest
+
+from p18.adapters.localnet import LocalNet
+from p18.adapters.runtime import NodeRuntime, RecoveryError, _Outbound
+from p18.adapters.storage_mem import MemFileStore
+from p18.core import msg, node as nodemod, ops, raft
+from p18.core.codec import A, CLASS_IN, SOA, Header, Message, Question, TYPE_A, decode_message, encode_message
+from p18.core.names import parse_name
+from p18.core.view import Regime, regime
+
+FAST = raft.Config(heartbeat_ms=10, election_min_ms=250, election_max_ms=500, lease_ms=60, stepdown_ms=60, stale_window_ms=2000)
+ZONE = parse_name("example.com.")[0]
+
+
+def n(text):
+    return parse_name(text)[0]
+
+
+def ok(result):
+    value, error = result
+    assert error is None, error
+    return value
+
+
+def create():
+    return ok(ops.make_create_zone(ZONE, SOA(n("ns1.example.com."), n("admin.example.com."), 1, 3600, 600, 86400, 120), 300, [n("ns1.example.com.")], 300))
+
+
+def put(name, octet):
+    return ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n(name), TYPE_A, 60, [A(bytes([10, 0, 0, octet]))]))))
+
+
+def wait_for(condition, timeout=10.0, step=0.02):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(step)
+    return condition()
+
+
+class Cluster:
+    def __init__(self, size=3, **options):
+        self.net = LocalNet(seed=1)
+        self.ids = ["n%d" % i for i in range(size)]
+        self.runtimes = {}
+        self.files = {i: MemFileStore() for i in self.ids}  # the disk of each node
+        for node_id in self.ids:
+            self.runtimes[node_id] = self.build(node_id, **options)
+
+    def build(self, node_id, **options):
+        config = nodemod.NodeConfig("local", node_id, tuple(i for i in self.ids if i != node_id), boot_ms=int(time.time() * 1000), raft=FAST)
+        runtime = NodeRuntime.recover(config, self.files[node_id], self.net.transport(node_id), dns_host="127.0.0.1", **options)
+        self.net.add(node_id, runtime)
+        return runtime
+
+    def start(self):
+        for runtime in self.runtimes.values():
+            runtime.start()
+        return self
+
+    def stop(self):
+        for runtime in self.runtimes.values():
+            runtime.stop()
+
+    def leader(self):
+        found = [i for i, r in self.runtimes.items() if r._core.raft.role == raft.LEADER]
+        return max(found, key=lambda i: self.runtimes[i]._core.raft.term) if found else None
+
+    def fresh(self, ids=None):
+        return all(r.view is not None and regime(r.view, r._clock()) is Regime.FRESH for i, r in self.runtimes.items() if ids is None or i in ids)
+
+    def dig(self, node_id, name, qtype=TYPE_A):
+        wire, _ = encode_message(Message(Header(id=7), (Question(n(name), qtype, CLASS_IN),)))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2.0)
+            sock.sendto(wire, self.runtimes[node_id].dns_address)
+            return decode_message(sock.recvfrom(4096)[0])[0]
+
+
+class ClusterCase(unittest.TestCase):
+    size = 3
+
+    def setUp(self):
+        self.cluster = Cluster(self.size).start()
+        self.addCleanup(self.cluster.stop)
+        self.assertTrue(wait_for(lambda: self.cluster.leader() and self.cluster.fresh()), "no stable leader")
+
+
+class ReplicationTest(ClusterCase):
+    def test_a_change_on_the_leader_is_answered_by_every_node_over_dns(self):
+        c = self.cluster
+        leader = c.leader()
+        self.assertEqual(c.runtimes[leader].admin(create(), "zone-1").code, "applied")
+        outcome = c.runtimes[leader].admin(put("www.example.com.", 1), "rec-1")
+        self.assertEqual((outcome.status, outcome.code), ("accepted", "applied"))
+        for node_id in c.ids:
+            self.assertTrue(wait_for(lambda: c.dig(node_id, "www.example.com.").header.rcode == 0), node_id)
+            reply = c.dig(node_id, "www.example.com.")
+            self.assertEqual((reply.header.aa, reply.answers[0].rdata), (True, A(bytes([10, 0, 0, 1]))))
+        digests = {tuple(r.read("zones")) for r in c.runtimes.values()}
+        self.assertEqual(len(digests), 1)
+
+    def test_a_follower_says_who_the_leader_is(self):
+        c = self.cluster
+        leader = c.leader()
+        follower = next(i for i in c.ids if i != leader)
+        outcome = c.runtimes[follower].admin(create(), "z")
+        self.assertEqual((outcome.status, outcome.code, outcome.leader), ("refused", "not_leader", leader))
+
+    def test_a_retry_after_a_change_of_leader_takes_effect_once(self):
+        c = self.cluster
+        old = c.leader()
+        self.assertEqual(c.runtimes[old].admin(create(), "z").code, "applied")
+        op = put("www.example.com.", 4)
+        first = c.runtimes[old].admin(op, "req-1")
+        self.assertEqual(first.code, "applied")
+        c.net.isolate(old)  # the leader is cut off; the others elect another
+        rest = [i for i in c.ids if i != old]
+        self.assertTrue(wait_for(lambda: c.leader() in rest and c.fresh(rest), 15.0), "no new leader")
+        new = c.leader()
+        again = c.runtimes[new].admin(op, "req-1")
+        self.assertEqual((again.status, again.code, again.duplicate), ("accepted", "applied", True))  # the recorded outcome, not a second change
+        c.net.heal()
+        self.assertTrue(wait_for(lambda: c.fresh() and len({r._core.raft.last_applied for r in c.runtimes.values()}) == 1, 15.0))
+        self.assertEqual(len({tuple(r.read("zones")) for r in c.runtimes.values()}), 1)
+
+    def test_a_node_that_is_stopped_does_not_stop_the_others(self):
+        c = self.cluster
+        leader = c.leader()
+        victim = next(i for i in c.ids if i != leader)
+        c.runtimes[victim].stop()
+        c.net.runtimes.pop(victim)
+        self.assertEqual(c.runtimes[leader].admin(create(), "z").code, "applied")
+        self.assertTrue(wait_for(lambda: c.fresh([i for i in c.ids if i != victim])))
+
+
+class DiskTest(ClusterCase):
+    def test_a_node_restarted_after_a_power_cut_reads_its_log_back_and_catches_up(self):
+        c = self.cluster
+        leader = c.leader()
+        self.assertEqual(c.runtimes[leader].admin(create(), "zone-1").code, "applied")
+        self.assertEqual(c.runtimes[leader].admin(put("www.example.com.", 6), "rec-1").code, "applied")
+        victim = next(i for i in c.ids if i != leader)
+        self.assertTrue(wait_for(lambda: c.runtimes[victim]._core.raft.last_applied >= 3))
+        c.runtimes[victim].stop()
+        c.net.runtimes.pop(victim)
+        c.files[victim].crash()  # a power cut: whatever was not flushed is lost
+        reborn = c.build(victim)
+        c.runtimes[victim] = reborn
+        self.assertGreaterEqual(reborn.stats()["recovered_entries"], 3)  # the no-op and the two operations were on disk
+        self.assertEqual(reborn._core.raft.last_applied, 0)  # applied again as the leader announces its commit
+        reborn.start()
+        self.assertTrue(wait_for(lambda: c.fresh() and len({r._core.raft.last_applied for r in c.runtimes.values()}) == 1, 15.0))
+        self.assertEqual(c.dig(victim, "www.example.com.").answers[0].rdata, A(bytes([10, 0, 0, 6])))
+        self.assertEqual(len({tuple(r.read("zones")) for r in c.runtimes.values()}), 1)
+
+    def test_a_damaged_disk_stops_the_start_instead_of_guessing(self):
+        files = MemFileStore()
+        files.replace("hardstate", b"this is not a record")
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        with self.assertRaises(RecoveryError):
+            NodeRuntime.recover(config, files, LocalNet().transport("n0"))
+
+
+class FiveNodeTest(ClusterCase):
+    size = 5
+
+    def test_five_nodes_replicate(self):
+        c = self.cluster
+        leader = c.leader()
+        self.assertEqual(c.runtimes[leader].admin(create(), "z").code, "applied")
+        for i in range(5):
+            self.assertEqual(c.runtimes[leader].admin(put("h%d.example.com." % i, i + 1), "r%d" % i).code, "applied")
+        self.assertTrue(wait_for(lambda: len({tuple(r.read("zones")) for r in c.runtimes.values()}) == 1 and all(r._core.raft.last_applied == 7 for r in c.runtimes.values())))
+
+
+class QueueTest(unittest.TestCase):
+    def runtime(self, **options):
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        return NodeRuntime.recover(config, MemFileStore(), LocalNet().transport("n0"), **options)
+
+    def test_deliver_never_blocks_and_a_full_inbox_drops_the_newest(self):
+        runtime = self.runtime(inbox_size=2)  # not started: nothing drains the inbox
+        started = time.monotonic()
+        for _ in range(5):
+            runtime.deliver(b"frame")
+        self.assertLess(time.monotonic() - started, 0.1)
+        self.assertEqual(runtime.stats()["inbox_dropped"], 3)
+
+    def test_a_full_admin_queue_answers_rate_limited_at_once(self):
+        runtime = self.runtime()
+        for i in range(256):
+            runtime._admin_inbox.put_nowait(nodemod.AdminRead(0, i, "admin", "status"))
+        started = time.monotonic()
+        outcome = runtime.admin(create(), "z")
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual((outcome.status, outcome.code), ("refused", "rate_limited"))
+
+    def test_an_admin_call_that_gets_no_answer_returns_unknown(self):
+        runtime = self.runtime()  # the loop is not running
+        outcome = runtime.admin(create(), "z", timeout=0.2)
+        self.assertEqual((outcome.status, outcome.code), ("unknown", "unknown"))
+
+
+class OutboundTest(unittest.TestCase):
+    def frames(self):
+        def frame(kind, tag):
+            data, error = msg.encode_frame(kind, "c", "n0", 1, tag)
+            assert error is None
+            return data
+
+        return frame
+
+    def test_a_newer_append_entries_replaces_the_one_that_was_waiting_and_other_frames_stay(self):
+        gate, sent = threading.Event(), []
+
+        class Slow:
+            def send(self, dst, frame):
+                sent.append(frame)
+                gate.wait(5)
+
+        out = _Outbound("n1", Slow(), 64, lambda: None, lambda: None)
+        out.start()
+        frame = self.frames()
+        ae = lambda tag: frame(msg.AppendEntries(1, "n0", 0, 0, (), 0, True, tag, ()), tag)
+        vote = frame(msg.VoteReply(1, True), 99)
+        out.put(vote)  # the thread takes this one and blocks inside send
+        self.assertTrue(wait_for(lambda: len(sent) == 1))
+        for tag in (1, 2, 3):
+            out.put(ae(tag))
+        out.put(vote)
+        gate.set()
+        self.assertTrue(wait_for(lambda: len(sent) == 3))
+        out.stop()
+        kinds = [f[5] for f in sent]
+        self.assertEqual(kinds, [4, 5, 4])  # the vote, then only the latest heartbeat, then the second vote
+        self.assertEqual(msg.decode_frame(sent[1], "c")[0].seq, 3)
+
+    def test_a_full_queue_drops_and_counts(self):
+        gate, drops = threading.Event(), []
+
+        class Blocked:
+            def send(self, dst, frame):
+                gate.wait(5)
+
+        out = _Outbound("n1", Blocked(), 3, lambda: None, lambda: drops.append(1))
+        out.start()
+        frame = self.frames()
+        vote = frame(msg.VoteReply(1, True), 1)
+        out.put(vote)
+        time.sleep(0.1)  # the thread now holds one frame inside send
+        for _ in range(8):
+            out.put(vote)
+        self.assertEqual(len(drops), 5)  # 3 fit, 5 were refused
+        gate.set()
+        out.stop()
+
+    def test_a_transport_that_raises_does_not_kill_the_sender(self):
+        errors, calls = [], []
+
+        class Broken:
+            def send(self, dst, frame):
+                calls.append(1)
+                raise RuntimeError("boom")
+
+        out = _Outbound("n1", Broken(), 8, lambda: errors.append(1), lambda: None)
+        out.start()
+        frame = self.frames()
+        for i in range(3):
+            out.put(frame(msg.VoteReply(1, True), i + 1))
+            time.sleep(0.05)
+        out.stop()
+        self.assertEqual((len(calls), len(errors)), (3, 3))
+
+
+class ShutdownTest(unittest.TestCase):
+    def test_stopping_ends_the_threads_and_answers_the_waiting_callers(self):
+        cluster = Cluster(3).start()
+        before = threading.active_count()
+        self.assertTrue(wait_for(lambda: cluster.leader() and cluster.fresh()))
+        follower = next(i for i in cluster.ids if i != cluster.leader())
+        results = []
+        caller = threading.Thread(target=lambda: results.append(cluster.runtimes[follower].admin(create(), "z", timeout=5)))
+        cluster.net.isolate(follower)
+        cluster.stop()
+        caller.start()
+        caller.join(8)
+        self.assertFalse(caller.is_alive())
+        self.assertTrue(wait_for(lambda: threading.active_count() <= before - 6, 5.0), "threads are still running after stop")
+
+
+if __name__ == "__main__":
+    unittest.main()
