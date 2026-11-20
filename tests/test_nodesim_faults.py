@@ -66,7 +66,7 @@ class QueryTest(unittest.TestCase):
 
 
 class PauseTest(unittest.TestCase):
-    def test_a_paused_process_answers_nothing_and_loses_the_frames_sent_to_it(self):
+    def test_a_paused_process_answers_nothing_does_not_run_and_takes_the_waiting_frames_on_resume(self):
         sim, leader = stable()
         victim = next(i for i in sim.ids if i != leader)
         sim.pause(victim)
@@ -78,6 +78,26 @@ class PauseTest(unittest.TestCase):
         self.assertEqual(sim.nodes[victim].raft.last_applied, applied)  # it did not run
         sim.resume(victim)
         self.assertTrue(sim.run_until(lambda: sim.nodes[victim].raft.last_applied == sim.nodes[leader].raft.last_applied, 5000))
+
+    def test_a_heartbeat_that_waited_in_a_paused_process_does_not_make_it_fresh(self):
+        """The finding of the first chaos run on Ray: a follower paused for seconds takes the heartbeats that queued up when it wakes.
+        Handled with the time they arrived they have expired; handled with the time they are taken they make the node claim Fresh
+        with data it has not updated for the whole pause."""
+        def run(arrival_stamps):
+            sim, leader = stable(arrival_stamps=arrival_stamps)
+            follower = next(i for i in sim.ids if i != leader)
+            sim.pause(follower)
+            for k in range(3):
+                put = ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(bytes([10, 0, 1, k]))]))))
+                req = sim.admin(leader, put, "more-%d" % k)
+                self.assertTrue(sim.run_until(lambda: bool(sim.outcomes(req)), 2000))
+            sim.run_for(3000)
+            sim.resume(follower)
+            sim.run_for(50)
+            return [v for v in sim.violations if "lease" in v]
+
+        self.assertEqual(run(True), [])
+        self.assertTrue(run(False), "the check should find the old way of taking a frame")
 
     def test_a_paused_leader_finds_on_waking_that_it_has_no_majority_and_does_not_claim_to_be_fresh(self):
         """SC-11: the clock of a stopped process keeps running, so on waking its acknowledgements are old."""

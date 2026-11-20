@@ -36,11 +36,12 @@ from p18.adapters.storage_mem import MemFileStore
 from p18.core.store import Meta, recover
 
 TICK_MS = 10
+HELD_LIMIT = 1024  # the size of the inbox of the runtime
 
 
 class NodeSim:
     def __init__(self, n=3, seed=0, config: raft.Config = raft.Config(), loss=0.0, dup=0.0, delay=(1, 30), drift=0.01,
-                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", sink_factory=None, **node_options):
+                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", sink_factory=None, arrival_stamps=True, **node_options):
         self.seed = seed
         self.rng = random.Random(seed)
         self.cfg = config
@@ -62,6 +63,8 @@ class NodeSim:
         self.groups: Optional[List[set]] = None
         self.violations: List[str] = []
         self.paused: set = set()  # processes that are stopped but keep their memory (SIGSTOP)
+        self.held: Dict[str, list] = {i: [] for i in self.ids}  # frames that reached a paused node: (its clock on arrival, frame)
+        self.arrival_stamps = arrival_stamps  # True: a frame is handled with the time it arrived, as the runtime does. False: with the time it is taken from the queue
         self.views: Dict[str, object] = {}
         self.replies: Dict[object, tuple] = {}  # req_id -> (time, node, outcome)
         self.requests: Dict[object, tuple] = {}  # req_id -> (op_id, principal, digest)
@@ -137,6 +140,8 @@ class NodeSim:
         self.saved[node_id] = raft.Restored(core.raft.term, core.raft.voted_for, tuple(core.raft.log))
         self.nodes[node_id] = None
         self.views.pop(node_id, None)
+        self.held[node_id] = []
+        self.paused.discard(node_id)
         self.files[node_id].crash()
 
     def log_of(self, node_id):
@@ -161,7 +166,18 @@ class NodeSim:
             self.paused.add(node_id)
 
     def resume(self, node_id):
+        """Let a paused process go on. It first takes the frames that arrived while it was stopped, in order, as it would from its socket."""
+        if node_id not in self.paused:
+            return
         self.paused.discard(node_id)
+        held, self.held[node_id] = self.held[node_id], []
+        for arrived, frame in held:
+            core = self.nodes[node_id]
+            if core is None:
+                break
+            stamp = arrived if self.arrival_stamps else self.local(node_id)
+            self._do(node_id, core.handle(nodemod.Frame(stamp, frame)))
+            self._after_event(node_id)
 
     def set_drift(self, node_id, rate):
         """Make the clock of a node run at ``rate`` times real time, without a jump."""
@@ -378,7 +394,10 @@ class NodeSim:
             elif kind == "frame":
                 dst, src, frame = data
                 core = self.nodes[dst]
-                if core is not None and dst not in self.paused:  # a stopped process receives nothing: the frame is lost
+                if core is not None and dst in self.paused:  # a stopped process does not read: the frame waits in its socket buffer
+                    if len(self.held[dst]) < HELD_LIMIT:
+                        self.held[dst].append((self.local(dst), frame))
+                elif core is not None:
                     self._do(dst, core.handle(nodemod.Frame(self.local(dst), frame)))
                     self._after_event(dst)
             elif kind == "call":
