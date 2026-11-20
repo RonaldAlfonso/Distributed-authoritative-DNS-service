@@ -312,17 +312,32 @@ The node checks, in this order: the body is within the size limit; the key ID is
 
 ### 8.3 Authorization
 
-Each identity has a **key** and a list of **grants**. A grant names a zone or `*` and a set of permissions:
+Each identity has a **key** and a list of **grants**. A grant names a zone or `*` and a set of permissions. A grant on a zone covers that zone only, not the zones below it, and the permissions are independent: none implies another.
 
 | Permission | Allows |
 |------------|--------|
-| `read` | `GET` requests for the zone (and `status`, which needs `read` on any zone or `*`) |
+| `read` | `GET` requests for the zone (and `status`, the list of zones and the state of an operation, which need `read` on any zone or `*`) |
 | `write` | `put_rrset`, `delete_rrset` and `batch` in the zone |
 | `zone_admin` | `create_zone` and `delete_zone` for the zone |
 
 The check happens **at the leader, before appending** [R4.2]. It uses the identity from the signature, and the leader writes the principal into the entry. Applying an entry never checks permissions, so the result does not depend on the key file of the node that applies it. Changing a permission affects the next requests and never an entry that is already in the log.
 
-The identities live in a file that every node reads, `admin-keys.json`, with the same content on every node and permission 0600 (owner only). A key is 32 random bytes from `secrets` or the operating system. Replacing a key means editing the file on every node and asking each to re-read it. Storing identities in the replicated state is possible but not done here: it makes the first administrator a bootstrap problem [proposal].
+The identities live in a file that every node reads, `admin-keys.json`, with the same content on every node and permission 0600 (owner only). A key is 32 random bytes from `secrets` or the operating system. Storing identities in the replicated state is possible but not done here: it makes the first administrator a bootstrap problem [proposal]. The file is plain JSON, read by `p18.core.auth.read_keys`:
+
+```json
+{"format": 1,
+ "identities": [
+   {"principal": "alice",
+    "keys": {"alice-2026-11": "<64 lowercase hexadecimal digits>"},
+    "grants": [{"zone": "example.com.", "allow": ["read", "write"]},
+               {"zone": "*", "allow": ["read"]}]}]}
+```
+
+- Principals and key IDs have 1 to 64 characters from `A-Z a-z 0-9 - _`, like operation IDs. The principal is what the leader writes into the entry.
+- An identity may hold several keys, so a key is replaced without a pause: add the new key to the file on every node, move the clients to it, then remove the old one.
+- A key ID appears once in the file, and so does a secret: two identities that shared a secret could sign as each other.
+- A zone is written with its final dot, or as `*`.
+- Unknown fields, a repeated field, a fraction and an unknown `format` are errors. Any error refuses the whole file, with the place of the first fault, so a typing mistake never leaves a node with other permissions than the operator meant.
 
 ### 8.4 Replay protection
 
@@ -378,7 +393,7 @@ In the first delivery the nodes are Ray actors and the messages travel on Ray's 
 | ID | Question | Issue |
 |----|----------|-------|
 | Q17 | Returning a damaged node to service. A wiped node that may have voted needs a safe way back, which in Raft is a membership change with a new identity. Delivery 1 only stops and reports | ADR N7, team |
-| Q18 | Where the identities and keys live and how a key is rotated. The file model needs an edit on every node. A replicated model needs a bootstrap rule | AR-01 |
+| Q18 | Where the identities and keys live. The file model needs an edit on every node (a key is replaced without a pause by giving the identity a second key, section 8.3). A replicated model needs a bootstrap rule | AR-01 |
 | Q19 | Authentication of messages between nodes while they are Ray actors, and whether Ray's own channel is a sufficient trust boundary. Not evaluated | AR-01 |
 | Q20 | Whether TLS is an option offered to the deployment, and how it is tested without outside certificate tools | AR-01, TS-01 |
 | Q21 | Whether the system must also expose the zone through DNS zone transfer (AXFR). The requirements leave it out | RQ-01 |
