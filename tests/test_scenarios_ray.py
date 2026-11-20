@@ -40,6 +40,24 @@ class ScenariosOnRay(unittest.TestCase):
                 report = run_scenario_ray(load(name))
                 self.assertTrue(report.passed, str(report))
 
+    def test_a_run_leaves_its_files_and_the_nodes_their_events(self):
+        import tempfile
+
+        from p18.adapters.scenario_ray import run_scenario_ray
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = os.path.join(tmp, "run")
+            report = run_scenario_ray(load("sc-01-follower-restart"), run_dir)
+            self.assertTrue(report.passed, str(report))
+            files = sorted(os.listdir(run_dir))
+            self.assertEqual(files, ["events-n0.jsonl", "events-n1.jsonl", "events-n2.jsonl", "faults.jsonl", "history.jsonl", "metrics.json", "scenario.json", "verdict.json"])
+            result = json.loads(Path(run_dir, "verdict.json").read_text())
+            self.assertEqual((result["passed"], result["conditions"]["level"]), (True, 3))
+            self.assertIsNotNone(result["conditions"]["ray"])
+            roles = [json.loads(l) for f in files if f.startswith("events-") for l in Path(run_dir, f).read_text().splitlines()]
+            self.assertTrue(any(e["event"] == "role" and e["role"] == "leader" for e in roles))
+            self.assertEqual(len(json.loads(Path(run_dir, "metrics.json").read_text())["recoveries"]), 1)
+
     def test_a_wrong_expectation_fails_and_says_why(self):
         from p18.adapters.scenario_ray import run_scenario_ray
 

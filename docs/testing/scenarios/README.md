@@ -31,6 +31,28 @@ the defaults), a window in which something must hold shrinks by that at both end
 process. Write a file so that it holds at both levels: give windows room, and ask for `min` answers that fit the shrunk window.
 `tests/test_scenarios_ray.py` runs six scenarios by default; `P18_LEVEL3=all` runs all of them.
 
+## Running from the command line, and what a run leaves
+
+```
+PYTHONPATH=src python3 -m p18.adapters.scenario_cli docs/testing/scenarios/sc-02-leader-crash.json
+PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m p18.adapters.scenario_cli --level 3 --repeat 5 docs/testing/scenarios/sc-0*.json
+```
+
+`--repeat N` runs a scenario N times and it passes only if every run passes (5 of 5 for acceptance, test-plan section 9). On the
+simulator the runs use the seeds `seed` to `seed + N - 1`; on Ray they are the same scenario each time. The exit status is 0 if
+everything passed, 1 if a scenario failed (the report and the directory of the evidence are printed) and 2 if a file is unreadable.
+
+Every run writes a directory under `--runs` (default `runs/`, ignored by git):
+
+| File | Content |
+|------|---------|
+| `scenario.json` | The scenario as it ran; it can be run again |
+| `faults.jsonl` | Every command executed, with its time and, if it failed, the error |
+| `history.jsonl` | What an observer saw: `q` DNS answers, `w` replies to requests, `s` status samples |
+| `events-<node>.jsonl` | What each node reported through its sink (roles, divergence, stops). `t` is the node's clock: simulated ms on the simulator, wall ms on Ray; `verdict.json` gives the stable start on that clock (`t0_ms`, `t0_wall_ms`) |
+| `metrics.json` | Answers by class and node, share of AA by regime, leaders seen, time without a fresh leader, replication lag, time from `restart` to Fresh, requests by final status |
+| `verdict.json` | Each invariant and each check with pass or fail and the evidence, and the conditions: commit, Python, Ray, platform, load average |
+
 ## Time and names
 
 - Times are milliseconds from the moment the group is **stable**: a leader exists and every node is Fresh. That is time 0.
