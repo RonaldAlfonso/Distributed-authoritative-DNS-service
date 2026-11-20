@@ -15,6 +15,22 @@ print(run_scenario(scenario))
 
 The same seed gives the same run, byte for byte. A failing seed is kept as a file.
 
+## Two levels
+
+The same file runs on the simulator (level 2, simulated time, exact) and on Ray (level 3, real actors and real time):
+
+```python
+from p18.adapters.scenario_ray import run_scenario_ray   # needs Ray: ~/.venvs/p18-ray/bin/python
+print(run_scenario_ray(scenario))
+```
+
+On Ray every node is an actor with its own files; faults are commands to the nodes; `kill` stops the actor and `restart` creates it
+again with the same files. Each DNS answer is asked of the node through the actor, which answers as the front end does and says in
+which regime it did. A run is not exact to the millisecond: timing checks allow one heartbeat plus the sampling period (200 ms with
+the defaults), a window in which something must hold shrinks by that at both ends, and a restart takes the time of starting a
+process. Write a file so that it holds at both levels: give windows room, and ask for `min` answers that fit the shrunk window.
+`tests/test_scenarios_ray.py` runs six scenarios by default; `P18_LEVEL3=all` runs all of them.
+
 ## Time and names
 
 - Times are milliseconds from the moment the group is **stable**: a leader exists and every node is Fresh. That is time 0.

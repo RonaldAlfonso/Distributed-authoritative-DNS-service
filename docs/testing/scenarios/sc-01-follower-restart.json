@@ -54,7 +54,7 @@
       "check": "regime",
       "node": "$follower",
       "between": [
-        4300,
+        7000,
         9000
       ],
       "is": "fresh"
@@ -72,7 +72,7 @@
     },
     {
       "check": "converged",
-      "within_ms": 3000,
+      "within_ms": 5000,
       "after": "restart"
     }
   ]

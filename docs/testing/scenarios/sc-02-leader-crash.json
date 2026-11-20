@@ -48,25 +48,25 @@
       "check": "answers",
       "node": "$follower",
       "from": 2400,
-      "to": 2900,
+      "to": 3100,
       "name": "www.example.test.",
       "qtype": 1,
       "regime": "stale",
       "rcode": "NOERROR",
       "aa": true,
-      "min": 3
+      "min": 2
     },
     {
       "check": "answers",
       "node": "$follower2",
       "from": 2400,
-      "to": 2900,
+      "to": 3100,
       "name": "www.example.test.",
       "qtype": 1,
       "regime": "stale",
       "rcode": "NOERROR",
       "aa": true,
-      "min": 3
+      "min": 2
     }
   ]
 }
