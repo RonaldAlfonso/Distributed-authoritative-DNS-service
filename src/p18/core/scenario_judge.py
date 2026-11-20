@@ -15,7 +15,10 @@ A ``History`` holds:
   (``(zone, version, hash)`` for every zone). A paused node has regime ``down`` but its true role;
 - ``writes``: for each operation ID, every reply to every request sent, ``(t, node, outcome)``, oldest first, where the outcome
   has ``status``, ``code``, ``version``, ``index`` and ``duplicate``;
-- ``faults``: the commands that were executed, ``{"t", "do", ...}``.
+- ``faults``: the commands that were executed, ``{"t", "do", ...}``. A ``flood`` entry also holds what the run learned about it:
+  ``sent`` and ``refused_by_node``, the number of requests the flooded node itself refused;
+- ``probes``: a client of a flooded node, asking at a steady pace over the real socket or HTTP and recording whether it got
+  a normal answer (``ok``), an explicit refusal (``refused``), another answer (``error``) or nothing (``timeout``).
 
 Timing checks allow ``tolerance_ms``. A window in which something must hold (``regime``, ``answers``) shrinks by that much at both
 ends, because the change may come a little late and go a little early; a time within which something must happen (``leader_elected``,
@@ -53,6 +56,7 @@ class History:
     writes: dict = field(default_factory=dict)
     faults: list = field(default_factory=list)
     expect: tuple = ()
+    probes: list = field(default_factory=list)  # level 3, during a flood: {"t", "node", "kind", "result"}; result is ok, refused, error or timeout
     tolerance_ms: float = 0  # at level 3 the clocks and the sampling are not exact: one heartbeat plus the sampling period (test-plan 5.1)
 
     def node(self, ref: str) -> str:
@@ -413,7 +417,34 @@ def _check_accepted_at_least(h, check, found):
     return len(accepted) >= check["count"], "%d accepted" % len(accepted)
 
 
+def _check_probes(h, check, found):
+    node, kind = h.node(check["node"]), check["kind"]
+    low, high = check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
+    chosen = [p for p in h.probes if p["node"] == node and p["kind"] == kind and low <= p["t"] <= high]
+    if not chosen:
+        return False, "no probe of %s between %d and %d" % (node, low, high)
+    answered = sum(1 for p in chosen if p["result"] in ("ok", "refused", "error")) / len(chosen)
+    ok = sum(1 for p in chosen if p["result"] == "ok") / len(chosen)
+    detail = "%d probes: %.0f%% answered, %.0f%% normally" % (len(chosen), answered * 100, ok * 100)
+    if "answered_at_least" in check and answered < check["answered_at_least"]:
+        return False, detail + ", expected answered at least %.0f%%" % (check["answered_at_least"] * 100)
+    if "ok_at_least" in check and ok < check["ok_at_least"]:
+        return False, detail + ", expected normal at least %.0f%%" % (check["ok_at_least"] * 100)
+    return True, detail
+
+
+def _check_flood(h, check, found):
+    node, kind = h.node(check["node"]), check["kind"]
+    floods = [f for f in h.faults if f["do"] == "flood" and h.node(f["node"]) == node and f["kind"] == kind]
+    if not floods:
+        return False, "no %s flood of %s ran" % (kind, node)
+    refused = sum(f.get("refused_by_node", 0) for f in floods)
+    return refused >= check["refused_at_least"], "%d requests refused by %s (%d sent)" % (refused, node, sum(f.get("sent", 0) for f in floods))
+
+
 _CHECKS = {
+    "probes": _check_probes,
+    "flood": _check_flood,
     "invariants": _check_invariants,
     "regime": _check_regime,
     "leader_elected": _check_leader_elected,

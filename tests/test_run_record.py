@@ -107,6 +107,54 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(metrics(h)["ms_without_a_fresh_leader"], 200)
 
 
+class FloodChecksTest(unittest.TestCase):
+    """The checks of SC-12 on a history made by hand: what a probe saw, and what the flooded node refused."""
+
+    def run_check(self, check, probes=(), floods=()):
+        from p18.core.scenario_judge import evaluate
+
+        h = history(probes=list(probes), faults=list(floods))
+        return evaluate(h, check, {})
+
+    def probe(self, t, result, kind="dns", node="n1"):
+        return {"t": t, "node": node, "kind": kind, "result": result}
+
+    def test_the_share_of_probes_answered_and_ok(self):
+        probes = [self.probe(100, "ok"), self.probe(200, "refused"), self.probe(300, "timeout"), self.probe(400, "ok")]
+        base = {"check": "probes", "node": "n1", "kind": "dns", "from": 0, "to": 500}
+        self.assertTrue(self.run_check({**base, "answered_at_least": 0.75}, probes).ok)
+        self.assertFalse(self.run_check({**base, "answered_at_least": 0.8}, probes).ok)
+        self.assertTrue(self.run_check({**base, "ok_at_least": 0.5}, probes).ok)
+        self.assertFalse(self.run_check({**base, "ok_at_least": 0.75}, probes).ok)
+
+    def test_probes_outside_the_window_or_of_another_kind_do_not_count(self):
+        probes = [self.probe(100, "timeout"), self.probe(900, "ok"), self.probe(950, "ok", kind="admin")]
+        check = {"check": "probes", "node": "n1", "kind": "dns", "from": 800, "to": 1000, "ok_at_least": 1.0}
+        self.assertTrue(self.run_check(check, probes).ok)
+        self.assertFalse(self.run_check({**check, "from": 0, "to": 200}, probes[:1] + probes[1:]).ok)
+
+    def test_no_probe_in_the_window_fails_and_says_so(self):
+        result = self.run_check({"check": "probes", "node": "n1", "kind": "dns", "from": 0, "to": 50, "ok_at_least": 0}, [self.probe(100, "ok")])
+        self.assertFalse(result.ok)
+        self.assertIn("no probe", result.detail)
+
+    def test_the_node_must_have_refused_at_least_that_many(self):
+        flood = {"t": 10, "do": "flood", "node": "n1", "kind": "dns", "sent": 5000, "refused_by_node": 40}
+        check = {"check": "flood", "node": "n1", "kind": "dns", "refused_at_least": 40}
+        self.assertTrue(self.run_check(check, floods=[flood]).ok)
+        self.assertFalse(self.run_check({**check, "refused_at_least": 41}, floods=[flood]).ok)
+        self.assertFalse(self.run_check({**check, "kind": "admin"}, floods=[flood]).ok)
+        self.assertIn("no admin flood", self.run_check({**check, "kind": "admin"}, floods=[flood]).detail)
+
+
+class ProbeRowsTest(unittest.TestCase):
+    def test_a_probe_row_keeps_its_own_kind_apart_from_the_kind_of_the_row(self):
+        from p18.adapters.run_record import _history_rows
+
+        h = history(probes=[{"t": 5, "node": "n1", "kind": "dns", "result": "ok"}])
+        self.assertEqual(list(_history_rows(h)), [{"kind": "p", "probe": "dns", "t": 5, "node": "n1", "result": "ok"}])
+
+
 class RunDirectoryTest(unittest.TestCase):
     def test_a_run_leaves_its_files(self):
         with tempfile.TemporaryDirectory() as tmp:
