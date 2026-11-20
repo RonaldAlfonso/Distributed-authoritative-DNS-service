@@ -7,7 +7,7 @@ from p18.core.codec import A, CLASS_IN, SOA, TXT, Header, Message, NameData, Que
 from p18.core.names import parse_name
 from p18.core.resolver import resolve
 from p18.core.state import command_from_bytes
-from p18.core.store import Store
+from p18.core.store import Hint, Meta, Snapshot, recover
 from p18.core.view import Regime, regime
 
 ZONE = None
@@ -363,12 +363,57 @@ class RestartTest(unittest.TestCase):
         self.assertEqual(ask(sim, victim, "b3.example.com.").answers[0].rdata, a("10.0.4.3"))
         self.assertEqual(sim.violations, [])
 
+    def test_a_node_restarted_from_the_snapshot_and_hint_on_its_disk_starts_from_them(self):
+        """The files layer of DS-03 6.5: the node reads the newest snapshot and the hint, rebuilds its state from them and the log, and then
+        replays only what came after."""
+        sim = NodeSim(3, seed=7)
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        for i in range(5):
+            submit(sim, leader, put("a%d.example.com." % i, TYPE_A, 60, a("10.0.3.%d" % i)), "a%d" % i)
+        converge(sim)
+        victim = next(i for i in sim.ids if i != leader)
+        index, body = sim.take_snapshot(victim)
+        term = sim.nodes[victim].raft.log[index - 1].term
+        for i in range(3):
+            submit(sim, leader, put("b%d.example.com." % i, TYPE_A, 60, a("10.0.4.%d" % i)), "b%d" % i)
+        converge(sim)
+        commit = sim.nodes[victim].raft.commit_index
+        expected, last = sim.nodes[victim].state.digests(), sim.nodes[victim].raft.last_applied
+        sim.crash(victim)
+        store = recover(sim.files[victim], Meta(victim, "sim"))[0].store  # what the node would have written before it stopped
+        store.save_snapshot(Snapshot(index, term, body))
+        store.save_hint(Hint(1000, commit))
+        sim.restart(victim)
+        core = sim.nodes[victim]
+        self.assertEqual((core.raft.last_applied, core.state.last_applied), (commit, commit))  # the hint says how far the state goes
+        self.assertEqual(core.state.digests(), expected)
+        applied = sum(v for (name, _), v in core.counters.items() if name == "entry_applied")
+        self.assertEqual(applied, 0)  # nothing was applied again: the state was rebuilt before the node started
+        settle(sim)
+        converge(sim)
+        self.assertEqual(sim.violations, [])
+
+    def test_a_snapshot_that_cannot_be_loaded_stops_the_start(self):
+        files = MemFileStore()
+        store = recover(files, Meta("n0", "sim"))[0].store
+        store.save_hard_state(1, None)
+        store.replace_log_suffix(1, [raft.Entry(1, None)])
+        store.save_snapshot(Snapshot(1, 1, b"{}"))  # the store does not look inside: the node finds it is not a state
+        store.save_hint(Hint(0, 1))
+        recovered, error = recover(files, Meta("n0", "sim"))
+        self.assertIsNone(error)
+        state, problem = nodemod.restore_state(recovered)
+        self.assertIsNone(state)
+        self.assertIn("snapshot", problem)
+
     def test_a_restored_state_that_does_not_match_the_log_is_refused(self):
         config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=raft.Config())
-        opened, error = Store.open(MemFileStore())
+        recovered, error = recover(MemFileStore(), Meta("n0", "sim"))
         self.assertIsNone(error)
         with self.assertRaises(ValueError):
-            nodemod.NodeCore(config, opened[0], lambda lo, hi: lo, restored=raft.Restored(applied=3))  # no state for 3 applied entries
+            nodemod.NodeCore(config, recovered.store, lambda lo, hi: lo, restored=raft.Restored(applied=3))  # no state for 3 applied entries
 
     def test_the_whole_group_can_restart_and_keeps_what_was_committed(self):
         sim = NodeSim(3, seed=8)

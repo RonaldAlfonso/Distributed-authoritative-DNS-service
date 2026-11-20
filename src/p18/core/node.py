@@ -487,6 +487,26 @@ class NodeCore:
         return out
 
 
+def restore_state(recovered) -> tuple:
+    """The state a node starts from, built from what ``store.recover`` read back (DS-03 6.5): the newest good snapshot, then the entries
+    of the log after it up to ``restored.applied``. ``(None, None)`` for a node with nothing applied, which starts empty. Otherwise
+    ``(state, None)``, or ``(None, reason)`` if the snapshot or an entry cannot be applied: the node must not start then."""
+    restored = recovered.restored
+    if restored.applied == 0:
+        return None, None
+    state = ReplicatedState()
+    if recovered.snapshot is not None:
+        state, error = ReplicatedState.from_snapshot(recovered.snapshot.state)
+        if error is not None:
+            return None, "the snapshot cannot be loaded: %s" % error
+        if state.last_applied != recovered.snapshot.index:
+            return None, "the snapshot says index %d, its state says %d" % (recovered.snapshot.index, state.last_applied)
+    for index in range(state.last_applied + 1, restored.applied + 1):
+        entry = restored.log[index - 1]
+        state.apply(index, entry.term, command_from_bytes(entry.command))
+    return state, None
+
+
 def _counter_name(key) -> str:
     name, labels = key
     return name + "".join(",%s=%s" % pair for pair in labels)

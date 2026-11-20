@@ -33,7 +33,7 @@ from p18.core.state import OP, ReplicatedState
 from p18.core.view import Regime, regime
 
 from p18.adapters.storage_mem import MemFileStore
-from p18.core.store import Store
+from p18.core.store import Meta, recover
 
 TICK_MS = 10
 
@@ -96,14 +96,18 @@ class NodeSim:
         self.boot[node_id] = self.t
         peers = tuple(i for i in self.ids if i != node_id)
         config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, **self.node_options)
-        opened, error = Store.open(self.files[node_id])
+        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster))
         if error is not None:
             self._violate(f"recovery: {node_id} cannot start: {error}")
             return
-        store, restored = opened
-        if restored != self.saved[node_id]:
+        store, restored = recovered.store, recovered.restored
+        saved = self.saved[node_id]
+        if (restored.term, restored.voted_for, restored.log) != (saved.term, saved.voted_for, saved.log):
             self._violate(f"durability: {node_id} read back other term, vote or log than it had when it stopped")
-        state = None
+        state, problem = nodemod.restore_state(recovered)  # from the snapshot and the hint on its disk, if it has them
+        if problem is not None:
+            self._violate(f"recovery: {node_id} cannot start: {problem}")
+            return
         if snapshot is not None:
             applied, body = snapshot
             state, error = ReplicatedState.from_snapshot(body)

@@ -28,7 +28,7 @@ from concurrent.futures import Future
 
 from p18.core import node as nodemod
 from p18.core.names import Name
-from p18.core.store import Store
+from p18.core.store import Meta, recover
 from p18.ports.sink import NullSink
 
 from .admin_http import AdminHttp
@@ -140,14 +140,20 @@ class NodeRuntime:
 
     @classmethod
     def recover(cls, config: nodemod.NodeConfig, files, transport, **options) -> "NodeRuntime":
-        """Open the store on ``files`` (a ``FileStore``) and build the runtime from what it read back: the term, the vote and
-        the log of the previous run, which the node replays as the leader announces commits. A damaged disk raises
-        ``RecoveryError``: the node must not start on data it cannot trust (DS-03 6.5)."""
-        opened, error = Store.open(files)
+        """Recover the node from ``files`` (a ``FileStore``) as DS-03 6.5 says and build the runtime from what it read back: the term,
+        the vote, the log, and the state of the newest snapshot and the entries after it that were applied; the rest of the log is replayed
+        as the leader announces commits. A damaged disk raises ``RecoveryError``: the node must not start on data it cannot trust."""
+        recovered, error = recover(files, Meta(config.node_id, config.cluster))
         if error is not None:
             raise RecoveryError(str(error))
-        store, restored = opened
-        return cls(config, store, transport, restored=restored, **options)
+        state, problem = nodemod.restore_state(recovered)
+        if problem is not None:
+            raise RecoveryError(problem)
+        sink = options.get("sink")
+        for note in recovered.notes:  # what recovery repaired or skipped
+            if sink is not None:
+                sink.log({"event": "recovery", "node": config.node_id, "note": note})
+        return cls(config, recovered.store, transport, restored=recovered.restored, state=state, **options)
 
     # --- lifecycle ---------------------------------------------------------------------------
 
