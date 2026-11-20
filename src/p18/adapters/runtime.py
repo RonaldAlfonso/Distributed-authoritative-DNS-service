@@ -28,6 +28,8 @@ from concurrent.futures import Future
 
 from p18.core import node as nodemod, store as storemod
 from p18.core.names import Name
+from p18.core.resolver import resolve
+from p18.core.view import regime
 from p18.ports.sink import NullSink
 
 from .admin_http import AdminHttp
@@ -250,6 +252,18 @@ class NodeRuntime:
         except Exception:
             self._drop_future(req_id)
             return None
+
+    def observe(self, query: bytes):
+        """Answer a DNS query as the front end would and say in which regime the node was when it did: what a test needs to judge
+        the answer. ``None`` if the node has no view yet or is paused (a stopped process answers nothing)."""
+        view = self._view
+        if view is None or (self.faults is not None and self.faults.paused):
+            return None
+        now = self._clock()
+        reply = resolve(view, now, query, True)
+        if reply is None:
+            return None
+        return {"reply": reply, "regime": regime(view, now).value, "divergent": bool(view.divergent)}
 
     def fault(self, command: dict, timeout: float = 5.0) -> dict:
         """Apply a fault command (see ``faults``). Only a node started with ``faults`` takes them."""
