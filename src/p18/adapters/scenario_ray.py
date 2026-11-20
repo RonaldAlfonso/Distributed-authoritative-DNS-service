@@ -18,6 +18,7 @@ vote and log back from disk. A restart takes the time of starting a process, whi
 """
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import threading
@@ -44,6 +45,7 @@ class _RayRun:
         self.sc, self.cluster = scenario, cluster
         self.ids = list(cluster.ids)
         self.t0 = 0.0
+        self.t0_wall_ms = 0.0
         self.aliases: dict = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -83,7 +85,7 @@ class _RayRun:
         c = self.cluster
         if not c.wait_until(lambda: c.leader() is not None and c.all_fresh(), STABLE_TIMEOUT_S):
             return "the group did not become stable within %d s" % STABLE_TIMEOUT_S
-        self.t0 = time.monotonic()
+        self.t0, self.t0_wall_ms = time.monotonic(), time.time() * 1000.0
         leader = c.leader()
         self.aliases = {"$leader": leader}
         for position, node in enumerate(i for i in self.ids if i != leader):
@@ -331,13 +333,17 @@ def _history(run: _RayRun) -> History:
             sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, tolerance_ms=heartbeat + SAMPLE_MS)
 
 
-def run_scenario_ray(scenario: Scenario) -> Report:
-    """Run a scenario on Ray and judge it. Starts and stops its own group of actors, with files in a directory of its own."""
+def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
+    """Run a scenario on Ray and judge it. Starts and stops its own group of actors, with files in a directory of its own.
+    With ``run_dir`` the files of the run are written there (``run_record``), the events of the nodes among them."""
     from .cluster import RayCluster
 
     report = Report(scenario.name)
     data_dir = tempfile.mkdtemp(prefix="p18-scenario-")
-    cluster = RayCluster(scenario.nodes, cluster="scn", raft_config=raft.Config(**scenario.params), data_dir=data_dir, faults=True, fault_seed=scenario.seed)
+    if run_dir is not None:
+        os.makedirs(run_dir, exist_ok=True)
+    cluster = RayCluster(scenario.nodes, cluster="scn", raft_config=raft.Config(**scenario.params), data_dir=data_dir, faults=True, fault_seed=scenario.seed,
+                         events_dir=run_dir)
     try:
         cluster.start()
         run = _RayRun(scenario, cluster)
@@ -351,6 +357,12 @@ def run_scenario_ray(scenario: Scenario) -> Report:
         for f in errors:
             report.results.append(CheckResult("fault %s" % f["do"], False, f["error"]))
         report.stats = {"queries": len(run.queries), "requests": len(run.writes), "samples": len(run.samples), "faults": len(run.faults_log)}
+        if run_dir is not None:
+            from .run_record import write_run
+
+            write_run(run_dir, scenario, history, report, 3, None,
+                      {"seed": scenario.seed, "clock": "wall ms since the epoch for the t of an event; every other time is ms since the stable start",
+                       "t0_wall_ms": run.t0_wall_ms})
         return report
     finally:
         cluster.shutdown()

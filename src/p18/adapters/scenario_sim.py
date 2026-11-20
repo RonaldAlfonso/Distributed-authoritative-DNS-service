@@ -20,6 +20,7 @@ from p18.core.names import parse_name
 from p18.core.scenario import Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
 
+from .jsonl_sink import JsonlSink
 from .nodesim import NodeSim
 
 SAMPLE_MS = 100
@@ -36,11 +37,12 @@ def _name(text: str):
 class _Run:
     """One execution of a scenario. Holds the simulator and everything recorded from it."""
 
-    def __init__(self, scenario: Scenario) -> None:
+    def __init__(self, scenario: Scenario, record_events: bool = False) -> None:
         self.sc = scenario
         params = {k: v for k, v in scenario.params.items()}
         self.config = raft.Config(**params) if params else raft.Config()
-        self.sim = NodeSim(scenario.nodes, scenario.seed, self.config, admin_timeout_ms=2000)
+        self.sim = NodeSim(scenario.nodes, scenario.seed, self.config, admin_timeout_ms=2000,
+                           sink_factory=(lambda node_id, clock: JsonlSink(None, clock)) if record_events else None)
         self.t0 = 0.0
         self.aliases: dict = {}
         self.queries: list = []
@@ -255,9 +257,9 @@ def _history(run: "_Run") -> History:
                    run.queries, run.samples, writes, run.faults_log, run.sc.expect)
 
 
-def run_scenario(scenario: Scenario) -> Report:
-    """Run a scenario and judge it. See the module docstring."""
-    run = _Run(scenario)
+def run_scenario(scenario: Scenario, run_dir: str | None = None) -> Report:
+    """Run a scenario and judge it. With ``run_dir`` the files of the run are written there (``run_record``)."""
+    run = _Run(scenario, record_events=run_dir is not None)
     report = Report(scenario.name)
     problem = run.start()
     if problem:
@@ -266,4 +268,9 @@ def run_scenario(scenario: Scenario) -> Report:
     history = _history(run)
     judge(history, report, _simulator_findings(run.sim))
     report.stats = {"queries": len(run.queries), "write_attempts": len(run.attempts), "committed": run.sim.max_commit, "samples": len(run.samples)}
+    if run_dir is not None:
+        from .run_record import write_run
+
+        write_run(run_dir, scenario, history, report, 2, {node: sink.records for node, sink in run.sim.sinks.items()},
+                  {"seed": scenario.seed, "clock": "simulated ms; the t of an event is on the same clock, and t0_ms is the stable start", "t0_ms": run.t0})
     return report
