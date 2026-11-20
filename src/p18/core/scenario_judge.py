@@ -17,6 +17,10 @@ A ``History`` holds:
   has ``status``, ``code``, ``version``, ``index`` and ``duplicate``;
 - ``faults``: the commands that were executed, ``{"t", "do", ...}``.
 
+Timing checks allow ``tolerance_ms``. A window in which something must hold (``regime``, ``answers``) shrinks by that much at both
+ends, because the change may come a little late and go a little early; a time within which something must happen (``leader_elected``,
+``stepped_down``, ``converged``) grows by it. It is 0 on the simulator, where time is exact.
+
 Invariants hold for every run. A violation names the invariant, the time and the node, so the reader can go to the place.
 ``judge`` also takes violations found by the simulator's own checks, which see more than a client does, and adds them.
 """
@@ -49,6 +53,7 @@ class History:
     writes: dict = field(default_factory=dict)
     faults: list = field(default_factory=list)
     expect: tuple = ()
+    tolerance_ms: float = 0  # at level 3 the clocks and the sampling are not exact: one heartbeat plus the sampling period (test-plan 5.1)
 
     def node(self, ref: str) -> str:
         return self.aliases.get(ref, ref)
@@ -126,7 +131,8 @@ def _inv1_inv2_replies(h: History, add) -> None:
     INV-1: an accepted change sits at an index that is committed at the end (some node's commit index reached it), and no two
     different operations were accepted at one index.
     """
-    final_commit = max((n["commit"] for n in (h.samples[-1]["nodes"].values() if h.samples else ()) if n.get("commit") is not None), default=None)
+    last = h.samples[-1] if h.samples else None
+    final_commit = max((n["commit"] for n in (last["nodes"].values() if last else ()) if n.get("commit") is not None), default=None)
     by_index: dict = {}
     for op_id in sorted(h.writes):
         finals = [(t, node, o) for t, node, o in h.writes[op_id] if _final(o) and o.index is not None and o.code not in ("id_reused", "malformed")]
@@ -141,7 +147,7 @@ def _inv1_inv2_replies(h: History, add) -> None:
             other = by_index.setdefault(o.index, op_id)
             if other != op_id:
                 add("INV-1", "t=%.0f %s and %s were both accepted at index %d" % (t, other, op_id, o.index))
-            if final_commit is not None and o.index > final_commit:
+            if final_commit is not None and t <= last["t"] and o.index > final_commit:  # a reply after the last sample cannot be checked against it
                 add("INV-1", "t=%.0f %s was accepted at index %d, but no node had committed more than %d at the end" % (t, op_id, o.index, final_commit))
 
 
@@ -325,7 +331,7 @@ def _check_invariants(h, check, found):
 
 def _check_regime(h, check, found):
     node = h.node(check["node"])
-    low, high = check["between"]
+    low, high = check["between"][0] + h.tolerance_ms, check["between"][1] - h.tolerance_ms
     rows = [(r["t"], r["nodes"][node]["regime"]) for r in h.samples if low <= r["t"] <= high]
     if not rows:
         return False, "no sample of %s between %d and %d" % (node, low, high)
@@ -340,7 +346,7 @@ def _check_leader_elected(h, check, found):
         return False, "the fault %r the check points at did not run" % check["after"]
     among = [h.node(n) for n in check["among"]] if "among" in check else list(h.nodes)
     for row in h.samples:
-        if start <= row["t"] <= start + check["within_ms"]:
+        if start <= row["t"] <= start + check["within_ms"] + h.tolerance_ms:
             if any(row["nodes"][n].get("role") == raft.LEADER and row["nodes"][n]["regime"] == "fresh" for n in among):
                 return True, "after %.0f ms" % (row["t"] - start)
     return False, "no fresh leader among %s within %d ms of t=%.0f" % (among, check["within_ms"], start)
@@ -352,13 +358,13 @@ def _check_stepped_down(h, check, found):
         return False, "the fault %r the check points at did not run" % check["after"]
     node = h.node(check["node"])
     for row in h.samples:
-        if start <= row["t"] <= start + check["within_ms"] and row["nodes"][node].get("role") != raft.LEADER:
+        if start <= row["t"] <= start + check["within_ms"] + h.tolerance_ms and row["nodes"][node].get("role") != raft.LEADER:
             return True, "after %.0f ms" % (row["t"] - start)
     return False, "%s was still a leader %d ms after t=%.0f" % (node, check["within_ms"], start)
 
 
 def _check_answers(h, check, found):
-    node, low, high = h.node(check["node"]), check["from"], check["to"]
+    node, low, high = h.node(check["node"]), check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
     chosen = [q for q in h.queries if q["node"] == node and low <= q["t"] <= high and ("name" not in check or q["name"] == check["name"]) and ("qtype" not in check or q["qtype"] == check["qtype"])]
     if len(chosen) < check.get("min", 1):
         return False, "%d answers from %s between %d and %d, need %d" % (len(chosen), node, low, high, check.get("min", 1))
@@ -380,7 +386,7 @@ def _check_converged(h, check, found):
     if start is None:
         return False, "the fault %r the check points at did not run" % check["after"]
     for row in h.samples:
-        if not start <= row["t"] <= start + check["within_ms"]:
+        if not start <= row["t"] <= start + check["within_ms"] + h.tolerance_ms:
             continue
         nodes = row["nodes"].values()
         if all(n["regime"] == "fresh" for n in nodes) and len({n["digests"] for n in nodes}) == 1 and len(row["leaders"]) == 1:

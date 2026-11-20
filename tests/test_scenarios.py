@@ -174,6 +174,11 @@ class TheInvariantsHaveTeeth(unittest.TestCase):
     def test_an_accepted_change_that_is_not_in_the_log(self):
         self.assertIn("INV-1", self.after(lambda h: h.writes["pair-1"].append((1.0, "n0", AdminOutcome("accepted", "applied", 9, 10_000)))))
 
+    def test_a_reply_after_the_last_sample_is_not_held_to_it(self):
+        def change(h):
+            h.writes["pair-1"].append((h.samples[-1]["t"] + 5, "n0", AdminOutcome("accepted", "applied", 9, 10_000)))
+        self.assertNotIn("INV-1", self.after(change))
+
     def test_two_operations_accepted_at_one_index(self):
         def change(h):
             index = next(o.index for _, _, o in h.writes["load-2"] if o.status == "accepted")
