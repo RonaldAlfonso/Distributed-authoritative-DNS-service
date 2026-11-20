@@ -296,12 +296,16 @@ A request that has no answer before the write timeout is Unknown. The client rea
 | Header | Content |
 |--------|---------|
 | `X-P18-Key` | The key ID of the administrator identity |
-| `X-P18-Time` | Time of the request in seconds since the Unix epoch |
-| `X-P18-Signature` | Hexadecimal HMAC-SHA256, under the key, of the string `METHOD \n path-and-query \n time \n key-id \n hex(SHA-256(body))` [S8] |
+| `X-P18-Time` | Time of the request in whole seconds since the Unix epoch, in decimal with no leading zero |
+| `X-P18-Signature` | Lowercase hexadecimal HMAC-SHA256, under the key, of the string `METHOD \n path-and-query \n time \n key-id \n hex(SHA-256(body))` [S8] |
 
-The node checks, in this order: the body is within the size limit; the key ID is known; the signature is correct, compared in constant time (`hmac.compare_digest` in Python, `hmac.Equal` in Go); the time is within the window (8.4). Any failure is Refused (`unauthenticated` or `bad_time`) with no detail about which check failed beyond the time case, and it is audited.
+The signed string is ASCII: the five fields joined by a line feed, with no line feed at the end, and the hash in lowercase hexadecimal. Each field has one form only, and none can hold a line feed, so two requests never sign the same string: the method is 1 to 16 capital letters, the path and query are exactly as in the request line (printable ASCII with no space, starting with `/`), the time is as in its header, and the key ID follows the rule of 8.3. A field in another form is `unauthenticated`.
 
-**Signed responses.** The answer carries `X-P18-Response-Signature`, the HMAC of the request signature, the status and the hash of the response body. A client that verifies it knows the answer came from a node that holds the key [S7 §5.3 does the same for answers].
+The node checks, in this order: the body is within the size limit; the key ID is known; the signature is correct, compared in constant time (`hmac.compare_digest` in Python, `hmac.Equal` in Go); the time is within the window (8.4). Any failure is Refused (`unauthenticated` or `bad_time`) with no detail about which check failed beyond the time case, and it is audited. Since the time is checked last, only a request with a correct signature can get `bad_time`.
+
+**Signed responses.** The answer carries `X-P18-Response-Signature`, the HMAC of the request signature, the status and the hash of the response body: lowercase hexadecimal HMAC-SHA256 under the same key of `request-signature \n status \n hex(SHA-256(body))`, with the status in decimal. A client that verifies it knows the answer came from a node that holds the key [S7 §5.3 does the same for answers], and that it answers this request and not an earlier one. A node signs an answer only when the request signature was correct, `bad_time` included.
+
+`p18.core.auth` implements this section and 8.4. The vectors in `tests/golden/auth.json` fix the strings and the signatures for the Go version, and are checked with `openssl`.
 
 | Option | Needs outside software | Replay | Notes |
 |--------|------------------------|--------|-------|
@@ -341,7 +345,7 @@ The identities live in a file that every node reads, `admin-keys.json`, with the
 
 ### 8.4 Replay protection
 
-- **Time window.** The leader rejects a request whose time differs from its own clock by more than **F = 300 seconds**, the value RFC 8945 recommends [S7 §10]. A larger value helps replay, and a smaller one fails when clocks differ [S7 §10]. This check is made by the leader on the request, never when applying.
+- **Time window.** The leader rejects a request whose time differs from its own clock by more than **F = 300 seconds**, the value RFC 8945 recommends [S7 §10]. Both times are compared in whole seconds, as the header carries them. A larger value helps replay, and a smaller one fails when clocks differ [S7 §10]. This check is made by the leader on the request, never when applying.
 - **Operation IDs.** Inside the window, a replayed operation has the same ID and content, and the deduplication table returns the recorded outcome without a second change (section 4.3). After the window the signature is stale. D_retain (24 hours) is far larger than 2 × F, so a replay can never meet an evicted record.
 - **We do not keep the latest time per key.** RFC 8945 suggests caching it, and says this can reject valid requests that arrive out of order [S7 §5.2.3]. The operation ID makes it unnecessary.
 - **Residual risk.** A request that was Refused before being appended (for example `not_leader`) can be replayed within the window and then applied, because it was never recorded. The `if_version` precondition limits the effect. A node that checks time needs its clock within F of the administrators' clocks.

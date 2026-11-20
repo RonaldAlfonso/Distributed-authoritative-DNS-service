@@ -1,6 +1,15 @@
-"""Who may administer the zones: identities, keys and grants (C7; DS-03 section 8.3).
+"""Who may administer the zones: signed requests, identities, keys and grants (C7; DS-03 sections 8.2 to 8.4).
 
-Every node reads the same file, ``admin-keys.json``, written by hand by whoever runs the group:
+**Signed requests.** Every administrative request carries three headers: the key ID, the time in seconds, and an
+HMAC-SHA256 under the key of five lines (``string_to_sign``): the method, the path and query, the time, the key ID and
+the SHA-256 of the body. ``authenticate`` checks a request in the order of DS-03 8.2: the size of the body, a known key
+ID, the signature (compared in constant time), then the time, which must be within 300 seconds of the node's clock.
+Every field has one form only and none can hold a line feed, so two requests never give the same signed text. The
+answer carries ``response_signature``, an HMAC of the request signature, the status and the hash of the answer, so
+an old answer cannot pass for the answer to a new request. A replay inside the window is the business of the
+operation ID (DS-03 8.4), not of this module.
+
+**Identities.** Every node reads the same file, ``admin-keys.json``, written by hand by whoever runs the group:
 
     {"format": 1,
      "identities": [
@@ -27,13 +36,26 @@ and the clock.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
+from .admin import MAX_REQUEST_BYTES
 from .names import Name, parse_name
+
+HEADER_KEY = "X-P18-Key"
+HEADER_TIME = "X-P18-Time"
+HEADER_SIGNATURE = "X-P18-Signature"
+HEADER_RESPONSE_SIGNATURE = "X-P18-Response-Signature"
+TIME_WINDOW_S = 300  # F of DS-03 8.4, the tolerance RFC 8945 recommends
+
+TOO_LARGE = "too_large"
+UNAUTHENTICATED = "unauthenticated"
+BAD_TIME = "bad_time"
 
 FORMAT_VERSION = 1
 SECRET_BYTES = 32
@@ -46,6 +68,105 @@ EVERY_ZONE = "*"
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")  # key IDs and principals: the characters of an operation ID (DS-03 4.1)
 _SECRET = re.compile(r"[0-9a-f]{%d}" % (2 * SECRET_BYTES))
+_METHOD = re.compile(r"[A-Z]{1,16}")
+_TARGET = re.compile(r"/[!-~]*")  # the path and query as sent: printable ASCII with no space
+_TIME = re.compile(r"0|[1-9][0-9]{0,11}")  # whole seconds since the Unix epoch, with no leading zero
+_SIGNATURE = re.compile(r"[0-9a-f]{64}")
+
+
+# --- signed requests (DS-03 8.2, 8.4) ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """What ``authenticate`` found. ``code`` is None when the request may go on, else its refusal (DS-03 7.1).
+
+    ``reason`` says which check failed, for the audit and the node's log. The client gets only the code."""
+
+    code: str | None
+    reason: str = ""
+    key_id: str | None = None  # the key ID the request claimed, when it is well formed
+    identity: Identity | None = None  # who signed: set when the signature is right, even if the time is not
+    signature: str | None = None  # the request signature, when right: what the response signature covers
+
+
+def string_to_sign(method: str, target: str, time_text: str, key_id: str, body: bytes) -> bytes:
+    """The text an administrator signs [DS-03 8.2]: five lines joined by a line feed, in ASCII.
+
+        METHOD \\n path-and-query \\n time \\n key-id \\n hex(SHA-256(body))
+
+    The fields must have the form ``authenticate`` checks."""
+    return "\n".join((method, target, time_text, key_id, hashlib.sha256(body).hexdigest())).encode("ascii")
+
+
+def request_signature(secret: bytes, method: str, target: str, time_text: str, key_id: str, body: bytes) -> str:
+    """The value of the X-P18-Signature header: the HMAC-SHA256 of ``string_to_sign``, in lowercase hexadecimal.
+
+    For a client. A field that ``authenticate`` would refuse is a mistake of the caller, and raises ValueError."""
+    problem = _form_problem(method, target, time_text, key_id)
+    if problem is not None:
+        raise ValueError(problem)
+    return _hmac(secret, string_to_sign(method, target, time_text, key_id, body))
+
+
+def response_signature(secret: bytes, signature: str, status: int, body: bytes) -> str:
+    """The value of the X-P18-Response-Signature header [DS-03 8.2]: the HMAC-SHA256 under the same key of
+
+        request signature \\n status \\n hex(SHA-256(answer body))
+
+    It ties the answer to the one request it answers."""
+    text = "\n".join((signature, "%d" % status, hashlib.sha256(body).hexdigest()))
+    return _hmac(secret, text.encode("ascii"))
+
+
+def authenticate(keys: Keys, method: str, target: str, key_id: str | None, time_text: str | None,
+                 signature: str | None, body: bytes, now_s: float, max_body: int = MAX_REQUEST_BYTES) -> Verdict:
+    """The checks of DS-03 8.2 and 8.4 on one request, in order: the size of the body, a known key ID, the signature,
+    and the time against ``now_s``, the node's wall clock in seconds. Header values are given as received, or None.
+
+    A request that fails before its signature is right is ``unauthenticated``, whatever the cause, so it learns
+    nothing about the keys. Only a request signed with a right key learns that its time is off (``bad_time``)."""
+    if len(body) > max_body:
+        return Verdict(TOO_LARGE, "the body has %d bytes, more than %d" % (len(body), max_body))
+    claimed = key_id if _is_id(key_id) else None
+    for header, value in ((HEADER_KEY, key_id), (HEADER_TIME, time_text), (HEADER_SIGNATURE, signature)):
+        if value is None:
+            return Verdict(UNAUTHENTICATED, "no %s header" % header, claimed)
+    problem = _form_problem(method, target, time_text, key_id)
+    if problem is None and (not isinstance(signature, str) or _SIGNATURE.fullmatch(signature) is None):
+        problem = "the signature is not 64 lowercase hexadecimal digits"
+    if problem is not None:
+        return Verdict(UNAUTHENTICATED, problem, claimed)
+    found = keys.lookup(key_id)
+    if found is None:
+        return Verdict(UNAUTHENTICATED, "unknown key ID", claimed)
+    secret, identity = found
+    if not hmac.compare_digest(_hmac(secret, string_to_sign(method, target, time_text, key_id, body)), signature):
+        return Verdict(UNAUTHENTICATED, "wrong signature", claimed)
+    skew = int(now_s) - int(time_text)  # both in whole seconds, as the header is (and as Go's Unix() gives)
+    if abs(skew) > TIME_WINDOW_S:
+        return Verdict(BAD_TIME, "the time is %d s off, more than %d" % (skew, TIME_WINDOW_S), claimed, identity,
+                       signature)
+    return Verdict(None, "", claimed, identity, signature)
+
+
+def _form_problem(method, target, time_text, key_id) -> str | None:
+    if not isinstance(method, str) or _METHOD.fullmatch(method) is None:
+        return "the method is not 1 to 16 capital letters"
+    if not isinstance(target, str) or _TARGET.fullmatch(target) is None:
+        return "the path is not printable ASCII that starts with /"
+    if not isinstance(time_text, str) or _TIME.fullmatch(time_text) is None:
+        return "the time is not whole seconds with no leading zero"
+    if not _is_id(key_id):
+        return "the key ID is not 1 to 64 characters from A-Z a-z 0-9 - _"
+    return None
+
+
+def _hmac(secret: bytes, text: bytes) -> str:
+    return hmac.new(secret, text, hashlib.sha256).hexdigest()
+
+
+# --- identities and grants (DS-03 8.3) -----------------------------------------------------------
 
 
 @dataclass(frozen=True)
