@@ -7,7 +7,7 @@ from p18.core.codec import A, CLASS_IN, SOA, TXT, Header, Message, NameData, Que
 from p18.core.names import parse_name
 from p18.core.resolver import resolve
 from p18.core.state import command_from_bytes
-from p18.core.store import Store
+from p18.core.store import Meta, recover
 from p18.core.view import Regime, regime
 
 ZONE = None
@@ -365,10 +365,10 @@ class RestartTest(unittest.TestCase):
 
     def test_a_restored_state_that_does_not_match_the_log_is_refused(self):
         config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=raft.Config())
-        opened, error = Store.open(MemFileStore())
+        recovered, error = recover(MemFileStore(), Meta("n0", "sim"))
         self.assertIsNone(error)
         with self.assertRaises(ValueError):
-            nodemod.NodeCore(config, opened[0], lambda lo, hi: lo, restored=raft.Restored(applied=3))  # no state for 3 applied entries
+            nodemod.NodeCore(config, recovered.store, lambda lo, hi: lo, restored=raft.Restored(applied=3))  # no state for 3 applied entries
 
     def test_the_whole_group_can_restart_and_keeps_what_was_committed(self):
         sim = NodeSim(3, seed=8)

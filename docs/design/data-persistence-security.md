@@ -242,7 +242,7 @@ On start, in order. The repairs (deleting `.tmp` files in step 1, cutting a torn
 | A `.tmp` snapshot | Ignore and delete. It never became the snapshot |
 | An entry that fails to apply because of a bug (the state machine raises) | Stop the node. Applying must never throw for a committed entry |
 
-`p18.core.store.recover` does steps 1 to 6 and returns, with what it read, a note for each repair and each skipped snapshot or hint. The node writes them to its log, since the core does no input or output itself.
+`p18.core.store.recover` does steps 1 to 6 and returns, with what it read, a note for each repair and each skipped snapshot or hint. The node writes them to its log, since the core does no input or output itself. `p18.core.node.rebuild_state` does step 7, and `NodeRuntime.recover` runs both before it builds the node.
 
 A node that stopped for damage is reported by the status view with the reason (R7). To return it to service, an operator wipes its directory and starts it with the same identity. **This is not safe in general**, because the node may have voted before the wipe [S6 §3.8]. The procedure for adding a node back with a new identity belongs to membership changes, which are out of scope in both deliveries [ADR N7]. In the first delivery the supported response to damage is to stop and report.
 
