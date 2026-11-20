@@ -15,9 +15,7 @@ scenario. It never raises on a bad scenario or a failing run; it returns a ``Rep
 """
 from __future__ import annotations
 
-from p18.core import ops, raft
-from p18.core.codec import A, SOA, TXT, NameData, TYPE_A, TYPE_CNAME, TYPE_SOA, TYPE_TXT
-from p18.core.resolver import TYPE_ANY
+from p18.core import raft, scenario_ops
 from p18.core.names import parse_name
 from p18.core.scenario import Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
@@ -25,10 +23,8 @@ from p18.core.scenario_judge import CheckResult, History, Report, judge
 from .nodesim import NodeSim
 
 SAMPLE_MS = 100
-RCODES = {"NOERROR": 0, "SERVFAIL": 2, "NXDOMAIN": 3, "REFUSED": 5}
 WARMUP_LIMIT_MS = 30000
 RETRY_AFTER_MS = 2500
-EDE_NOT_READY, EDE_INVALID_DATA = 14, 24
 
 
 def _name(text: str):
@@ -161,50 +157,30 @@ class _Run:
         self.attempts.append({"t": self.now(), "id": op_id, "req": req, "target": target, "op": op})
 
     def create_zone(self, action: dict) -> None:
-        zone = _name(action["zone"])
-        ttl = action.get("ttl", 300)
-        ns = _name("ns1." + zone.to_text())
-        op, error = ops.make_create_zone(zone, SOA(ns, _name("hostmaster." + zone.to_text()), 0, 3600, 600, 86400, 60), ttl, [ns], ttl)
-        assert error is None, error
-        op_id = "setup-" + zone.to_text().strip(".").replace(".", "-")
+        op, op_id = scenario_ops.create_zone_op(action)
         self.pending_writes[op_id] = {"op": op, "tries": 0, "last": None}  # the setup is retried like the load: it must take effect
         self.try_write(op_id)
 
     def write(self, action: dict) -> None:
         self.write_counter += 1
-        zone, name, kind, ttl = _name(action["zone"]), _name(action["name"]), action.get("type", "A"), action.get("ttl", 60)
-        if kind == "CNAME":
-            put, error = ops.make_put(name, TYPE_CNAME, ttl, [NameData(_name(action["value"]))])
-        elif kind == "TXT":
-            put, error = ops.make_put(name, TYPE_TXT, ttl, [TXT((action["value"].encode(),))])
-        else:
-            put, error = ops.make_put(name, TYPE_A, ttl, [A(bytes(int(p) for p in action["value"].split(".")))])
-        assert error is None, error
-        op, error = ops.make_put_rrset(zone, put, action.get("if_version"))
-        assert error is None, error
-        op_id = action.get("id") or "write-%d" % self.write_counter
+        op, op_id = scenario_ops.write_op(action, self.write_counter)
         for _ in range(action.get("tries", 1)):
             self.send(op, op_id, self.target(action))
 
     # --- load --------------------------------------------------------------------------------
 
     def start_load(self, load: dict) -> None:
-        zone = load.get("zone") or next((a["zone"] for a in self.sc.setup if a["do"] == "create_zone"), "example.test.")
+        zone = scenario_ops.setup_zone(load, self.sc.setup)
         self.load_zone = _name(zone)
-        names = [n for n in load["names"]]
         if load["writes_per_s"] > 0:
             interval = 1000.0 / load["writes_per_s"]
             counter = {"k": 0}
 
             def writer():
                 counter["k"] += 1
-                k = counter["k"]
-                if load.get("pairs") and k % 2:  # every second write changes two record sets at once; the others are plain
-                    self.pair_counter += 1
-                    self.paired_write(k)
-                else:
-                    name = names[k % len(names)]
-                    self.load_write(name, k)
+                op, op_id = scenario_ops.load_request(load, zone, counter["k"])
+                self.pending_writes[op_id] = {"op": op, "tries": 0, "last": None}
+                self.try_write(op_id)
                 self.at(self.now() + interval, writer)
 
             self.at(interval, writer)
@@ -214,40 +190,16 @@ class _Run:
             def asker():
                 k = int(self.now() / qinterval)
                 for node in self.sim.ids:
-                    name = names[k % len(names)]
-                    qtype = TYPE_SOA if k % 3 == 0 else TYPE_A
-                    seen = self.sim.query(node, self.load_zone.to_text() if qtype == TYPE_SOA else name, qtype)
-                    if seen is not None:
-                        view = self.sim.views.get(node)
-                        seen["divergent"] = bool(view is not None and view.divergent)
-                        seen["t"] = self.now()
-                        self.queries.append(seen)
-                    if load.get("pairs"):
-                        pair = self.sim.query(node, "pair." + self.load_zone.to_text(), TYPE_ANY)
-                        if pair is not None:
-                            pair["t"] = self.now()
-                            self.queries.append(pair)
+                    for name, qtype in scenario_ops.questions(load, zone, k):
+                        seen = self.sim.query(node, name, qtype)
+                        if seen is not None:
+                            view = self.sim.views.get(node)
+                            seen["divergent"] = bool(view is not None and view.divergent)
+                            seen["t"] = self.now()
+                            self.queries.append(seen)
                 self.at(self.now() + qinterval, asker)
 
             self.at(qinterval, asker)
-
-    def load_write(self, name: str, k: int) -> None:
-        octets = [10, 1, (k // 250) % 250, k % 250]
-        put, _ = ops.make_put(_name(name), TYPE_A, 60, [A(bytes(octets))])
-        op, _ = ops.make_put_rrset(self.load_zone, put)
-        op_id = "load-%d" % k
-        self.pending_writes[op_id] = {"op": op, "tries": 0, "last": None}
-        self.try_write(op_id)
-
-    def paired_write(self, k: int) -> None:
-        """One request that changes two record sets of one name, both carrying the same counter (DNS-41, INV-4)."""
-        name = _name("pair." + self.load_zone.to_text())
-        a, _ = ops.make_put(name, TYPE_A, 60, [A(bytes([10, 2, (k // 250) % 250, k % 250]))])
-        t, _ = ops.make_put(name, 16, 60, [TXT((b"%d" % k,))])
-        op, _ = ops.make_batch(self.load_zone, [a, t])
-        op_id = "pair-%d" % k
-        self.pending_writes[op_id] = {"op": op, "tries": 0, "last": None}
-        self.try_write(op_id)
 
     def try_write(self, op_id: str) -> None:
         entry = self.pending_writes[op_id]

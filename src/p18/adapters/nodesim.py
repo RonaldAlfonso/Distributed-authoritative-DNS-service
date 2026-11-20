@@ -188,40 +188,16 @@ class NodeSim:
         ``None`` if the node is down or paused (nobody answers). Otherwise a dict with the node, the time, the regime it
         was in, the response code, AA, the extended error code, the records, and the serial if the SOA was asked.
         """
-        from p18.core.codec import CLASS_IN, Header, Message, Question, TYPE_SOA, decode_message, encode_message
-        from p18.core.names import parse_name
         from p18.core.resolver import resolve
+
+        from .observe import question_wire, read_answer
 
         view = self.views.get(node_id)
         if view is None or not self.is_up(node_id) or node_id in self.paused:
             return None
-        qname, error = parse_name(name)
-        assert error is None, error
-        extra = ()
-        if edns:
-            from p18.core.codec import ROOT, Raw, ResourceRecord
-
-            extra = (ResourceRecord(ROOT, 41, 1232, 0, Raw(b"")),)
-        wire, error = encode_message(Message(Header(id=1), (Question(qname, qtype, CLASS_IN),), additional=extra))
-        assert error is None, error
         local = self.local(node_id)
-        reply, _ = decode_message(resolve(view, local, wire))
-        ede = None
-        for record in reply.additional:
-            if record.rtype == 41:
-                data = record.rdata.data
-                pos = 0
-                while pos + 4 <= len(data):
-                    code, size = int.from_bytes(data[pos:pos + 2], "big"), int.from_bytes(data[pos + 2:pos + 4], "big")
-                    if code == 15:
-                        ede = int.from_bytes(data[pos + 4:pos + 6], "big")
-                    pos += 4 + size
-        serial = None
-        for record in reply.answers:
-            if record.rtype == TYPE_SOA:
-                serial = record.rdata.serial
-        return {"t": self.t, "node": node_id, "name": name, "qtype": qtype, "regime": regime(view, local).value, "rcode": reply.header.rcode,
-                "aa": reply.header.aa, "ede": ede, "answers": reply.answers, "serial": serial}
+        seen = read_answer(resolve(view, local, question_wire(name, qtype, edns), True))
+        return {"t": self.t, "node": node_id, "name": name, "qtype": qtype, "regime": regime(view, local).value, **seen}
 
     def connected(self, a, b):
         return self.groups is None or any(a in g and b in g for g in self.groups)
