@@ -47,9 +47,16 @@ class EveryFile(unittest.TestCase):
 
     def test_each_scenario_passes(self):
         for path in sorted(SCENARIOS.glob("*.json")):
+            if 2 not in load(path.name).levels:
+                continue  # a flood runs only on Ray
             with self.subTest(path.name):
                 report = run_scenario(load(path.name))
                 self.assertTrue(report.passed, str(report))
+
+    def test_a_scenario_for_ray_only_does_not_run_on_the_simulator(self):
+        report = run_scenario(load("sc-12a-dns-flood.json"))
+        self.assertFalse(report.passed)
+        self.assertIn("only at level 3", report.results[0].detail)
 
     def test_a_run_repeats_exactly(self):
         first, second = run_scenario(load("sc-05a-minority-with-old-leader.json")), run_scenario(load("sc-05a-minority-with-old-leader.json"))
@@ -110,6 +117,28 @@ class TheChecksCanFail(unittest.TestCase):
     def test_too_few_accepted_changes(self):
         report = self.run_with({"check": "accepted_at_least", "count": 1000})
         self.assertFalse(report.passed)
+
+
+class ThePauseScenariosCatchTheLateHeartbeat(unittest.TestCase):
+    """SC-11 is the regression test of a rule found by the first chaos run on Ray: a frame is handled with the time it arrived."""
+
+    def test_taking_the_frames_of_a_paused_node_with_the_time_they_are_taken_breaks_inv6(self):
+        from unittest import mock
+
+        from p18.adapters.nodesim import NodeSim
+
+        original = NodeSim.__init__
+
+        def old_way(self, *args, **kwargs):
+            original(self, *args, **{**kwargs, "arrival_stamps": False})
+
+        for name in ("sc-11a-paused-follower.json", "sc-11b-paused-leader.json"):
+            with self.subTest(name):
+                self.assertTrue(run_scenario(load(name)).passed)
+                with mock.patch.object(NodeSim, "__init__", old_way):
+                    report = run_scenario(load(name))
+                self.assertFalse(report.passed)
+                self.assertTrue(any(v.startswith("INV-6") for v in report.violations), str(report))
 
 
 class TheInvariantsHaveTeeth(unittest.TestCase):
