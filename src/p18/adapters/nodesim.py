@@ -40,7 +40,7 @@ TICK_MS = 10
 
 class NodeSim:
     def __init__(self, n=3, seed=0, config: raft.Config = raft.Config(), loss=0.0, dup=0.0, delay=(1, 30), drift=0.01,
-                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", **node_options):
+                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", sink_factory=None, **node_options):
         self.seed = seed
         self.rng = random.Random(seed)
         self.cfg = config
@@ -49,6 +49,7 @@ class NodeSim:
         self.lease_slack_ms = lease_slack_ms
         self.key, self.cluster = key, cluster
         self.node_options = node_options
+        self.sinks = {i: sink_factory(i, lambda: self.t) for i in self.ids} if sink_factory else {}  # what each node reports, kept across restarts
         self.t = 0.0
         self.queue: list = []
         self.counter = 0
@@ -112,7 +113,7 @@ class NodeSim:
             self._violate(f"recovery: {node_id} cannot start: {problem}")
             return
         restored, state = rebuilt
-        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), restored=restored, state=state)
+        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), sink=self.sinks.get(node_id), restored=restored, state=state)
         self.nodes[node_id] = core
         self._do(node_id, core.start(0.0))
         self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
