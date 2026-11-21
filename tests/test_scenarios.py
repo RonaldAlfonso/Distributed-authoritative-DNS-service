@@ -141,6 +141,43 @@ class ThePauseScenariosCatchTheLateHeartbeat(unittest.TestCase):
                 self.assertTrue(any(v.startswith("INV-6") for v in report.violations), str(report))
 
 
+class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
+    """Break the behaviour a scenario asserts and the scenario must fail, saying which check."""
+
+    def failed_checks(self, report):
+        return [r.check.split()[0] for r in report.failures()]
+
+    def test_without_pre_vote_the_cut_off_node_raises_the_term(self):
+        from unittest import mock
+
+        from p18.core.raft import RaftNode
+
+        self.assertTrue(run_scenario(load("sc-05c-three-nodes-two-and-one.json")).passed)
+        with mock.patch.object(RaftNode, "_start_prevote", lambda self, now: self._start_election(now)):
+            report = run_scenario(load("sc-05c-three-nodes-two-and-one.json"))
+        self.assertIn("term_unchanged", self.failed_checks(report))
+
+    def test_a_lost_reply_scenario_fails_if_the_reply_is_not_lost(self):
+        obj = json.loads((SCENARIOS / "sc-03b-lost-reply.json").read_text())
+        obj["faults"] = [f for f in obj["faults"] if f["do"] != "reply_loss"]
+        report = run_scenario(parse_scenario(obj)[0])
+        self.assertEqual(self.failed_checks(report), ["outcome"])
+
+    def test_a_scenario_that_says_writes_are_refused_fails_when_one_is_accepted(self):
+        obj = json.loads((SCENARIOS / "sc-02-leader-crash.json").read_text())
+        obj["expect"] = [{"check": "replies", "from": 0, "to": 1500, "only": ["refused", "unknown"]}]  # before the crash writes are accepted
+        report = run_scenario(parse_scenario(obj)[0])
+        self.assertEqual(self.failed_checks(report), ["replies"])
+
+    def test_a_zone_that_is_not_affected_is_looked_at(self):
+        obj = json.loads((SCENARIOS / "sc-10-divergent-zone.json").read_text())
+        obj["load"].pop("watch")
+        obj["expect"] = [c for c in obj["expect"] if c["check"] != "invariants"][:1] + [
+            {"check": "answers", "node": "$follower", "from": 3500, "to": 8000, "name": "www.other.test.", "qtype": 1, "min": 1}]
+        report = run_scenario(parse_scenario(obj)[0])
+        self.assertIn("answers", self.failed_checks(report))  # nobody asked about it: the check cannot pass by being silent
+
+
 class TheInvariantsHaveTeeth(unittest.TestCase):
     """Change what was recorded, as a faulty node would have produced it, and ask the judge. The judge sees only the history."""
 

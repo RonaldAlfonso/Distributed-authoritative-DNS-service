@@ -147,6 +147,41 @@ class FloodChecksTest(unittest.TestCase):
         self.assertIn("no admin flood", self.run_check({**check, "kind": "admin"}, floods=[flood]).detail)
 
 
+class AssertionChecksTest(unittest.TestCase):
+    """The checks added for the assertions of SC-02, 03 and 05, on histories made by hand."""
+
+    def check(self, spec, **fields):
+        from p18.core.scenario_judge import evaluate
+
+        return evaluate(history(**fields), spec, {})
+
+    def test_the_term_must_not_move(self):
+        flat = [sample(t, n0=("fresh", "follower", 3, 1, 1)) for t in (0, 100, 200)]
+        moved = flat[:2] + [sample(200, n0=("fresh", "follower", 4, 1, 1))]
+        spec = {"check": "term_unchanged", "node": "n0", "from": 0, "to": 300}
+        self.assertTrue(self.check(spec, samples=flat).ok)
+        result = self.check(spec, samples=moved)
+        self.assertFalse(result.ok)
+        self.assertIn("from 3 to 4", result.detail)
+        self.assertIn("no sample", self.check({**spec, "from": 500, "to": 600}, samples=flat).detail)
+
+    def test_replies_in_a_window_may_only_have_the_statuses_given(self):
+        refused, accepted = AdminOutcome("refused", "not_leader"), AdminOutcome("accepted", "applied", 1, 1)
+        writes = {"a": [(100, "n1", refused)], "b": [(150, "n2", AdminOutcome("unknown", "unknown"))], "c": [(900, "n1", accepted)]}
+        spec = {"check": "replies", "from": 0, "to": 500, "only": ["refused", "unknown"]}
+        self.assertTrue(self.check(spec, writes=writes).ok)
+        self.assertFalse(self.check({**spec, "to": 1000}, writes=writes).ok)  # the accepted reply at 900 is inside
+        self.assertFalse(self.check({**spec, "from": 400, "to": 500}, writes=writes).ok)  # nothing to look at: not a pass by silence
+        self.assertTrue(self.check({**spec, "from": 400, "to": 500, "min": 0}, writes=writes).ok)
+
+    def test_a_reply_that_must_be_absent(self):
+        writes = {"x": [(100, "n0", AdminOutcome("accepted", "applied", 1, 1))]}
+        spec = {"check": "outcome", "id": "x", "between": [0, 50], "absent": True}
+        self.assertTrue(self.check(spec, writes=writes).ok)
+        self.assertFalse(self.check({**spec, "between": [0, 200]}, writes=writes).ok)
+        self.assertTrue(self.check({**spec, "id": "never sent"}, writes=writes).ok)
+
+
 class ProbeRowsTest(unittest.TestCase):
     def test_a_probe_row_keeps_its_own_kind_apart_from_the_kind_of_the_row(self):
         from p18.adapters.run_record import _history_rows

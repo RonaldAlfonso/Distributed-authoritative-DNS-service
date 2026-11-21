@@ -1,0 +1,83 @@
+{
+  "name": "SC-03b the answer to an accepted change is lost and the administrator asks again",
+  "nodes": 3,
+  "seed": 14,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 0,
+    "queries_per_s": 5,
+    "names": [
+      "www.example.test."
+    ]
+  },
+  "faults": [
+    {
+      "at": 400,
+      "do": "reply_loss",
+      "node": "$leader",
+      "rate": 1
+    },
+    {
+      "at": 500,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.1",
+      "id": "lost-1"
+    },
+    {
+      "at": 1500,
+      "do": "reply_loss",
+      "node": "$leader",
+      "rate": 0
+    },
+    {
+      "at": 2000,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.1",
+      "id": "lost-1"
+    }
+  ],
+  "end": 4000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "outcome",
+      "id": "lost-1",
+      "between": [
+        400,
+        1500
+      ],
+      "absent": true
+    },
+    {
+      "check": "outcome",
+      "id": "lost-1",
+      "between": [
+        1900,
+        3500
+      ],
+      "status": "accepted",
+      "code": "applied",
+      "duplicate": true
+    },
+    {
+      "check": "converged",
+      "within_ms": 2000,
+      "after": 0
+    }
+  ]
+}

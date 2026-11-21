@@ -125,6 +125,17 @@ class ParseTest(unittest.TestCase):
             "probes without a share": (bad(levels=[3], expect=[{k: v for k, v in PROBES.items() if k != "ok_at_least"}]), "answered_at_least or ok_at_least"),
             "a share above one": (bad(levels=[3], expect=[{**PROBES, "ok_at_least": 2}]), "share"),
             "probes of nothing": (bad(levels=[3], expect=[{**PROBES, "kind": "ntp"}]), "kind"),
+            "reply loss above one": (bad(faults=[{"at": 1, "do": "reply_loss", "node": "n0", "rate": 2}]), "rate"),
+            "reply loss without a node": (bad(faults=[{"at": 1, "do": "reply_loss", "rate": 1}]), "missing field"),
+            "an absent reply with a status": (bad(expect=[{"check": "outcome", "id": "x", "absent": True, "status": "accepted"}]), "absent"),
+            "absent that is false": (bad(expect=[{"check": "outcome", "id": "x", "absent": False}]), "absent"),
+            "a term check without a window": (bad(expect=[{"check": "term_unchanged", "node": "n0"}]), "missing field"),
+            "a term window past the end": (bad(expect=[{"check": "term_unchanged", "node": "n0", "from": 0, "to": 99999}]), "window"),
+            "replies without a status list": (bad(expect=[{"check": "replies", "from": 0, "to": 1}]), "missing field"),
+            "replies of an unknown status": (bad(expect=[{"check": "replies", "from": 0, "to": 1, "only": ["maybe"]}]), "only"),
+            "replies with an empty list": (bad(expect=[{"check": "replies", "from": 0, "to": 1, "only": []}]), "only"),
+            "watch that is not names": (bad(load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "watch": [1]}), "watch"),
+            "soa_only as text": (bad(load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "soa_only": "yes"}), "soa_only"),
             "a flood check without a count": (bad(levels=[3], expect=[{"check": "flood", "node": "n0", "kind": "dns"}]), "refused_at_least"),
         }
         for label, (obj, fragment) in cases.items():
