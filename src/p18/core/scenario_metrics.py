@@ -84,10 +84,14 @@ def percentiles(values, points=(50, 95, 99, 100)) -> dict:
     return {p: ordered[min(len(ordered) - 1, max(0, -(-p * len(ordered) // 100) - 1))] for p in points}
 
 
-def visible_delays(h) -> list:
+END_MARGIN_MS = 1000
+
+
+def visible_delays(h, margin_ms: float = END_MARGIN_MS) -> list:
     """For each accepted change and each node, the time from the Accepted reply until the node first answered an SOA with a serial at
     least the version of the change (0 if it already had). ``None`` when the node never did in the run. A list of
-    ``{"id", "node", "delay_ms"}``. The resolution is the period of the SOA queries."""
+    ``{"id", "node", "delay_ms"}``. The resolution is the period of the SOA queries. A change accepted in the last ``margin_ms`` of the run is
+    left out: the run ends before the nodes have been asked about it, which says nothing about how long they took."""
     from .scenario_judge import SERIAL_MOD
 
     soa = {}
@@ -97,7 +101,7 @@ def visible_delays(h) -> list:
     out = []
     for op_id, replies in sorted(h.writes.items()):
         accepted = next(((t, o) for t, _, o in replies if o.status == "accepted" and o.version is not None and not o.duplicate), None)
-        if accepted is None:
+        if accepted is None or accepted[0] > h.end - margin_ms:
             continue
         when, version = accepted[0], accepted[1].version % SERIAL_MOD
         for node in h.nodes:

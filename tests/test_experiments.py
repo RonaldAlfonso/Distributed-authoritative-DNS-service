@@ -49,6 +49,12 @@ class MeasuresTest(unittest.TestCase):
         got = {(d["id"], d["node"]): d["delay_ms"] for d in visible_delays(h)}
         self.assertEqual(got, {("w", "n0"): 0.0, ("w", "n1"): 0.0, ("w", "n2"): 200})  # n1 already had it; an expired answer shows nothing; the repeat and the refusal are not changes
 
+    def test_a_change_accepted_at_the_end_of_the_run_is_left_out(self):
+        h = history(end=5000, writes={"early": [(1000, "n0", AdminOutcome("accepted", "applied", 5, 5))], "late": [(4500, "n0", AdminOutcome("accepted", "applied", 6, 6))]},
+                    queries=[soa("n0", 1100, 5)])
+        self.assertEqual({d["id"] for d in visible_delays(h)}, {"early"})  # the run stopped before anyone could be asked about "late"
+        self.assertEqual({d["id"] for d in visible_delays(h, margin_ms=0)}, {"early", "late"})
+
     def test_a_node_that_never_shows_the_change_has_no_delay(self):
         h = history(writes={"w": [(1000, "n0", AdminOutcome("accepted", "applied", 5, 5))]}, queries=[soa("n0", 1100, 5), soa("n1", 1100, 3)])
         got = {d["node"]: d["delay_ms"] for d in visible_delays(h)}
