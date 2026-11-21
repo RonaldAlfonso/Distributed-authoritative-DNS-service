@@ -487,6 +487,36 @@ class NodeCore:
         return out
 
 
+# --- a restart -----------------------------------------------------------------------------------
+
+
+def rebuild_state(restored: raft.Restored, snapshot: tuple[int, bytes] | None = None
+                  ) -> tuple[tuple[raft.Restored, ReplicatedState] | None, str | None]:
+    """Step 7 of DS-03 6.5: the state a restarted node starts with, and the ``Restored`` that agrees with it.
+
+    ``restored`` is what the store read back, and ``snapshot`` the ``(index, body)`` of its newest good snapshot.
+    The state is loaded from the snapshot, or starts empty, and the log entries after it are applied up to
+    ``restored.applied``: the entries the node knew were committed when it stopped (the commit hint). Raft is told
+    that the state holds them, so they are not applied twice. With no snapshot and no hint nothing is applied, and
+    the node waits for a leader to announce the commit. An error means that the snapshot does not fit the log, and
+    the node must not start. Until compaction (layer L4) the log starts at entry 1.
+    """
+    state = ReplicatedState()
+    if snapshot is not None:
+        at, body = snapshot
+        state, error = ReplicatedState.from_snapshot(body)
+        if error is not None:
+            return None, "the snapshot at %d cannot be restored: %s" % (at, error)
+        if state.last_applied != at:
+            return None, "the snapshot at %d holds the state at %d" % (at, state.last_applied)
+        if at > len(restored.log):
+            return None, "the snapshot is at %d, but the log ends at %d" % (at, len(restored.log))
+    for index in range(state.last_applied + 1, restored.applied + 1):
+        entry = restored.log[index - 1]
+        state.apply(index, entry.term, command_from_bytes(entry.command))
+    return (raft.Restored(restored.term, restored.voted_for, restored.log, state.last_applied), state), None
+
+
 def _counter_name(key) -> str:
     name, labels = key
     return name + "".join(",%s=%s" % pair for pair in labels)

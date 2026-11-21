@@ -26,9 +26,8 @@ import threading
 import time
 from concurrent.futures import Future
 
-from p18.core import node as nodemod
+from p18.core import node as nodemod, store as storemod
 from p18.core.names import Name
-from p18.core.store import Store
 from p18.ports.sink import NullSink
 
 from .admin_http import AdminHttp
@@ -140,14 +139,23 @@ class NodeRuntime:
 
     @classmethod
     def recover(cls, config: nodemod.NodeConfig, files, transport, **options) -> "NodeRuntime":
-        """Open the store on ``files`` (a ``FileStore``) and build the runtime from what it read back: the term, the vote and
-        the log of the previous run, which the node replays as the leader announces commits. A damaged disk raises
-        ``RecoveryError``: the node must not start on data it cannot trust (DS-03 6.5)."""
-        opened, error = Store.open(files)
+        """Read back what the node keeps in ``files`` (a ``FileStore``) and build the runtime from it (DS-03 6.5): the
+        term, the vote and the log, and the state of the newest good snapshot with the entries the node knew were
+        committed applied after it. The rest of the log is applied as the leader announces commits. A damaged disk,
+        or the files of another node, raise ``RecoveryError``: the node must not start on data it cannot trust. What
+        the recovery repaired or skipped goes to the sink's log."""
+        recovered, error = storemod.recover(files, storemod.Meta(config.node_id, config.cluster))
         if error is not None:
             raise RecoveryError(str(error))
-        store, restored = opened
-        return cls(config, store, transport, restored=restored, **options)
+        snapshot = (recovered.snapshot.index, recovered.snapshot.state) if recovered.snapshot is not None else None
+        rebuilt, problem = nodemod.rebuild_state(recovered.restored, snapshot)
+        if problem is not None:
+            raise RecoveryError(problem)
+        restored, state = rebuilt
+        runtime = cls(config, recovered.store, transport, restored=restored, state=state, **options)
+        for note in recovered.notes:
+            runtime._sink.log({"event": "recovery", "node": config.node_id, "note": note})
+        return runtime
 
     # --- lifecycle ---------------------------------------------------------------------------
 

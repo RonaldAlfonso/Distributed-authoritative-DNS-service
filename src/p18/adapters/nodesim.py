@@ -29,11 +29,11 @@ import random
 from typing import Dict, List, Optional
 
 from p18.core import node as nodemod, raft
-from p18.core.state import OP, ReplicatedState
+from p18.core.state import OP
 from p18.core.view import Regime, regime
 
 from p18.adapters.storage_mem import MemFileStore
-from p18.core.store import Store
+from p18.core.store import Meta, recover
 
 TICK_MS = 10
 
@@ -90,26 +90,28 @@ class NodeSim:
         return (self.t - self.boot[node_id]) * self.rate[node_id]
 
     def _start(self, node_id, snapshot=None):
-        """Start a node from what its storage holds. With ``snapshot`` (the pair ``take_snapshot`` returns) its state starts
-        from that snapshot and the log entries up to its index are not applied again."""
+        """Start a node from what its storage holds, as ``NodeRuntime.recover`` does. With ``snapshot`` (the pair
+        ``take_snapshot`` returns) its state starts from that snapshot, in place of the store's own, and the log entries
+        up to its index are not applied again."""
         self.incarnation[node_id] += 1
         self.boot[node_id] = self.t
         peers = tuple(i for i in self.ids if i != node_id)
         config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, **self.node_options)
-        opened, error = Store.open(self.files[node_id])
+        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster))
         if error is not None:
             self._violate(f"recovery: {node_id} cannot start: {error}")
             return
-        store, restored = opened
-        if restored != self.saved[node_id]:
+        read, saved = recovered.restored, self.saved[node_id]
+        if (read.term, read.voted_for, read.log) != (saved.term, saved.voted_for, saved.log):
             self._violate(f"durability: {node_id} read back other term, vote or log than it had when it stopped")
-        state = None
-        if snapshot is not None:
-            applied, body = snapshot
-            state, error = ReplicatedState.from_snapshot(body)
-            assert error is None, error
-            restored = raft.Restored(restored.term, restored.voted_for, restored.log, applied)
-        core = nodemod.NodeCore(config, store, rand=lambda lo, hi: self.rng.randint(lo, hi), restored=restored, state=state)
+        if snapshot is None and recovered.snapshot is not None:
+            snapshot = (recovered.snapshot.index, recovered.snapshot.state)
+        rebuilt, problem = nodemod.rebuild_state(read, snapshot)
+        if problem is not None:
+            self._violate(f"recovery: {node_id} cannot start: {problem}")
+            return
+        restored, state = rebuilt
+        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), restored=restored, state=state)
         self.nodes[node_id] = core
         self._do(node_id, core.start(0.0))
         self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
