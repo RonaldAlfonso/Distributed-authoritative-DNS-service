@@ -89,6 +89,7 @@ Dependencies point down. The portable core imports only the standard library and
 - **The loop is the only writer of the core's state.** The core has no threads and no locks (P9). The loop takes one event at a time, calls `core.handle(event)`, and executes the actions it returns.
 - **The view is a value.** It holds the zones, `fresh_until`, `last_current` and the list of divergent zones. The loop builds a new one when any of them changes and replaces one reference. Readers take the reference once per query. In Python this is an attribute assignment, in Go an atomic pointer. A reader never sees part of a change (R5.3).
 - **Storage is synchronous inside the loop.** An entry is written and flushed before the loop sends any message that depends on it [ADR 4.3]. A slow disk slows replication, never queries.
+- **A frame is stamped when it arrives.** `deliver` puts the arrival time on the frame and the loop gives the core the later of that time and the time of the last event it saw. A heartbeat that waited in the inbox, for instance because the process was paused, has expired when it is read and cannot renew a lease. Before this rule a paused follower woke up, took the queued heartbeats and answered Fresh with data from before the pause (found by the random fault scenarios of TS-01 on Ray).
 - **What can stop what.** A query waits for nothing but the CPU. An administrative request waits for a majority. A replication message waits for the disk. This is the answer to R3.12.
 
 ### 2.3 Owner of each piece of state
@@ -128,7 +129,7 @@ All durations are integers in milliseconds unless the name ends in `_us`. Every 
 | `Transport` | `send(dst: str, frame: bytes) -> None` | Best effort. May drop, delay, duplicate or reorder. Never blocks. Inbound frames arrive as events, not by a call |
 | `FileStore` | `read(path) -> bytes or None`, `append(path, data) -> None`, `flush(path) -> None`, `replace(path, data) -> None` (atomic and durable, directory included), `list(prefix) -> [str]`, `remove(path) -> None`, `truncate(path, size) -> None` | Files under the node's data directory. `flush` returns after `fsync` |
 | `RaftStorage` | `save_hard_state(term, voted_for)`, `replace_log_suffix(from_index, entries)` | In `ports/raft.py`. Durable when the call returns. C6 implements it on `FileStore`. Raft only writes: the node reads the state back with the recovery of DS-03 6.5 and passes it to the `RaftNode` constructor as `Restored` (term, vote, log, and `applied`, the index up to which its state machine already holds the entries) |
-| `Sink` | `log(record)`, `metric(name, value, labels)` | Structured logs and metrics. The core never formats or ships them (R10) |
+| `Sink` | `log(record)`, `metric(name, value, labels)` | Structured logs and metrics. The core never formats or ships them (R10). `JsonlSink` writes the events (`role`, `divergence`, `divergence_cleared`, `stop`, `recovery`) as JSON lines with the clock of the node, one file per node, and counts the metrics; it never blocks and never raises |
 
 ### 3.2 Events in and actions out
 
@@ -339,7 +340,7 @@ L restarts later: STARTING, recovers, hears F1's heartbeat, steps to follower, c
 
 | Rule | Value [proposal] |
 |------|------------------|
-| UDP | One reader thread per socket. The reader parses only the header, puts the datagram in a work queue of 1024 and a pool of 4 workers answers. If the queue is full the reader answers REFUSED at once (R3.12). The reply leaves from the address the query was sent to (R3.11) |
+| UDP | One reader thread per socket. The reader parses only the header, puts the datagram in a work queue of 1024 and a pool of workers answers; the default is **one** worker, because `resolve` is CPU work and in Python the threads contend for the interpreter lock (one worker answered about 20 000 queries per second and four between 7 000 and 13 000, measured). If the queue is full the reader answers REFUSED at once (R3.12). The reply leaves from the address the query was sent to (R3.11) |
 | TCP | An acceptor and one thread per connection, at most 64 at once. A message is read with its two-octet length (R3.1). An idle connection closes after 10 s. Beyond the limit new connections are closed |
 | Query path | `resolve(view, now, bytes)`, with no lock and no access to the core's thread (AD4) |
 | Load | Zone loading and replication run in the node loop and in their own threads, so they cannot block UDP service (R3.12) |
@@ -355,14 +356,16 @@ Three levels, from cheap to realistic. Each higher level re-uses the core unchan
 | 2. Simulator | 3 or 5 cores in one process with simulated clock, network and storage (`simcluster`) | Protocol safety and liveness, the scenarios of TS-01 as data, thousands of seeds | Loss, delay, duplication, reordering, partition, crash and restart, drift |
 | 3. Ray local | 3 nodes by default, 5 for some scenarios, each an actor with its own data directory, driven by A3 | The real adapters, real sockets for DNS and administration, `dig` and the admin client as black-box oracles | Same list, through the hooks below, and `kill -9` |
 
-**Hooks for fault injection.** The fault injector is **not a UDP/TCP proxy** for the traffic between nodes, because that traffic travels on Ray calls and a proxy cannot see it. It is a wrapper around each port, set in the actor with `fault(command)` and in the simulator directly. For the traffic between DNS clients and a node, an external proxy remains possible, as ADR 0002 P10 says. This refines P10.
+**Hooks for fault injection** (built in `adapters/faults.py`). The fault injector is **not a UDP/TCP proxy** for the traffic between nodes, because that traffic travels on Ray calls and a proxy cannot see it. It is a set of wrappers inside a node that was started for fault injection, set in the actor with `fault(command)` and in the simulator directly. For the traffic between DNS clients and a node, an external proxy remains possible, as ADR 0002 P10 says. This refines P10.
 
-| Wrapper | Commands |
-|---------|----------|
-| `Transport` | `partition(groups)`, `loss(p)`, `delay(lo, hi)`, `duplicate(p)`, `isolate(node)`, `heal()` |
-| `FileStore` | `slow(ms)`, `fail_after(n_writes)`, `crash_at(point)` for a crash between the write and the flush |
-| `Clock` | `drift(rate)`, `pause(ms)` (a stalled process) |
-| Process | `kill(node)`, `restart(node)` through A3 |
+| Wrapper | Commands as built |
+|---------|-------------------|
+| `Transport` | `block(peers)` and `heal` per node (a partition is a `block` on every node, each blocking the other side; an isolation is a partition of one), `loss(rate)`, `duplicate(rate)`, `delay(min, max)` (with its own delay line, so frames can arrive out of order) |
+| `Clock` | `drift(rate)` without a jump; `pause` and `resume`, which are **cooperative**: the node loop and its DNS and administrative answers stop, frames wait in the inbox, and the Ray worker stays alive (a real `SIGSTOP` of a worker would make Ray think it died) |
+| State | `corrupt(zone, name, value)` changes one record without a new version, on the loop thread |
+| `FileStore` | **Not built at node level.** `slow(ms)`, `fail_after(n_writes)` and `crash_at(point)` exist only as test helpers of the store (`tests/test_crash.py`) |
+| Process | `stop_node` and `start_node` of the cluster launcher: the actor is killed for good and created again with the same name and files |
+| Client load | `flood` (DNS over UDP or administrative requests over HTTP, from another process) with probes that ask as an ordinary client would |
 
 A scenario is a data file: a list of timed commands, the client actions, and the expected observations. TS-01 defines its format. The same file must run on levels 2 and 3 (rule P10).
 
@@ -379,18 +382,19 @@ A scenario is a data file: a list of timed commands, the client actions, and the
 | R9 | Sequence 5.3 |
 | R10 | `Sink` port, `digests`, status view |
 
-## 9. What is built next
+## 9. What is built and what is next
 
-| Order | Piece | Why now |
-|-------|-------|---------|
-| 1 | C2 `zone` with the apply function and the zone hash (WP1.2) | The state machine of the replication, and the DNS lane need it |
-| 2 | C3 `resolver` and A1 (WP1.3, WP1.4) | Lane A, independent of replication |
-| 3 | `node` around the spike's `raft`: dedup table, view, `fresh_until`, no-op ready rule | Turns the spike into component C4 and C5 |
-| 4 | C8 `msg` and the frame codec, with golden vectors | Both lanes need a stable wire format |
-| 5 | C6 `store` and A5 | Layer L2 |
-| 6 | A2, A3 on Ray and the level-3 topology | Layer L3 |
-
-The two members can work in parallel: lane A takes 1 and 2, lane B takes 3 to 5. The interface they agree before starting is the `View` and `regime` of section 3.3.
+| Order | Piece | State on 2026-11-21 |
+|-------|-------|---------------------|
+| 1 | C2 `zone` with the apply function and the zone hash | Built, merged |
+| 2 | C3 `resolver` and A1 | Built, merged |
+| 3 | `node` around the spike's `raft`: dedup table, view, `fresh_until`, no-op ready rule | Built, merged (`core/node.py`, `core/state.py`) |
+| 4 | C8 `msg` and the frame codec, with golden vectors | Built, merged. `InstallSnapshot` is only a message type: the node counts it as unsupported |
+| 5 | C6 `store` and A5 | Built, merged, with recovery. The node does not write snapshots or hints, and the log is never compacted |
+| 6 | A2, A3 on Ray and the level-3 topology | Built, merged, with the administrative HTTP endpoint (A4 basics) |
+| 7 | T3, T4, T5: scenario runner, fault injector, topology launcher | Built, in review: simulator and Ray, 13 scenario files, random faults, overload |
+| 8 | Catch-up by snapshot: snapshot and hint emission, compaction, `InstallSnapshot` | **Next.** Needed by SC-08 and EXP-3 |
+| 9 | Node-level `FileStore` wrappers (`crash_at`, `slow`, `fail_after`) | Next, for SC-07 and SC-09 with a node in a group |
 
 ## 10. Open questions
 
