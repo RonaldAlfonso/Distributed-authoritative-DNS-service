@@ -53,6 +53,20 @@ Every run writes a directory under `--runs` (default `runs/`, ignored by git):
 | `metrics.json` | Answers by class and node, share of AA by regime, leaders seen, time without a fresh leader, replication lag, time from `restart` to Fresh, requests by final status |
 | `verdict.json` | Each invariant and each check with pass or fail and the evidence, and the conditions: commit, Python, Ray, platform, load average |
 
+## Random faults (SC-90)
+
+`p18.adapters.chaos.generate(seed, nodes)` writes a scenario from a seed: partitions, isolation, crashes with restarts, pauses, loss,
+duplication, delay and drift under a steady load for 20 s, then every fault removed one after another and 20 s to settle. It checks
+the invariants, that the group is whole again and that some changes were accepted. The same seed gives the same file.
+
+```
+PYTHONPATH=src python3 -m p18.adapters.scenario_cli --chaos 0-499 --nodes 5 --keep docs/testing/scenarios
+```
+
+`--keep DIR` writes the scenario of every failing seed there as `sc-90-seed-<seed>-n<nodes>.json`, a fixed regression scenario.
+The directory of a chaos run that passed is deleted unless `--keep-passing`; the evidence of a failure stays. The test suite runs
+`P18_SEEDS` seeds (default 12); on Ray, a few seeds with `--level 3`.
+
 ## Time and names
 
 - Times are milliseconds from the moment the group is **stable**: a leader exists and every node is Fresh. That is time 0.
@@ -66,9 +80,10 @@ Every run writes a directory under `--runs` (default `runs/`, ignored by git):
 | `name` | Text shown in the report |
 | `nodes` | Group size, 1 to 9 |
 | `seed` | Fixes the whole run at level 2 (default 0) |
+| `levels` | Where it runs: `[2]`, `[3]` or `[2, 3]` (default both). A scenario with a `flood` is `[3]`: the simulator has no sockets or queues to overload. A runner given a file that is not for its level says so; the command line skips it |
 | `params` | Raft parameters in ms: `heartbeat_ms`, `election_min_ms`, `election_max_ms`, `lease_ms`, `stepdown_ms`, `stale_window_ms`, plus `max_batch`. The rest keep the defaults of DS-02 section 3 |
 | `setup` | Actions at the start: `create_zone`, `write`. Setup requests are sent again until the group takes them |
-| `load` | `writes_per_s`, `queries_per_s`, `names` (inside the zone `setup` creates), optional `zone`, `pairs`. Writes keep retrying with one ID each, to the leader. Every node is asked about `names` and about the SOA at `queries_per_s`. With `pairs`, every second write changes two record sets of one name in one batch and every node is asked about that name too: that is the evidence for INV-4 |
+| `load` | `writes_per_s`, `queries_per_s`, `names` (inside the zone `setup` creates), optional `zone`, `pairs`, `watch` (names, in other zones, that are asked about and never written: they show that a fault does not reach another zone) and `soa_only` (ask only for the SOA, which the experiments poll). Writes keep retrying with one ID each, to the leader. Every node is asked about `names` and about the SOA at `queries_per_s`. With `pairs`, every second write changes two record sets of one name in one batch and every node is asked about that name too: that is the evidence for INV-4 |
 | `faults` | Actions at a time `at` (below) |
 | `end` | When the run stops |
 | `expect` | The checks (below). INV-1 to INV-8 are judged on every run; `invariants` makes the result of that part visible |
@@ -90,6 +105,8 @@ Every run writes a directory under `--runs` (default `runs/`, ignored by git):
 | `pause`, `resume` | `node`: the process stops and keeps its memory (`SIGSTOP`, `SIGCONT`). It receives nothing and answers nothing |
 | `drift` | `node`, `rate` from 0.5 to 2: its clock runs at that speed |
 | `corrupt` | `node`, `zone`, `name`, `value` (an IPv4 address): changes a record without a new version |
+| `reply_loss` | `node`, `rate` from 0 to 1: that share of the answers of the node to the administrator never arrives. The change is made, the administrator does not hear (SC-03). 0 puts it right |
+| `flood` | Level 3 only. `node`, `kind` (`dns`: UDP queries to its DNS port; `admin`: HTTP writes to its administrative port), `rate` (requests per second, at most), `duration_ms`; optional `probe_after_ms`. A load generator in another process aims at the node while a probe, one request at a time, asks it the way an ordinary client would; the probe goes on for `probe_after_ms` after the flood to see the node recover |
 
 ### Checks
 
@@ -101,8 +118,12 @@ Every run writes a directory under `--runs` (default `runs/`, ignored by git):
 | `stepped_down` | `node`, `within_ms`, optional `after` | the node is not a leader within the time |
 | `answers` | `node`, `from`, `to`, optional `rcode`, `aa`, `ede` (a code or `null`), `regime`, `name`, `qtype`, `min` (default 1) | at least `min` queries of the window, and every one has the fields asked for |
 | `converged` | `within_ms`, optional `after` | one leader, every node Fresh and the same zones, within the time |
-| `outcome` | `id`, optional `status`, `code`, `duplicate`, `between` | the last reply to that ID (inside the window if given) has those fields |
+| `outcome` | `id`, optional `status`, `code`, `duplicate`, `between`; or `absent: true` | the last reply to that ID (inside the window if given) has those fields. With `absent` there is no reply at all in the window (the reply was lost) |
+| `replies` | `from`, `to`, `only` (a list of `accepted`, `rejected`, `refused`, `unknown`), optional `min` (default 1) | at least `min` replies to requests in the window, and every one has one of those statuses. SC-02 uses it: a request made while there is no leader is refused or unknown, never accepted |
+| `term_unchanged` | `node`, `from`, `to` | the term of the node is the same in every sample of the window: Pre-Vote keeps a node that cannot reach the others from raising it (SC-05) |
 | `accepted_at_least` | `count` | that many different operation IDs were accepted |
+| `probes` | `node`, `kind` (`dns` or `admin`), `from`, `to`, and `answered_at_least` and/or `ok_at_least` (shares from 0 to 1) | of the probes of that node in the window, at least that share got an answer of any kind (`answered`) or a normal one (`ok`: NOERROR or NXDOMAIN, or an administrative request that was decided). Level 3 |
+| `flood` | `node`, `kind`, `refused_at_least` | the node refused at least that many requests of its flood explicitly: its DNS queue was full (REFUSED, counted by the node), or its administrative side answered `rate_limited` (429) or not ready or no leader (503). A 421, the node naming another leader, is not a refusal: under a flood of writes the leader can lose its leadership, and the flood entry in `faults.jsonl` keeps the count of answers by HTTP status. Level 3 |
 
 `after` is a time, or `heal`, `restart`, `resume`, `end`: the time of the first fault of that kind. If it is missing,
 the first fault counts. A check that points at a fault that did not run fails and says so.
@@ -132,10 +153,16 @@ the simulator's own checks, which see the whole system, are added on top.
 | `sc-01-follower-restart` | SC-01 |
 | `sc-02-leader-crash` | SC-02 |
 | `sc-03-retry-same-id` | SC-03: retries in parallel, later, after a leader change, and with another content |
+| `sc-03b-lost-reply` | SC-03: the answer to an accepted change is lost, the administrator asks again and gets the recorded outcome as a duplicate |
 | `sc-04-concurrent-writers` | SC-04: a CNAME and an A at one name; two writes with a stale `if_version` |
 | `sc-05a-minority-with-old-leader`, `sc-05b-minority-without-leader`, `sc-05c-three-nodes-two-and-one` | SC-05 |
 | `sc-06-lossy-network` | SC-06 |
-| `sc-10-divergent-zone` | SC-10, up to the point of marking the zone; the return to Current needs `InstallSnapshot` |
-| `sc-11a-paused-follower`, `sc-11b-paused-leader` | SC-11 |
+| `sc-10-divergent-zone` | SC-10, up to the point of marking the zone, and that another zone of the same node is not affected; the return to Current needs `InstallSnapshot` |
+| `sc-11a-paused-follower`, `sc-11b-paused-leader` | SC-11. They are also the regression test of a rule found by the first chaos run on Ray: a frame is handled with the time it arrived, not the time the loop takes it, so a heartbeat that queued up in a paused process has expired when it is read (a fault the simulator reproduces: `NodeSim(arrival_stamps=False)` makes both scenarios fail INV-6) |
+| `sc-12a-dns-flood`, `sc-12b-admin-flood` | SC-12, level 3 only: a follower flooded with DNS queries, the leader flooded with administrative requests |
 
-SC-07 (`crash_at`), SC-08 (snapshots and compaction) and SC-09 (damaged disk) need the storage work of L2 that is still open.
+SC-07 (`crash_at`), SC-08 (snapshots and compaction) and SC-09 (damaged disk) are covered for the store alone by `tests/test_crash.py`. As scenarios with a node inside a group they need the node to write snapshots and hints, log compaction and `InstallSnapshot`, and file-store wrappers at node level, which are not built.
+
+## Experiments
+
+`python -m p18.adapters.experiments exp1|exp2|exp4|exp5` runs the experiments of the test plan on these scenarios and writes their numbers to `docs/testing/results.md` (see `results.md` for how to read them).

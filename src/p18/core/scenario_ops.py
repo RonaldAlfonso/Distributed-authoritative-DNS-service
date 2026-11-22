@@ -75,7 +75,8 @@ def load_request(load: dict, zone: str, k: int):
 def questions(load: dict, zone: str, k: int) -> list:
     """The ``(name, qtype)`` pairs every node is asked at the k-th query tick."""
     names = load["names"]
-    asked = [(zone, TYPE_SOA)] if k % 3 == 0 else [(names[k % len(names)], TYPE_A)]
+    asked = [(zone, TYPE_SOA)] if load.get("soa_only") or k % 3 == 0 else [(names[k % len(names)], TYPE_A)]
+    asked += [(name, TYPE_A) for name in load.get("watch", ())]  # names in other zones, asked about and never written
     if load.get("pairs"):
         asked.append((PAIR_LABEL + zone, TYPE_ANY))
     return asked

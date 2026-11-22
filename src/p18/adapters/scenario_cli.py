@@ -7,6 +7,11 @@
 ``seed`` to ``seed + N - 1``, on Ray with the same scenario each time. A scenario passes only if every run passes (5 of 5 for
 acceptance, test-plan section 9). Every run writes a directory under ``--runs`` (default ``runs``, ignored by git).
 The exit status is 0 when every scenario passed, 1 when one failed and 2 when a file could not be read.
+
+    PYTHONPATH=src python3 -m p18.adapters.scenario_cli --chaos 0-199 --nodes 5 --keep docs/testing/scenarios
+
+``--chaos A-B`` (or one seed) runs the random fault sequences of SC-90 for those seeds (``p18.adapters.chaos``). With ``--keep DIR`` the
+scenario of every seed that fails is written there as ``sc-90-seed-<seed>-n<nodes>.json``, ready to be a fixed regression scenario.
 """
 from __future__ import annotations
 
@@ -14,9 +19,11 @@ import argparse
 import dataclasses
 import json
 import os
+import shutil
 import sys
 import time
 
+from p18.adapters import chaos
 from p18.core.scenario import parse_scenario
 
 
@@ -36,16 +43,29 @@ def run_many(scenario, level: int, repeat: int, runs_root: str, stem: str) -> li
     return results
 
 
+def _seeds(text: str) -> range:
+    low, _, high = text.partition("-")
+    return range(int(low), int(high or low) + 1)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("files", nargs="+", help="scenario files")
+    parser.add_argument("files", nargs="*", help="scenario files")
     parser.add_argument("--level", type=int, choices=(2, 3), default=2)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--runs", default="runs")
+    parser.add_argument("--chaos", metavar="A-B", help="run the random scenarios of these seeds")
+    parser.add_argument("--nodes", type=int, default=3, help="group size of the chaos scenarios (3 to 9)")
+    parser.add_argument("--keep-passing", action="store_true", help="keep the directory of a chaos run that passed (it is deleted by default: a sweep writes many)")
+    parser.add_argument("--keep", metavar="DIR", help="write the scenario of every failing chaos seed here")
     args = parser.parse_args(argv)
     if args.repeat < 1:
         parser.error("--repeat is at least 1")
-    status = 0
+    if not args.files and not args.chaos:
+        parser.error("give scenario files or --chaos")
+    if not 3 <= args.nodes <= 9:
+        parser.error("--nodes is from 3 to 9")
+    work = []  # (scenario, stem, object kept if it fails)
     for path in args.files:
         try:
             with open(path, encoding="utf-8") as handle:
@@ -56,14 +76,40 @@ def main(argv=None) -> int:
         if error:
             print("%s: %s" % (path, error), file=sys.stderr)
             return 2
-        stem = os.path.splitext(os.path.basename(path))[0]
+        work.append((scenario, os.path.splitext(os.path.basename(path))[0], None))
+    if args.chaos:
+        try:
+            seeds = _seeds(args.chaos)
+        except ValueError:
+            parser.error("--chaos is a seed or A-B")
+        for seed in seeds:
+            obj = chaos.generate(seed, args.nodes)
+            scenario, error = parse_scenario(obj)
+            assert error is None, error  # the generator makes valid files
+            work.append((scenario, "sc-90-seed-%d-n%d" % (seed, args.nodes), obj))
+    status = 0
+    for scenario, stem, obj in work:
+        if args.level not in scenario.levels:
+            print("SKIP %s: it runs only at level %s" % (scenario.name, ", ".join(str(l) for l in scenario.levels)), flush=True)
+            continue
         results = run_many(scenario, args.level, args.repeat, args.runs, stem)
         passed = sum(1 for ok, _, _ in results if ok)
-        print("%s %s: %d of %d runs passed" % ("PASS" if passed == len(results) else "FAIL", scenario.name, passed, len(results)))
+        print("%s %s: %d of %d runs passed" % ("PASS" if passed == len(results) else "FAIL", scenario.name, passed, len(results)), flush=True)
+        if obj is not None and not args.keep_passing:
+            for ok, run_dir, _ in results:
+                if ok:
+                    shutil.rmtree(run_dir, ignore_errors=True)
         for ok, run_dir, report in results:
             if not ok:
                 print(str(report))
                 print("  evidence: %s" % run_dir)
+                if obj is not None and args.keep:
+                    os.makedirs(args.keep, exist_ok=True)
+                    kept = os.path.join(args.keep, stem + ".json")
+                    with open(kept, "w", encoding="utf-8") as out:
+                        json.dump(obj, out, indent=2)
+                        out.write("\n")
+                    print("  kept as a fixed scenario: %s" % kept)
                 status = 1
                 break
     return status

@@ -88,6 +88,18 @@
       "check": "converged",
       "within_ms": 4000,
       "after": "heal"
+    },
+    {
+      "check": "term_unchanged",
+      "node": "$follower",
+      "from": 3500,
+      "to": 20000
+    },
+    {
+      "check": "term_unchanged",
+      "node": "$leader",
+      "from": 3500,
+      "to": 20000
     }
   ]
 }

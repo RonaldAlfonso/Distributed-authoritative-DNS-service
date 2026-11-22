@@ -3,7 +3,7 @@ simulator. Needs Ray, so run it with the interpreter that has it:
 
     RAY_TMPDIR=/tmp/rt PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m unittest tests.test_scenarios_ray
 
-By default it runs the quick scenarios (about 90 s). ``P18_LEVEL3=all`` runs all of them (about 5 minutes). Without Ray every test is skipped.
+By default it runs the quick scenarios (about 2 minutes). ``P18_LEVEL3=all`` runs all of them (about 6 minutes). Without Ray every test is skipped.
 """
 import importlib.util
 import json
@@ -15,7 +15,7 @@ from p18.core.scenario import parse_scenario
 
 HAS_RAY = importlib.util.find_spec("ray") is not None
 SCENARIOS = Path(__file__).resolve().parent.parent / "docs" / "testing" / "scenarios"
-QUICK = ("sc-01-follower-restart", "sc-02-leader-crash", "sc-03-retry-same-id", "sc-04-concurrent-writers", "sc-10-divergent-zone", "sc-11b-paused-leader")
+QUICK = ("sc-01-follower-restart", "sc-02-leader-crash", "sc-03-retry-same-id", "sc-04-concurrent-writers", "sc-10-divergent-zone", "sc-11b-paused-leader", "sc-12a-dns-flood")
 
 
 def names():

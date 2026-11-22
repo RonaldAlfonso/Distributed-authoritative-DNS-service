@@ -71,3 +71,80 @@ def metrics(h) -> dict:
         "recoveries": recoveries,
         "requests_by_final_status": dict(requests),
     }
+
+
+# --- the measures of the experiments (TS-01 section 8.2) --------------------------------------------------------------
+
+
+def percentiles(values, points=(50, 95, 99, 100)) -> dict:
+    """Nearest-rank percentiles of a list of numbers: ``{50: ..., 95: ..., 99: ..., 100: ...}``. Empty list: ``{}``."""
+    ordered = sorted(values)
+    if not ordered:
+        return {}
+    return {p: ordered[min(len(ordered) - 1, max(0, -(-p * len(ordered) // 100) - 1))] for p in points}
+
+
+END_MARGIN_MS = 1000
+
+
+def visible_delays(h, margin_ms: float = END_MARGIN_MS) -> list:
+    """For each accepted change and each node, the time from the Accepted reply until the node first answered an SOA with a serial at
+    least the version of the change (0 if it already had). ``None`` when the node never did in the run. A list of
+    ``{"id", "node", "delay_ms"}``. The resolution is the period of the SOA queries. A change accepted in the last ``margin_ms`` of the run is
+    left out: the run ends before the nodes have been asked about it, which says nothing about how long they took."""
+    from .scenario_judge import SERIAL_MOD
+
+    soa = {}
+    for q in h.queries:
+        if q["serial"] is not None and q["regime"] in ("fresh", "stale"):
+            soa.setdefault(q["node"], []).append((q["t"], q["serial"]))
+    out = []
+    for op_id, replies in sorted(h.writes.items()):
+        accepted = next(((t, o) for t, _, o in replies if o.status == "accepted" and o.version is not None and not o.duplicate), None)
+        if accepted is None or accepted[0] > h.end - margin_ms:
+            continue
+        when, version = accepted[0], accepted[1].version % SERIAL_MOD
+        for node in h.nodes:
+            seen = next((t for t, serial in soa.get(node, ()) if serial >= version and t >= when), None)
+            had = any(serial >= version and t < when for t, serial in soa.get(node, ()))
+            out.append({"id": op_id, "node": node, "delay_ms": 0.0 if had else (None if seen is None else seen - when)})
+    return out
+
+
+def leaderless_ms(h, fault: str = "kill"):
+    """Time from the first ``fault`` of the run until a Fresh leader exists among the nodes that were not its target. ``None`` if there was no such
+    fault or the group never had one again."""
+    first = next((f for f in h.faults if f["do"] == fault), None)
+    if first is None:
+        return None
+    victim = h.node(first["node"])
+    for row in h.samples:
+        if row["t"] >= first["t"] and any(n != victim and v.get("role") == raft.LEADER and v["regime"] == "fresh" for n, v in row["nodes"].items()):
+            return row["t"] - first["t"]
+    return None
+
+
+def stale_ages(h) -> list:
+    """For each Stale answer with a serial: how long the data had been out of date, which is the time since the version after the one served
+    was committed (0 if the served version is the newest). "Committed" is read from the samples, so it is never later than it was."""
+    commit_time: dict = {}  # version -> first sample time at which the highest commit index seen reached it
+    versions = set()
+    high = 0
+    for row in h.samples:
+        for n in row["nodes"].values():
+            if n.get("commit") is not None:
+                high = max(high, n["commit"])
+            for zone, version, _ in n.get("digests") or ():
+                if zone == h.zone:
+                    versions.add(version)
+        for v in versions:
+            if v <= high and v not in commit_time:
+                commit_time[v] = row["t"]
+    ordered = sorted(commit_time)
+    ages = []
+    for q in h.queries:
+        if q["regime"] != "stale" or q["serial"] is None:
+            continue
+        newer = next((v for v in ordered if v > q["serial"] and commit_time[v] <= q["t"]), None)
+        ages.append(0.0 if newer is None else q["t"] - commit_time[newer])
+    return ages
