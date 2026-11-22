@@ -14,6 +14,7 @@ faults are wrappers around what the node already uses.
 | ``drift`` ``rate``               | the clock of the node runs at that many times real time, without a jump                       |
 | ``pause`` / ``resume``           | the node loop and its DNS and administrative answers stop, and later go on. Frames that arrive meanwhile wait in the inbox, as in the socket buffer of a stopped process |
 | ``corrupt`` ``zone`` ``name`` ``value`` | one record changes without a new version (a bad disk, a bug): the divergence check must find it |
+| ``crash_at`` ``point`` ``nth``   | the process ends, as if killed, the nth time the node reaches that point of what it writes (``filefaults.POINTS``). On Ray the bytes the process had written stay in the page cache, so what a power cut would lose is not lost: this tests a node that dies at that point, not a disk that forgets |
 | ``reset``                        | every fault above is removed (a corrupted record stays: only a snapshot repairs it)           |
 
 The pause is cooperative: the Ray worker stays alive and answers Ray's own calls, because a real ``SIGSTOP`` of a worker would make
@@ -33,7 +34,7 @@ from p18.core.names import parse_name
 from p18.core.zone import make_rrset
 
 MAX_DELAY_MS = 10_000
-COMMANDS = ("block", "heal", "loss", "duplicate", "delay", "drift", "pause", "resume", "corrupt", "reset")
+COMMANDS = ("block", "heal", "loss", "duplicate", "delay", "drift", "pause", "resume", "corrupt", "crash_at", "reset")
 
 
 class DriftClock:
@@ -164,6 +165,7 @@ class Faults:
         self.rng = random.Random(seed)
         self._paused = threading.Event()
         self._transport: FaultyTransport | None = None
+        self._files = None  # the ``FaultyFileStore`` of the node, when it has one
         self.log: list = []  # (clock time, command) of every command applied
 
     # --- what the node plugs in --------------------------------------------------------------
@@ -171,6 +173,9 @@ class Faults:
     def wrap_transport(self, inner) -> FaultyTransport:
         self._transport = FaultyTransport(inner, self.rng, self._paused.is_set)
         return self._transport
+
+    def attach_files(self, files) -> None:
+        self._files = files
 
     @property
     def paused(self) -> bool:
@@ -226,8 +231,14 @@ class Faults:
             error = corrupt(zone, name, command["value"])
             if error is not None:
                 return {"ok": False, "error": error}
+        elif what == "crash_at":
+            if self._files is None:
+                return {"ok": False, "error": "this node has no disk wrapper"}
+            self._files.crash_at(command.get("point"), command.get("nth", 1))  # ValueError for a bad point: reported below
         elif what == "reset":
             net.blocked, net.loss, net.duplicate, net.delay = frozenset(), 0.0, 0.0, (0, 0)
+            if self._files is not None:
+                self._files.disarm()
             self.clock.set_rate(1.0)
             self._paused.clear()
         self.log.append((self.clock(), dict(command)))
@@ -236,4 +247,4 @@ class Faults:
     def state(self) -> dict:
         net = self._transport
         return {"blocked": sorted(net.blocked), "loss": net.loss, "duplicate": net.duplicate, "delay": list(net.delay),
-                "drift": self.clock.rate, "paused": self.paused, "counts": dict(net.counts)}
+                "drift": self.clock.rate, "paused": self.paused, "counts": dict(net.counts), "armed": self._files.armed if self._files is not None else None}

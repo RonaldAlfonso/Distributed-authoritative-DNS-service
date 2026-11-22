@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
 import tempfile
 import threading
@@ -32,7 +33,9 @@ from p18.core.scenario import Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
 
 from . import flood
+from .filefaults import damage
 from .observe import question_wire, read_answer
+from .storage_fs import FsFileStore
 
 SAMPLE_MS = 100
 STATUS_TIMEOUT_S = 0.4
@@ -58,6 +61,7 @@ class _RayRun:
         self.queries: list = []
         self.writes: dict = {}
         self.probes: list = []
+        self.start_errors: list = []
         self.faults_log: list = []
         self.down: set = set()
         self.paused: set = set()
@@ -297,11 +301,33 @@ class _RayRun:
         self.paused.discard(node)
         self.cluster.stop_node(node)
 
+    def do_crash_at(self, action: dict) -> None:
+        answer = self.cluster.fault(self.node(action["node"]), {"do": "crash_at", "point": action["point"], "nth": action.get("nth", 1)})
+        if not answer.get("ok"):
+            raise RuntimeError(answer.get("error"))
+
+    def do_damage_disk(self, action: dict) -> None:
+        node = self.node(action["node"])
+        if self.cluster.status(node) is not None:
+            raise RuntimeError("the files of %s are not damaged while it runs: stop it first" % node)
+        damage(FsFileStore(os.path.join(self.cluster.data_dir, node)), action["how"])
+
     def do_restart(self, action: dict) -> None:
         node = self.node(action["node"])
         if node not in self.down:
+            if self.cluster.status(node) is not None:
+                return  # it is running
+            self.down.add(node)  # it ended by itself (a crash point) and nobody told the driver
+        try:
+            self.cluster.start_node(node)
+        except Exception as failure:  # the node refused to start on its files: its constructor raised RecoveryError
+            text = str(failure)
+            found = re.search(r"(damaged_\w+|unknown_format|wrong_node)", text)
+            if found is None:
+                raise
+            with self.lock:
+                self.start_errors.append({"t": self.rel(), "node": node, "code": found.group(1), "detail": text.strip().splitlines()[-1][:200]})
             return
-        self.cluster.start_node(node)
         for command in self.replay(node):  # the new process knows no faults: tell it the ones that still hold
             self.cluster.fault(node, command)
         self.down.discard(node)
@@ -382,7 +408,7 @@ def _history(run: _RayRun) -> History:
     heartbeat = params.get("heartbeat_ms", raft.Config().heartbeat_ms)
     writes = {op_id: sorted(replies, key=lambda r: r[0]) for op_id, replies in run.writes.items()}
     return History(run.sc.name, run.sc.end, window, run.zone, tuple(run.ids), dict(run.aliases), sorted(run.queries, key=lambda q: q["t"]), run.samples, writes,
-            sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, sorted(run.probes, key=lambda p: p["t"]), tolerance_ms=heartbeat + SAMPLE_MS)
+            sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, start_errors=list(run.start_errors), probes=sorted(run.probes, key=lambda p: p["t"]), tolerance_ms=heartbeat + SAMPLE_MS)
 
 
 def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
