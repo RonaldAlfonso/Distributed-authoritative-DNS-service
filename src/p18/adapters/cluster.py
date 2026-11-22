@@ -7,6 +7,10 @@
     cluster.kill(leader)        # Ray restarts the actor; with data_dir it reads its term, vote and log back
     cluster.shutdown()
 
+With ``admin_keys`` (the path of a key file made by ``p18.adapters.admin_keys``) every node serves the administrative
+endpoint and takes signed requests only, from ``p18.adapters.admin_client``. ``admin()`` below does not go through
+that endpoint: it is the operator's own call on Ray's channel, which delivery 1 trusts (DS-03 8.7).
+
 Ray needs a short temporary directory (its sockets have a length limit), so ``RAY_TMPDIR`` defaults to ``/tmp/rt``.
 It is a test and demonstration launcher for one machine; a deployment over several machines would place the actors
 with a scheduling strategy and give each its own disk.
@@ -44,7 +48,7 @@ def free_ports(count: int, host: str = "127.0.0.1") -> list:
 class RayCluster:
     def __init__(self, size: int = 3, cluster: str = "p18", raft_config: raft.Config | None = None, key: bytes | None = None,
                  dns_host: str = "127.0.0.1", dns_ports=None, num_cpus: int = 8, data_dir: str | None = None,
-                 admin: bool = False) -> None:
+                 admin: bool = False, admin_keys: str | None = None) -> None:
         import ray
 
         self.ray = ray
@@ -53,6 +57,8 @@ class RayCluster:
         self.ids = ["n%d" % i for i in range(size)]
         self.dns_host = dns_host
         self.ports = list(dns_ports) if dns_ports else free_ports(size, dns_host)
+        self.admin_keys = os.path.abspath(admin_keys) if admin_keys else None  # the actors may run in another directory
+        admin = admin or self.admin_keys is not None
         self.admin_ports = free_ports(size, dns_host) if admin else [None] * size  # an HTTP port per node, when asked for
         self.actors: dict = {}
         self._started = False
@@ -67,7 +73,8 @@ class RayCluster:
         actor_class = make_actor_class(ray)
         for node_id, port in zip(self.ids, self.ports):
             peers = [i for i in self.ids if i != node_id]
-            spec = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key, self.data_dir, self.admin_ports[self.ids.index(node_id)])
+            spec = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key,
+                             self.data_dir, self.admin_ports[self.ids.index(node_id)], self.admin_keys)
             self.actors[node_id] = actor_class.options(name=actor_name(self.cluster, node_id), namespace=NAMESPACE).remote(spec)
         ray.get([a.ping.remote() for a in self.actors.values()], timeout=timeout)
         self._started = True

@@ -16,6 +16,10 @@ transport made of calls to the other actors, and exposes a few methods. All the 
 
 Everything passes through Ray as bytes and plain dicts, never as dataclasses with slots, so no pickling
 surprises: an operation travels as its canonical JSON and an outcome as a dict.
+
+**Administration.** With ``admin_keys`` in the spec the actor reads that key file at start, and its HTTP endpoint takes
+signed requests only (DS-03 8.2); a bad file stops the start. The ``admin`` method below is the driver's own path and is
+not signed: it travels on Ray's channel, which delivery 1 trusts (DS-03 8.7).
 """
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ import time
 from p18.core import node as nodemod, ops, raft
 from p18.core.names import parse_name
 
+from .admin_http import load_keys
 from .runtime import NodeRuntime
 from .storage_fs import FsFileStore
 from .storage_mem import MemFileStore
@@ -40,7 +45,9 @@ def actor_name(cluster: str, node_id: str) -> str:
 
 
 def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, raft_config: raft.Config | None = None, key: bytes | None = None,
-              data_dir: str | None = None, admin_port: int | None = None) -> dict:
+              data_dir: str | None = None, admin_port: int | None = None, admin_keys: str | None = None) -> dict:
+    """``admin_keys`` is the path of ``admin-keys.json`` on the machine where the actor runs: with it the
+    administrative endpoint takes signed requests only."""
     return {
         "cluster": cluster,
         "node_id": node_id,
@@ -51,6 +58,7 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
         "key": key.hex() if key else None,
         "data_dir": data_dir,
         "admin_port": admin_port,
+        "admin_keys": admin_keys,
     }
 
 
@@ -87,9 +95,17 @@ def make_actor_class(ray):
             # With a data directory the node keeps its term, vote and log in files, so a restart reads them back. Without
             # one the disk is in memory and a restart is blank.
             files = FsFileStore(os.path.join(spec["data_dir"], spec["node_id"])) if spec.get("data_dir") else MemFileStore()
+            # A bad key file stops the start: the node must not take other permissions than the operator meant.
+            keys = None
+            if spec.get("admin_keys"):
+                keys, error = load_keys(spec["admin_keys"])
+                if error is not None:
+                    raise ValueError(error)
+            admin_host = spec["dns_host"] if spec.get("admin_port") is not None else None
             self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi),
                                                 dns_host=spec["dns_host"], dns_port=spec["dns_port"],
-                                                admin_host=spec["dns_host"] if spec.get("admin_port") is not None else None, admin_port=spec.get("admin_port") or 0)
+                                                admin_host=admin_host, admin_port=spec.get("admin_port") or 0,
+                                                admin_keys=keys)
             self._runtime.start()
 
         def deliver(self, frame: bytes) -> None:

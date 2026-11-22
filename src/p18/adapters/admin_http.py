@@ -31,6 +31,7 @@ the answer is 504, and the administrator reads ``GET /v1/ops/{id}`` or sends the
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import urllib.parse
@@ -42,6 +43,28 @@ from p18.core.state import valid_op_id
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
+
+
+def load_keys(path: str) -> tuple[auth.Keys | None, str | None]:
+    """Read ``admin-keys.json`` for a node that starts (DS-03 8.3). Returns ``(Keys, None)`` or ``(None, why)``.
+
+    A node must not start with a file it refuses: it would turn every administrator away, or take other permissions
+    than the operator meant. The file holds every administrator's key, so it must be readable by its owner only, as
+    ssh asks of a private key: one that the group or others may read is refused. The file is read once, at start, so
+    a change takes effect when the node restarts."""
+    try:
+        with open(path, "rb") as handle:
+            mode = os.fstat(handle.fileno()).st_mode & 0o777
+            data = handle.read()
+    except OSError as error:
+        return None, "%s: %s" % (path, error)
+    if mode & 0o077:
+        return None, "%s: the group or others may read it (mode %o); it holds secret keys and must be 0600" % (
+            path, mode)
+    keys, error = auth.read_keys(data)
+    if error is not None:
+        return None, "%s: %s" % (path, error)
+    return keys, None
 
 
 def _reject_float(text):

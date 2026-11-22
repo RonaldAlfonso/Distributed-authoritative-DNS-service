@@ -67,7 +67,8 @@ Dependencies point down. The portable core imports only the standard library and
 | `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator. Nodes keep their state with the store on `MemFileStore`, and a crash is a power cut | Done (spike) |
 | `adapters/storage_mem.py` | | `FileStore` in memory that knows what a crash keeps, for tests and the simulator | Done |
 | `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
-| `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1) and `storage_fs.py` done (WP2.2); the others in layers L3 to L5 |
+| `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1), `storage_fs.py` done (WP2.2), `admin_http.py` done (#54) and takes signed requests with a key file (WP5.2); `observability.py` in layer L5 |
+| `adapters/admin_client.py`, `admin_keys.py` | A4 | The signing client, which checks every answer signature, and the tool that makes and removes keys (DS-03 8.2, 8.3) | Done (WP5.2) |
 
 ### 2.2 One node at run time
 

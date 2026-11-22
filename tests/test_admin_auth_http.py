@@ -8,10 +8,11 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import time
 import unittest
 
-from p18.adapters.admin_http import AdminHttp
+from p18.adapters.admin_http import AdminHttp, load_keys
 from p18.core import auth
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -214,6 +215,50 @@ class SignedEndpointTest(unittest.TestCase):
     def test_with_a_key_file_the_endpoint_may_listen_on_any_address(self):
         server = AdminHttp(self.leader(), host="0.0.0.0", keys=KEYS)
         server.stop()
+
+
+class KeyFileTest(unittest.TestCase):
+    """The key file a node reads when it starts."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "admin-keys.json")
+        with open(self.path, "w") as handle:
+            json.dump(DOCUMENT, handle)
+
+    def load(self, mode):
+        os.chmod(self.path, mode)
+        return load_keys(self.path)
+
+    def test_a_file_for_the_owner_only_is_read(self):
+        for mode in (0o600, 0o400):
+            keys, error = self.load(mode)
+            self.assertIsNone(error)
+            self.assertEqual(keys.key_ids(), KEYS.key_ids())
+
+    def test_a_file_the_group_or_others_may_read_is_refused(self):
+        for mode in (0o644, 0o640, 0o604, 0o660):
+            with self.subTest(mode="%o" % mode):
+                keys, error = self.load(mode)
+                self.assertIsNone(keys)
+                self.assertIn("must be 0600", error)
+                self.assertIn(self.path, error)
+
+    def test_a_missing_or_wrong_file_is_refused_with_its_path(self):
+        self.assertIn(self.path + ".none", load_keys(self.path + ".none")[1])
+        with open(self.path, "w") as handle:
+            handle.write('{"format": 2, "identities": []}')
+        keys, error = self.load(0o600)
+        self.assertIsNone(keys)
+        self.assertIn("unknown version", error)
+
+    def test_the_ray_spec_carries_the_path(self):
+        from p18.adapters.ray_node import make_spec
+
+        spec = make_spec("p18", "n0", ["n1"], "127.0.0.1", 5300, admin_keys=self.path)
+        self.assertEqual(spec["admin_keys"], self.path)
+        self.assertIsNone(make_spec("p18", "n0", ["n1"], "127.0.0.1", 5300)["admin_keys"])
 
 
 if __name__ == "__main__":

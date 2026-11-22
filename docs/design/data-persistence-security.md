@@ -339,6 +339,8 @@ The identities live in a file that every node reads, `admin-keys.json`, with the
 
 - Principals and key IDs have 1 to 64 characters from `A-Z a-z 0-9 - _`, like operation IDs. The principal is what the leader writes into the entry.
 - An identity may hold several keys, so a key is replaced without a pause: add the new key to the file on every node, move the clients to it, then remove the old one.
+- A node reads the file once, when it starts, and does not start if the file is refused or if the group or others may read it (`p18.adapters.admin_http.load_keys`). A change takes effect when each node restarts. Restarting one node at a time keeps a majority, so the group keeps taking writes while a key is replaced. A command to re-read the file without a restart is not built [proposal].
+- `p18.adapters.admin_keys` makes a key (32 bytes from `secrets`), adds it to the file and writes the administrator's credentials, both with permission 0600; it also removes a key. `p18.adapters.admin_client` signs requests with those credentials and believes no answer before checking its signature. The Ray driver's own calls (`RayCluster.admin`) travel on Ray's channel and are not signed (8.7).
 - A key ID appears once in the file, and so does a secret: two identities that shared a secret could sign as each other.
 - A zone is written with its final dot, or as `*`.
 - Unknown fields, a repeated field, a fraction and an unknown `format` are errors. Any error refuses the whole file, with the place of the first fault, so a typing mistake never leaves a node with other permissions than the operator meant.
