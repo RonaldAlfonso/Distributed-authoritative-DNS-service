@@ -3,7 +3,7 @@
     runs/<id>/
         scenario.json        the scenario as it ran
         faults.jsonl         every command that was executed, with its time and, if it failed, the error
-        history.jsonl        what an observer saw: ``q`` DNS answers, ``w`` replies to requests, ``s`` status samples of the nodes
+        history.jsonl        what an observer saw: ``q`` DNS answers, ``w`` replies to requests, ``p`` probes of a flooded node, ``s`` status samples of the nodes
         events-<node>.jsonl  what each node reported through its sink (roles, divergence, stops), with its clock in ``t``
         metrics.json         the numbers of section 8.1 read from the history
         verdict.json         each invariant and each check with pass or fail and the evidence, and the conditions of the run
@@ -47,6 +47,8 @@ def _history_rows(h):
     for op_id, replies in sorted(h.writes.items()):
         for t, node, o in replies:
             yield {"kind": "w", "t": t, "node": node, "id": op_id, **dataclasses.asdict(o)}
+    for probe in h.probes:
+        yield {"kind": "p", "probe": probe["kind"], **{k: v for k, v in probe.items() if k != "kind"}}  # "kind" of the row is p; the kind of probe is "probe"
     for row in h.samples:
         yield {"kind": "s", **row}
 

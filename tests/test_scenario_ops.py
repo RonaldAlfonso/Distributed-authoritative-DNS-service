@@ -44,6 +44,12 @@ class OpsTest(unittest.TestCase):
         self.assertEqual(questions(LOAD, "example.test.", 1), [("a.example.test.", TYPE_A), ("pair.example.test.", TYPE_ANY)])
         self.assertEqual(questions({**LOAD, "pairs": False}, "example.test.", 2), [("www.example.test.", TYPE_A)])
 
+    def test_names_to_watch_are_asked_about_every_tick_and_soa_only_asks_for_the_soa(self):
+        load = {"writes_per_s": 0, "queries_per_s": 10, "names": ["www.example.test."], "watch": ["www.other.test."]}
+        self.assertEqual(questions(load, "example.test.", 1), [("www.example.test.", TYPE_A), ("www.other.test.", TYPE_A)])
+        soa = {**load, "soa_only": True}
+        self.assertEqual([q for k in (1, 2, 3) for q in questions(soa, "example.test.", k) if q[1] == TYPE_SOA], [("example.test.", TYPE_SOA)] * 3)
+
     def test_the_zone_of_a_load(self):
         self.assertEqual(setup_zone({"zone": "other.test."}, []), "other.test.")
         self.assertEqual(setup_zone(None, [{"do": "create_zone", "zone": "z.test."}]), "z.test.")
