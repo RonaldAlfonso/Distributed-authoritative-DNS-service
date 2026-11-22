@@ -13,7 +13,7 @@
     }
   ],
   "load": {
-    "writes_per_s": 2,
+    "writes_per_s": 4,
     "queries_per_s": 10,
     "names": [
       "www.example.test."
@@ -67,6 +67,15 @@
       "rcode": "NOERROR",
       "aa": true,
       "min": 2
+    },
+    {
+      "check": "replies",
+      "from": 2200,
+      "to": 3000,
+      "only": [
+        "refused",
+        "unknown"
+      ]
     }
   ]
 }

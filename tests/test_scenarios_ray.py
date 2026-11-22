@@ -3,7 +3,7 @@ simulator. Needs Ray, so run it with the interpreter that has it:
 
     RAY_TMPDIR=/tmp/rt PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m unittest tests.test_scenarios_ray
 
-By default it runs the quick scenarios (about 90 s). ``P18_LEVEL3=all`` runs all of them (about 5 minutes). Without Ray every test is skipped.
+By default it runs the quick scenarios (about 2 minutes). ``P18_LEVEL3=all`` runs all of them (about 6 minutes). Without Ray every test is skipped.
 """
 import importlib.util
 import json
@@ -15,7 +15,7 @@ from p18.core.scenario import parse_scenario
 
 HAS_RAY = importlib.util.find_spec("ray") is not None
 SCENARIOS = Path(__file__).resolve().parent.parent / "docs" / "testing" / "scenarios"
-QUICK = ("sc-01-follower-restart", "sc-02-leader-crash", "sc-03-retry-same-id", "sc-04-concurrent-writers", "sc-10-divergent-zone", "sc-11b-paused-leader")
+QUICK = ("sc-01-follower-restart", "sc-02-leader-crash", "sc-03-retry-same-id", "sc-04-concurrent-writers", "sc-10-divergent-zone", "sc-11b-paused-leader", "sc-12a-dns-flood")
 
 
 def names():
@@ -39,6 +39,24 @@ class ScenariosOnRay(unittest.TestCase):
             with self.subTest(name):
                 report = run_scenario_ray(load(name))
                 self.assertTrue(report.passed, str(report))
+
+    def test_a_run_leaves_its_files_and_the_nodes_their_events(self):
+        import tempfile
+
+        from p18.adapters.scenario_ray import run_scenario_ray
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = os.path.join(tmp, "run")
+            report = run_scenario_ray(load("sc-01-follower-restart"), run_dir)
+            self.assertTrue(report.passed, str(report))
+            files = sorted(os.listdir(run_dir))
+            self.assertEqual(files, ["events-n0.jsonl", "events-n1.jsonl", "events-n2.jsonl", "faults.jsonl", "history.jsonl", "metrics.json", "scenario.json", "verdict.json"])
+            result = json.loads(Path(run_dir, "verdict.json").read_text())
+            self.assertEqual((result["passed"], result["conditions"]["level"]), (True, 3))
+            self.assertIsNotNone(result["conditions"]["ray"])
+            roles = [json.loads(l) for f in files if f.startswith("events-") for l in Path(run_dir, f).read_text().splitlines()]
+            self.assertTrue(any(e["event"] == "role" and e["role"] == "leader" for e in roles))
+            self.assertEqual(len(json.loads(Path(run_dir, "metrics.json").read_text())["recoveries"]), 1)
 
     def test_a_wrong_expectation_fails_and_says_why(self):
         from p18.adapters.scenario_ray import run_scenario_ray

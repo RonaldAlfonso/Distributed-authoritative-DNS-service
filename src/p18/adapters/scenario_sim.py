@@ -20,11 +20,13 @@ from p18.core.names import parse_name
 from p18.core.scenario import Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
 
+from .jsonl_sink import JsonlSink
 from .nodesim import NodeSim
 
 SAMPLE_MS = 100
 WARMUP_LIMIT_MS = 30000
 RETRY_AFTER_MS = 2500
+DOWN_RETRY_MS = 300  # a node that is down answers at once with nothing: the client tries another sooner
 
 
 def _name(text: str):
@@ -36,11 +38,12 @@ def _name(text: str):
 class _Run:
     """One execution of a scenario. Holds the simulator and everything recorded from it."""
 
-    def __init__(self, scenario: Scenario) -> None:
+    def __init__(self, scenario: Scenario, record_events: bool = False) -> None:
         self.sc = scenario
         params = {k: v for k, v in scenario.params.items()}
         self.config = raft.Config(**params) if params else raft.Config()
-        self.sim = NodeSim(scenario.nodes, scenario.seed, self.config, admin_timeout_ms=2000)
+        self.sim = NodeSim(scenario.nodes, scenario.seed, self.config, admin_timeout_ms=2000,
+                           sink_factory=(lambda node_id, clock: JsonlSink(None, clock)) if record_events else None)
         self.t0 = 0.0
         self.aliases: dict = {}
         self.queries: list = []
@@ -50,6 +53,7 @@ class _Run:
         self.pair_counter = 0
         self.write_counter = 0
         self.pending_writes: dict = {}
+        self.next_target = 0
         self.load_zone = None
 
     # --- time and names ----------------------------------------------------------------------
@@ -127,6 +131,8 @@ class _Run:
             sim.loss = action["rate"]
         elif command == "duplicate":
             sim.dup = action["rate"]
+        elif command == "reply_loss":
+            sim.reply_loss[self.node(action["node"])] = action["rate"]
         elif command == "delay":
             sim.delay = (action["min"], action["max"])
         elif command == "kill":
@@ -204,7 +210,8 @@ class _Run:
     def try_write(self, op_id: str) -> None:
         entry = self.pending_writes[op_id]
         entry["tries"] += 1
-        target = self.sim.leader() or self.sim.ids[entry["tries"] % len(self.sim.ids)]
+        self.next_target += 1
+        target = self.sim.leader() or self.sim.ids[self.next_target % len(self.sim.ids)]  # nobody known as leader: try the nodes in turn
         before = len(self.attempts)
         self.send(entry["op"], op_id, target)
         entry["last"] = (self.now(), self.attempts[-1]["req"] if len(self.attempts) > before else None)
@@ -216,7 +223,7 @@ class _Run:
             final = bool(replies) and replies[-1].status in ("accepted", "rejected")
             if final or entry["tries"] >= 12:
                 del self.pending_writes[op_id]
-            elif self.now() - when > RETRY_AFTER_MS or (replies and replies[-1].status in ("refused", "unknown")):
+            elif self.now() - when > (DOWN_RETRY_MS if req is None else RETRY_AFTER_MS) or (replies and replies[-1].status in ("refused", "unknown")):
                 self.try_write(op_id)
         self.at(self.now() + 200, self.retry_pending)
 
@@ -255,15 +262,23 @@ def _history(run: "_Run") -> History:
                    run.queries, run.samples, writes, run.faults_log, run.sc.expect)
 
 
-def run_scenario(scenario: Scenario) -> Report:
-    """Run a scenario and judge it. See the module docstring."""
-    run = _Run(scenario)
+def run_scenario(scenario: Scenario, run_dir: str | None = None) -> Report:
+    """Run a scenario and judge it. With ``run_dir`` the files of the run are written there (``run_record``)."""
     report = Report(scenario.name)
+    if 2 not in scenario.levels:
+        report.results.append(CheckResult("levels", False, "this scenario runs only at level %s" % ", ".join(str(l) for l in scenario.levels)))
+        return report
+    run = _Run(scenario, record_events=run_dir is not None)
     problem = run.start()
     if problem:
         report.results.append(CheckResult("start", False, problem))
         return report
-    history = _history(run)
+    history = report.history = _history(run)
     judge(history, report, _simulator_findings(run.sim))
     report.stats = {"queries": len(run.queries), "write_attempts": len(run.attempts), "committed": run.sim.max_commit, "samples": len(run.samples)}
+    if run_dir is not None:
+        from .run_record import write_run
+
+        write_run(run_dir, scenario, history, report, 2, {node: sink.records for node, sink in run.sim.sinks.items()},
+                  {"seed": scenario.seed, "clock": "simulated ms; the t of an event is on the same clock, and t0_ms is the stable start", "t0_ms": run.t0})
     return report

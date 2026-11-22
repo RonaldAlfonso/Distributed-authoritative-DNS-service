@@ -28,6 +28,7 @@ from p18.core import node as nodemod, ops, raft
 from p18.core.names import parse_name
 
 from .faults import Faults
+from .jsonl_sink import JsonlSink
 from .runtime import NodeRuntime
 from .storage_fs import FsFileStore
 from .storage_mem import MemFileStore
@@ -41,7 +42,7 @@ def actor_name(cluster: str, node_id: str) -> str:
 
 
 def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, raft_config: raft.Config | None = None, key: bytes | None = None,
-              data_dir: str | None = None, admin_port: int | None = None, faults: bool = False, fault_seed: int | None = None) -> dict:
+              data_dir: str | None = None, admin_port: int | None = None, faults: bool = False, fault_seed: int | None = None, events_dir: str | None = None) -> dict:
     return {
         "cluster": cluster,
         "node_id": node_id,
@@ -54,6 +55,7 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
         "admin_port": admin_port,
         "faults": faults,  # opt in to fault injection: the node then takes ``fault`` commands
         "fault_seed": fault_seed,  # fixes which frames its loss and delay faults pick
+        "events_dir": events_dir,  # where the node writes events-<node>.jsonl; None: it reports nothing
     }
 
 
@@ -97,8 +99,9 @@ def make_actor_class(ray):
             # With a data directory the node keeps its term, vote and log in files, so a restart reads them back. Without
             # one the disk is in memory and a restart is blank.
             files = FsFileStore(os.path.join(spec["data_dir"], spec["node_id"])) if spec.get("data_dir") else MemFileStore()
+            sink = JsonlSink(os.path.join(spec["events_dir"], "events-%s.jsonl" % spec["node_id"])) if spec.get("events_dir") else None
             faults = Faults(lambda: time.monotonic() * 1000.0, seed=spec["fault_seed"] if spec.get("fault_seed") is not None else seed) if spec.get("faults") else None
-            self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi), faults=faults,
+            self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi), faults=faults, sink=sink,
                                                 dns_host=spec["dns_host"], dns_port=spec["dns_port"],
                                                 admin_host=spec["dns_host"] if spec.get("admin_port") is not None else None, admin_port=spec.get("admin_port") or 0)
             self._runtime.start()

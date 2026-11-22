@@ -28,6 +28,10 @@ GOOD = {
 }
 
 
+FLOOD = {"at": 1000, "do": "flood", "node": "n0", "kind": "dns", "rate": 1000, "duration_ms": 2000}
+PROBES = {"check": "probes", "node": "n0", "kind": "dns", "from": 1000, "to": 3000, "ok_at_least": 0.5}
+
+
 def bad(**changes):
     obj = copy.deepcopy(GOOD)
     for key, value in changes.items():
@@ -49,6 +53,13 @@ class ParseTest(unittest.TestCase):
         scenario, error = parse_scenario({"name": "x", "nodes": 3, "end": 1000, "expect": [{"check": "invariants"}]})
         self.assertIsNone(error)
         self.assertEqual((scenario.seed, scenario.params, scenario.setup, scenario.faults, scenario.load), (0, {}, (), (), None))
+
+    def test_a_flood_and_its_checks_are_accepted_when_the_scenario_runs_on_ray_only(self):
+        obj = bad(levels=[3], faults=[{**FLOOD, "probe_after_ms": 3000}], expect=[PROBES, {"check": "flood", "node": "n0", "kind": "dns", "refused_at_least": 1}])
+        scenario, error = parse_scenario(obj)
+        self.assertIsNone(error)
+        self.assertEqual(scenario.levels, (3,))
+        self.assertEqual(parse_scenario(GOOD)[0].levels, (2, 3))
 
     def test_node_aliases_are_accepted(self):
         obj = bad(faults=[{"at": 100, "do": "kill", "node": "$leader"}, {"at": 200, "do": "restart", "node": "$leader"}],
@@ -99,6 +110,33 @@ class ParseTest(unittest.TestCase):
             "bad invariant ids": (bad(expect=[{"check": "invariants", "ids": ["INV-9"]}]), "ids"),
             "after nonsense": (bad(expect=[{"check": "converged", "within_ms": 1, "after": "later"}]), "after"),
             "among empty": (bad(expect=[{"check": "leader_elected", "within_ms": 1, "among": []}]), "among"),
+            "levels empty": (bad(levels=[]), "levels"),
+            "a level that does not exist": (bad(levels=[4]), "levels"),
+            "a level twice": (bad(levels=[2, 2]), "levels"),
+            "levels as text": (bad(levels="3"), "levels"),
+            "a flood at level 2": (bad(faults=[FLOOD]), "only on Ray"),
+            "a flood of nothing": (bad(levels=[3], faults=[{**FLOOD, "kind": "tcp"}]), "kind"),
+            "a flood without rate": (bad(levels=[3], faults=[{**FLOOD, "rate": 0}]), "rate"),
+            "a flood too short": (bad(levels=[3], faults=[{**FLOOD, "duration_ms": 10}]), "duration_ms"),
+            "a flood past the end": (bad(levels=[3], faults=[{**FLOOD, "at": 29000}]), "after the end"),
+            "probes after the end": (bad(levels=[3], faults=[{**FLOOD, "probe_after_ms": 30000}]), "after the end"),
+            "a bad probe_after": (bad(levels=[3], faults=[{**FLOOD, "probe_after_ms": -1}]), "probe_after_ms"),
+            "probes at level 2": (bad(expect=[PROBES]), "only on Ray"),
+            "probes without a share": (bad(levels=[3], expect=[{k: v for k, v in PROBES.items() if k != "ok_at_least"}]), "answered_at_least or ok_at_least"),
+            "a share above one": (bad(levels=[3], expect=[{**PROBES, "ok_at_least": 2}]), "share"),
+            "probes of nothing": (bad(levels=[3], expect=[{**PROBES, "kind": "ntp"}]), "kind"),
+            "reply loss above one": (bad(faults=[{"at": 1, "do": "reply_loss", "node": "n0", "rate": 2}]), "rate"),
+            "reply loss without a node": (bad(faults=[{"at": 1, "do": "reply_loss", "rate": 1}]), "missing field"),
+            "an absent reply with a status": (bad(expect=[{"check": "outcome", "id": "x", "absent": True, "status": "accepted"}]), "absent"),
+            "absent that is false": (bad(expect=[{"check": "outcome", "id": "x", "absent": False}]), "absent"),
+            "a term check without a window": (bad(expect=[{"check": "term_unchanged", "node": "n0"}]), "missing field"),
+            "a term window past the end": (bad(expect=[{"check": "term_unchanged", "node": "n0", "from": 0, "to": 99999}]), "window"),
+            "replies without a status list": (bad(expect=[{"check": "replies", "from": 0, "to": 1}]), "missing field"),
+            "replies of an unknown status": (bad(expect=[{"check": "replies", "from": 0, "to": 1, "only": ["maybe"]}]), "only"),
+            "replies with an empty list": (bad(expect=[{"check": "replies", "from": 0, "to": 1, "only": []}]), "only"),
+            "watch that is not names": (bad(load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "watch": [1]}), "watch"),
+            "soa_only as text": (bad(load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "soa_only": "yes"}), "soa_only"),
+            "a flood check without a count": (bad(levels=[3], expect=[{"check": "flood", "node": "n0", "kind": "dns"}]), "refused_at_least"),
         }
         for label, (obj, fragment) in cases.items():
             with self.subTest(label):

@@ -18,6 +18,9 @@ vote and log back from disk. A restart takes the time of starting a process, whi
 """
 from __future__ import annotations
 
+import json
+import os
+import random
 import shutil
 import tempfile
 import threading
@@ -28,6 +31,7 @@ from p18.core import raft, scenario_ops
 from p18.core.scenario import Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
 
+from . import flood
 from .observe import question_wire, read_answer
 
 SAMPLE_MS = 100
@@ -44,13 +48,16 @@ class _RayRun:
         self.sc, self.cluster = scenario, cluster
         self.ids = list(cluster.ids)
         self.t0 = 0.0
+        self.t0_wall_ms = 0.0
         self.aliases: dict = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
-        self.pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="p18-scenario")
+        self.pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="p18-requests")  # the requests of the load, which can wait seconds for a leader
+        self.fault_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="p18-faults")  # apart, so that a slow group never delays a fault
         self.samples: list = []
         self.queries: list = []
         self.writes: dict = {}
+        self.probes: list = []
         self.faults_log: list = []
         self.down: set = set()
         self.paused: set = set()
@@ -58,6 +65,8 @@ class _RayRun:
         self.leader_hint: str | None = None
         self.net = {"blocks": {}, "loss": 0.0, "duplicate": 0.0, "delay": None, "drift": {}}  # what a restarted node must be told again
         self.write_counter = 0
+        self.reply_loss: dict = {}  # node -> share of its answers to the administrator that are dropped here, as if lost on the way
+        self.reply_rng = random.Random(scenario.seed)
         self.zone = scenario_ops.setup_zone(scenario.load, scenario.setup)
 
     # --- time and names ----------------------------------------------------------------------
@@ -83,7 +92,7 @@ class _RayRun:
         c = self.cluster
         if not c.wait_until(lambda: c.leader() is not None and c.all_fresh(), STABLE_TIMEOUT_S):
             return "the group did not become stable within %d s" % STABLE_TIMEOUT_S
-        self.t0 = time.monotonic()
+        self.t0, self.t0_wall_ms = time.monotonic(), time.time() * 1000.0
         leader = c.leader()
         self.aliases = {"$leader": leader}
         for position, node in enumerate(i for i in self.ids if i != leader):
@@ -101,6 +110,7 @@ class _RayRun:
         for t in threads:
             t.join(timeout=5.0)
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.fault_pool.shutdown(wait=True, cancel_futures=True)
         return None
 
     # --- the observer ------------------------------------------------------------------------
@@ -175,6 +185,9 @@ class _RayRun:
             outcome = self.cluster.admin(node, op, op_id, timeout=ADMIN_TIMEOUT_S)
         except Exception:
             return None
+        rate = self.reply_loss.get(node)
+        if rate and self.reply_rng.random() < rate:
+            return None  # the node did the work and answered, but the answer is lost
         with self.lock:
             self.writes.setdefault(op_id, []).append((self.rel(), node, outcome))
         return outcome
@@ -211,7 +224,7 @@ class _RayRun:
         for action in sorted(list(self.sc.setup) + list(self.sc.faults), key=lambda a: a["at"]):
             if not self.sleep_until(action["at"]):
                 return
-            self.pool.submit(self.execute, action)  # a restart takes seconds and must not hold back the faults after it
+            self.fault_pool.submit(self.execute, action)  # a restart takes seconds and must not hold back the faults after it
 
     def execute(self, action: dict) -> None:
         command = action["do"]
@@ -219,7 +232,10 @@ class _RayRun:
         with self.lock:
             self.faults_log.append(entry)
         try:
-            getattr(self, "do_" + command)(action)
+            if command == "flood":
+                self.do_flood(action, entry)
+            else:
+                getattr(self, "do_" + command)(action)
         except Exception as failure:  # a fault that could not be applied is a failed scenario, not a crashed runner
             entry["error"] = "%s: %s" % (type(failure).__name__, failure)
 
@@ -272,6 +288,9 @@ class _RayRun:
         self.net["delay"] = (action["min"], action["max"])
         self.cluster.fault_all({"do": "delay", "min": action["min"], "max": action["max"]}, self.up())
 
+    def do_reply_loss(self, action: dict) -> None:
+        self.reply_loss[self.node(action["node"])] = action["rate"]
+
     def do_kill(self, action: dict) -> None:
         node = self.node(action["node"])
         self.down.add(node)
@@ -316,6 +335,41 @@ class _RayRun:
         self.net["drift"][node] = action["rate"]
         self.cluster.fault(node, {"do": "drift", "rate": action["rate"]})
 
+    def do_flood(self, action: dict, entry: dict) -> None:
+        """Aim a load generator in another process at one node for ``duration_ms``, and meanwhile probe the node as an ordinary client would.
+        The entry of the fault log gets what was sent and how many requests the node itself refused."""
+        node, kind, seconds = self.node(action["node"]), action["kind"], action["duration_ms"] / 1000.0
+        before = self.cluster.stats(node)
+        if kind == "dns":
+            port = self.cluster.dns_port(node)
+            query = question_wire(self.zone if not self.sc.load else self.sc.load["names"][0], 1)
+            process = flood.start_dns_flood(port, seconds, action["rate"], query)
+            probe = lambda k: flood.dns_probe(port, query)
+        else:
+            port = self.cluster.admin_port(node)
+            process = flood.start_admin_flood(port, seconds, action["rate"], self.zone)
+            probe = lambda k: flood.admin_probe(port, "probe-%d-%d" % (int(self.t0_wall_ms), k), self.zone)
+        k, end = 0, time.monotonic() + seconds + action.get("probe_after_ms", 0) / 1000.0  # the probes go on after the flood to see the node recover
+        while time.monotonic() < end and not self.stop.is_set():
+            k += 1
+            asked = self.rel()
+            result = probe(k)
+            with self.lock:
+                self.probes.append({"t": asked, "node": node, "kind": kind, "result": result})
+            self.stop.wait(0.1)
+        output = flood.finish(process, 15.0)
+        after = self.cluster.stats(node)
+        if kind == "dns":
+            entry["sent"] = int(output) if output.isdigit() else 0
+            entry["refused_by_node"] = after["dns"].get("udp_queue_full", 0) - before["dns"].get("udp_queue_full", 0)
+        else:
+            counts = json.loads(output) if output.startswith("{") else {}
+            entry["sent"] = sum(counts.values())
+            entry["answers_by_status"] = counts
+            # Explicit refusals: its own queue said rate_limited, or the HTTP answer was 429 or 503 (not ready, no leader). A 421 is the node
+            # naming another leader: it lost the leadership under the flood, which is counted apart.
+            entry["refused_by_node"] = after.get("admin_rate_limited", 0) - before.get("admin_rate_limited", 0) + counts.get("429", 0) + counts.get("503", 0)
+
     def do_corrupt(self, action: dict) -> None:
         answer = self.cluster.fault(self.node(action["node"]), {"do": "corrupt", "zone": action["zone"], "name": action["name"], "value": action["value"]})
         if not answer.get("ok"):
@@ -328,16 +382,23 @@ def _history(run: _RayRun) -> History:
     heartbeat = params.get("heartbeat_ms", raft.Config().heartbeat_ms)
     writes = {op_id: sorted(replies, key=lambda r: r[0]) for op_id, replies in run.writes.items()}
     return History(run.sc.name, run.sc.end, window, run.zone, tuple(run.ids), dict(run.aliases), sorted(run.queries, key=lambda q: q["t"]), run.samples, writes,
-            sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, tolerance_ms=heartbeat + SAMPLE_MS)
+            sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, sorted(run.probes, key=lambda p: p["t"]), tolerance_ms=heartbeat + SAMPLE_MS)
 
 
-def run_scenario_ray(scenario: Scenario) -> Report:
-    """Run a scenario on Ray and judge it. Starts and stops its own group of actors, with files in a directory of its own."""
+def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
+    """Run a scenario on Ray and judge it. Starts and stops its own group of actors, with files in a directory of its own.
+    With ``run_dir`` the files of the run are written there (``run_record``), the events of the nodes among them."""
     from .cluster import RayCluster
 
     report = Report(scenario.name)
+    if 3 not in scenario.levels:
+        report.results.append(CheckResult("levels", False, "this scenario runs only at level %s" % ", ".join(str(l) for l in scenario.levels)))
+        return report
     data_dir = tempfile.mkdtemp(prefix="p18-scenario-")
-    cluster = RayCluster(scenario.nodes, cluster="scn", raft_config=raft.Config(**scenario.params), data_dir=data_dir, faults=True, fault_seed=scenario.seed)
+    if run_dir is not None:
+        os.makedirs(run_dir, exist_ok=True)
+    cluster = RayCluster(scenario.nodes, cluster="scn", raft_config=raft.Config(**scenario.params), data_dir=data_dir, faults=True, fault_seed=scenario.seed,
+                         events_dir=run_dir, admin=any(a["do"] == "flood" and a["kind"] == "admin" for a in scenario.faults))
     try:
         cluster.start()
         run = _RayRun(scenario, cluster)
@@ -345,12 +406,18 @@ def run_scenario_ray(scenario: Scenario) -> Report:
         if problem:
             report.results.append(CheckResult("start", False, problem))
             return report
-        history = _history(run)
+        history = report.history = _history(run)
         judge(history, report)
         errors = [f for f in run.faults_log if "error" in f]
         for f in errors:
             report.results.append(CheckResult("fault %s" % f["do"], False, f["error"]))
         report.stats = {"queries": len(run.queries), "requests": len(run.writes), "samples": len(run.samples), "faults": len(run.faults_log)}
+        if run_dir is not None:
+            from .run_record import write_run
+
+            write_run(run_dir, scenario, history, report, 3, None,
+                      {"seed": scenario.seed, "clock": "wall ms since the epoch for the t of an event; every other time is ms since the stable start",
+                       "t0_wall_ms": run.t0_wall_ms})
         return report
     finally:
         cluster.shutdown()
