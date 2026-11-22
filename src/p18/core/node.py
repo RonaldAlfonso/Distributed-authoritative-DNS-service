@@ -210,7 +210,7 @@ class NodeCore:
             else:
                 self._count("unknown_event")
             self._refresh(getattr(event, "now_ms", 0))
-        except (AssertionError, ValueError) as failure:  # an invariant of the log or the state broke: stop, do not guess
+        except (AssertionError, ValueError, OSError) as failure:  # an invariant of the log or the state broke, or the disk failed: stop, do not guess
             self._stopped = True
             self._out.append(Stop("%s: %s" % (type(failure).__name__, failure)))
             self.sink.log({"event": "stop", "node": self.cfg.node_id, "reason": str(failure)})
