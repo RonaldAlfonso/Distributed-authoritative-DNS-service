@@ -56,6 +56,7 @@ class History:
     writes: dict = field(default_factory=dict)
     faults: list = field(default_factory=list)
     expect: tuple = ()
+    start_errors: list = field(default_factory=list)  # {"t", "node", "code", "detail"}: a node that refused to start on its files
     probes: list = field(default_factory=list)  # level 3, during a flood: {"t", "node", "kind", "result"}; result is ok, refused, error or timeout
     tolerance_ms: float = 0  # at level 3 the clocks and the sampling are not exact: one heartbeat plus the sampling period (test-plan 5.1)
 
@@ -458,6 +459,17 @@ def _check_probes(h, check, found):
     return True, detail
 
 
+def _check_refused_to_start(h, check, found):
+    node = h.node(check["node"])
+    errors = [e for e in h.start_errors if e["node"] == node]
+    if not errors:
+        return False, "%s did not refuse to start" % node
+    wrong = [e["code"] for e in errors if e["code"] != check["code"]]
+    if wrong:
+        return False, "%s refused to start with %s, expected %s" % (node, wrong[0], check["code"])
+    return True, "%s: %s" % (errors[0]["code"], errors[0]["detail"])
+
+
 def _check_flood(h, check, found):
     node, kind = h.node(check["node"]), check["kind"]
     floods = [f for f in h.faults if f["do"] == "flood" and h.node(f["node"]) == node and f["kind"] == kind]
@@ -468,6 +480,7 @@ def _check_flood(h, check, found):
 
 
 _CHECKS = {
+    "refused_to_start": _check_refused_to_start,
     "term_unchanged": _check_term_unchanged,
     "replies": _check_replies,
     "probes": _check_probes,

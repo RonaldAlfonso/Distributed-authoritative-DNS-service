@@ -1,0 +1,74 @@
+{
+  "name": "SC-09a the last record of the log is cut and the node starts",
+  "nodes": 3,
+  "seed": 30,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 3,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 2500,
+      "do": "damage_disk",
+      "node": "$follower",
+      "how": "cut_last_record"
+    },
+    {
+      "at": 3000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 12000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 10
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        4000,
+        12000
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        7000,
+        12000
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "converged",
+      "within_ms": 5000,
+      "after": "restart"
+    }
+  ]
+}

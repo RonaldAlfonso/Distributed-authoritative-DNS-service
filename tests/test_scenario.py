@@ -61,6 +61,13 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(scenario.levels, (3,))
         self.assertEqual(parse_scenario(GOOD)[0].levels, (2, 3))
 
+    def test_the_storage_faults_are_accepted(self):
+        obj = bad(faults=[{"at": 1, "do": "crash_at", "node": "$leader", "point": "after_log_flush", "nth": 2}, {"at": 2, "do": "damage_disk", "node": "$follower", "how": "cut_last_record"}],
+                  expect=[{"check": "refused_to_start", "node": "$follower", "code": "damaged_log"}])
+        self.assertIsNone(parse_scenario(obj)[1])
+        sim_only = bad(levels=[2], faults=[{"at": 1, "do": "crash_at", "node": "n0", "point": "after_commit"}])
+        self.assertIsNone(parse_scenario(sim_only)[1])
+
     def test_node_aliases_are_accepted(self):
         obj = bad(faults=[{"at": 100, "do": "kill", "node": "$leader"}, {"at": 200, "do": "restart", "node": "$leader"}],
                   expect=[{"check": "regime", "node": "$follower2", "between": [0, 10], "is": "fresh"}])
@@ -125,6 +132,14 @@ class ParseTest(unittest.TestCase):
             "probes without a share": (bad(levels=[3], expect=[{k: v for k, v in PROBES.items() if k != "ok_at_least"}]), "answered_at_least or ok_at_least"),
             "a share above one": (bad(levels=[3], expect=[{**PROBES, "ok_at_least": 2}]), "share"),
             "probes of nothing": (bad(levels=[3], expect=[{**PROBES, "kind": "ntp"}]), "kind"),
+            "an unknown crash point": (bad(faults=[{"at": 1, "do": "crash_at", "node": "n0", "point": "sometime"}]), "point"),
+            "a crash that never happens": (bad(faults=[{"at": 1, "do": "crash_at", "node": "n0", "point": "before_log_flush", "nth": 0}]), "nth"),
+            "a crash without a point": (bad(faults=[{"at": 1, "do": "crash_at", "node": "n0"}]), "missing field"),
+            "a simulator point on Ray": (bad(faults=[{"at": 1, "do": "crash_at", "node": "n0", "point": "after_apply"}]), "simulator only"),
+            "a way to damage that does not exist": (bad(faults=[{"at": 1, "do": "damage_disk", "node": "n0", "how": "burn"}]), "how"),
+            "damage without a node": (bad(faults=[{"at": 1, "do": "damage_disk", "how": "flip_byte"}]), "missing field"),
+            "a refusal without a reason": (bad(expect=[{"check": "refused_to_start", "node": "n0"}]), "missing field"),
+            "a refusal with an empty reason": (bad(expect=[{"check": "refused_to_start", "node": "n0", "code": ""}]), "code"),
             "reply loss above one": (bad(faults=[{"at": 1, "do": "reply_loss", "node": "n0", "rate": 2}]), "rate"),
             "reply loss without a node": (bad(faults=[{"at": 1, "do": "reply_loss", "rate": 1}]), "missing field"),
             "an absent reply with a status": (bad(expect=[{"check": "outcome", "id": "x", "absent": True, "status": "accepted"}]), "absent"),
