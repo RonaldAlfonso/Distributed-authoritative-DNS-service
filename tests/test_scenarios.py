@@ -47,9 +47,16 @@ class EveryFile(unittest.TestCase):
 
     def test_each_scenario_passes(self):
         for path in sorted(SCENARIOS.glob("*.json")):
+            if 2 not in load(path.name).levels:
+                continue  # a flood runs only on Ray
             with self.subTest(path.name):
                 report = run_scenario(load(path.name))
                 self.assertTrue(report.passed, str(report))
+
+    def test_a_scenario_for_ray_only_does_not_run_on_the_simulator(self):
+        report = run_scenario(load("sc-12a-dns-flood.json"))
+        self.assertFalse(report.passed)
+        self.assertIn("only at level 3", report.results[0].detail)
 
     def test_a_run_repeats_exactly(self):
         first, second = run_scenario(load("sc-05a-minority-with-old-leader.json")), run_scenario(load("sc-05a-minority-with-old-leader.json"))
@@ -110,6 +117,65 @@ class TheChecksCanFail(unittest.TestCase):
     def test_too_few_accepted_changes(self):
         report = self.run_with({"check": "accepted_at_least", "count": 1000})
         self.assertFalse(report.passed)
+
+
+class ThePauseScenariosCatchTheLateHeartbeat(unittest.TestCase):
+    """SC-11 is the regression test of a rule found by the first chaos run on Ray: a frame is handled with the time it arrived."""
+
+    def test_taking_the_frames_of_a_paused_node_with_the_time_they_are_taken_breaks_inv6(self):
+        from unittest import mock
+
+        from p18.adapters.nodesim import NodeSim
+
+        original = NodeSim.__init__
+
+        def old_way(self, *args, **kwargs):
+            original(self, *args, **{**kwargs, "arrival_stamps": False})
+
+        for name in ("sc-11a-paused-follower.json", "sc-11b-paused-leader.json"):
+            with self.subTest(name):
+                self.assertTrue(run_scenario(load(name)).passed)
+                with mock.patch.object(NodeSim, "__init__", old_way):
+                    report = run_scenario(load(name))
+                self.assertFalse(report.passed)
+                self.assertTrue(any(v.startswith("INV-6") for v in report.violations), str(report))
+
+
+class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
+    """Break the behaviour a scenario asserts and the scenario must fail, saying which check."""
+
+    def failed_checks(self, report):
+        return [r.check.split()[0] for r in report.failures()]
+
+    def test_without_pre_vote_the_cut_off_node_raises_the_term(self):
+        from unittest import mock
+
+        from p18.core.raft import RaftNode
+
+        self.assertTrue(run_scenario(load("sc-05c-three-nodes-two-and-one.json")).passed)
+        with mock.patch.object(RaftNode, "_start_prevote", lambda self, now: self._start_election(now)):
+            report = run_scenario(load("sc-05c-three-nodes-two-and-one.json"))
+        self.assertIn("term_unchanged", self.failed_checks(report))
+
+    def test_a_lost_reply_scenario_fails_if_the_reply_is_not_lost(self):
+        obj = json.loads((SCENARIOS / "sc-03b-lost-reply.json").read_text())
+        obj["faults"] = [f for f in obj["faults"] if f["do"] != "reply_loss"]
+        report = run_scenario(parse_scenario(obj)[0])
+        self.assertEqual(self.failed_checks(report), ["outcome"])
+
+    def test_a_scenario_that_says_writes_are_refused_fails_when_one_is_accepted(self):
+        obj = json.loads((SCENARIOS / "sc-02-leader-crash.json").read_text())
+        obj["expect"] = [{"check": "replies", "from": 0, "to": 1500, "only": ["refused", "unknown"]}]  # before the crash writes are accepted
+        report = run_scenario(parse_scenario(obj)[0])
+        self.assertEqual(self.failed_checks(report), ["replies"])
+
+    def test_a_zone_that_is_not_affected_is_looked_at(self):
+        obj = json.loads((SCENARIOS / "sc-10-divergent-zone.json").read_text())
+        obj["load"].pop("watch")
+        obj["expect"] = [c for c in obj["expect"] if c["check"] != "invariants"][:1] + [
+            {"check": "answers", "node": "$follower", "from": 3500, "to": 8000, "name": "www.other.test.", "qtype": 1, "min": 1}]
+        report = run_scenario(parse_scenario(obj)[0])
+        self.assertIn("answers", self.failed_checks(report))  # nobody asked about it: the check cannot pass by being silent
 
 
 class TheInvariantsHaveTeeth(unittest.TestCase):
@@ -173,6 +239,11 @@ class TheInvariantsHaveTeeth(unittest.TestCase):
 
     def test_an_accepted_change_that_is_not_in_the_log(self):
         self.assertIn("INV-1", self.after(lambda h: h.writes["pair-1"].append((1.0, "n0", AdminOutcome("accepted", "applied", 9, 10_000)))))
+
+    def test_a_reply_after_the_last_sample_is_not_held_to_it(self):
+        def change(h):
+            h.writes["pair-1"].append((h.samples[-1]["t"] + 5, "n0", AdminOutcome("accepted", "applied", 9, 10_000)))
+        self.assertNotIn("INV-1", self.after(change))
 
     def test_two_operations_accepted_at_one_index(self):
         def change(h):

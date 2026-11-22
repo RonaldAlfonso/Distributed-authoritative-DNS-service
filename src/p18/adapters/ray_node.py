@@ -28,6 +28,7 @@ from p18.core import node as nodemod, ops, raft
 from p18.core.names import parse_name
 
 from .faults import Faults
+from .jsonl_sink import JsonlSink
 from .runtime import NodeRuntime
 from .storage_fs import FsFileStore
 from .storage_mem import MemFileStore
@@ -41,7 +42,7 @@ def actor_name(cluster: str, node_id: str) -> str:
 
 
 def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, raft_config: raft.Config | None = None, key: bytes | None = None,
-              data_dir: str | None = None, admin_port: int | None = None, faults: bool = False) -> dict:
+              data_dir: str | None = None, admin_port: int | None = None, faults: bool = False, fault_seed: int | None = None, events_dir: str | None = None) -> dict:
     return {
         "cluster": cluster,
         "node_id": node_id,
@@ -53,22 +54,31 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
         "data_dir": data_dir,
         "admin_port": admin_port,
         "faults": faults,  # opt in to fault injection: the node then takes ``fault`` commands
+        "fault_seed": fault_seed,  # fixes which frames its loss and delay faults pick
+        "events_dir": events_dir,  # where the node writes events-<node>.jsonl; None: it reports nothing
     }
 
 
+HANDLE_REFRESH_S = 1.0
+
+
 class RayTransport:
-    """The ``Transport`` port made of calls to the peers' actors."""
+    """The ``Transport`` port made of calls to the peers' actors.
+
+    A handle is looked up again after a second: an actor that was stopped and started again under the same name (a node a test
+    killed and restarted) is a new actor, and the old handle would point at the dead one for ever.
+    """
 
     def __init__(self, ray, cluster: str) -> None:
         self._ray, self._cluster = ray, cluster
-        self._handles: dict = {}
+        self._handles: dict = {}  # dst -> (handle, time it was looked up)
 
     def send(self, dst: str, frame: bytes) -> None:
-        handle = self._handles.get(dst)
+        found = self._handles.get(dst)
         try:
-            if handle is None:
-                handle = self._handles[dst] = self._ray.get_actor(actor_name(self._cluster, dst), namespace=NAMESPACE)
-            handle.deliver.remote(frame)
+            if found is None or time.monotonic() - found[1] > HANDLE_REFRESH_S:
+                found = self._handles[dst] = (self._ray.get_actor(actor_name(self._cluster, dst), namespace=NAMESPACE), time.monotonic())
+            found[0].deliver.remote(frame)
         except Exception:  # the peer does not exist yet, or Ray refused: the frame is lost, like on any network
             self._handles.pop(dst, None)
 
@@ -89,8 +99,9 @@ def make_actor_class(ray):
             # With a data directory the node keeps its term, vote and log in files, so a restart reads them back. Without
             # one the disk is in memory and a restart is blank.
             files = FsFileStore(os.path.join(spec["data_dir"], spec["node_id"])) if spec.get("data_dir") else MemFileStore()
-            faults = Faults(lambda: time.monotonic() * 1000.0, seed=seed) if spec.get("faults") else None
-            self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi), faults=faults,
+            sink = JsonlSink(os.path.join(spec["events_dir"], "events-%s.jsonl" % spec["node_id"])) if spec.get("events_dir") else None
+            faults = Faults(lambda: time.monotonic() * 1000.0, seed=spec["fault_seed"] if spec.get("fault_seed") is not None else seed) if spec.get("faults") else None
+            self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi), faults=faults, sink=sink,
                                                 dns_host=spec["dns_host"], dns_port=spec["dns_port"],
                                                 admin_host=spec["dns_host"] if spec.get("admin_port") is not None else None, admin_port=spec.get("admin_port") or 0)
             self._runtime.start()
@@ -107,12 +118,15 @@ def make_actor_class(ray):
                 return {"status": "refused", "code": "malformed", "detail": error}
             return dataclasses.asdict(self._runtime.admin(op, op_id, principal, timeout))
 
-        def read(self, what: str = "status", zone: str | None = None, op_id: str | None = None):
+        def read(self, what: str = "status", zone: str | None = None, op_id: str | None = None, timeout: float = 5.0):
             name = parse_name(zone)[0] if zone else None
-            data = self._runtime.read(what, name, op_id=op_id)
+            data = self._runtime.read(what, name, timeout=timeout, op_id=op_id)
             if what == "zone" and data is not None:
                 return {"apex": data.apex.to_text(), "version": data.version, "records": data.record_count}
             return data
+
+        def observe(self, query: bytes):
+            return self._runtime.observe(query)
 
         def fault(self, command: dict) -> dict:
             return self._runtime.fault(command)

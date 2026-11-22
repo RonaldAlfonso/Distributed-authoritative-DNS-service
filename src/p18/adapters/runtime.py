@@ -28,6 +28,8 @@ from concurrent.futures import Future
 
 from p18.core import node as nodemod, store as storemod
 from p18.core.names import Name
+from p18.core.resolver import resolve
+from p18.core.view import regime
 from p18.ports.sink import NullSink
 
 from .admin_http import AdminHttp
@@ -131,6 +133,7 @@ class NodeRuntime:
         self._inbox: queue.Queue = queue.Queue(maxsize=inbox_size)
         self._admin_inbox: queue.Queue = queue.Queue(maxsize=_ADMIN_QUEUE)
         self._tick_ms = tick_ms
+        self._last_now = 0.0  # the time of the last event the core was given
         self._futures: dict = {}
         self._next_req = 0
         self._lock = threading.Lock()  # guards _futures and _next_req, never held while the core runs
@@ -216,9 +219,13 @@ class NodeRuntime:
     # --- what the transport and the administrative path call ------------------------------------
 
     def deliver(self, frame: bytes) -> None:
-        """A frame arrived from a peer. Never blocks: a full inbox drops the newest frame."""
+        """A frame arrived from a peer. Never blocks: a full inbox drops the newest frame.
+
+        The frame is stamped with the time it arrived. The loop may take it much later (the process was paused, or the inbox was full of
+        work) and a heartbeat that waited that long must not count as one that has just been heard: the lease of a follower runs from
+        the arrival (see ``_handle_frame``)."""
         try:
-            self._inbox.put_nowait(frame)
+            self._inbox.put_nowait((self._clock(), frame))
         except queue.Full:
             self._stats["inbox_dropped"] += 1
 
@@ -230,6 +237,7 @@ class NodeRuntime:
             self._admin_inbox.put_nowait(request)
         except queue.Full:
             self._drop_future(req_id)
+            self._stats["admin_rate_limited"] += 1  # the answer is explicit and the queue stays at its bound
             return nodemod.AdminOutcome("refused", "rate_limited")
         try:
             outcome = future.result(timeout=timeout)
@@ -250,6 +258,18 @@ class NodeRuntime:
         except Exception:
             self._drop_future(req_id)
             return None
+
+    def observe(self, query: bytes):
+        """Answer a DNS query as the front end would and say in which regime the node was when it did: what a test needs to judge
+        the answer. ``None`` if the node has no view yet or is paused (a stopped process answers nothing)."""
+        view = self._view
+        if view is None or (self.faults is not None and self.faults.paused):
+            return None
+        now = self._clock()
+        reply = resolve(view, now, query, True)
+        if reply is None:
+            return None
+        return {"reply": reply, "regime": regime(view, now).value, "divergent": bool(view.divergent)}
 
     def fault(self, command: dict, timeout: float = 5.0) -> dict:
         """Apply a fault command (see ``faults``). Only a node started with ``faults`` takes them."""
@@ -285,15 +305,14 @@ class NodeRuntime:
                 frame = self._inbox.get(timeout=min(wait, 0.05))
             except queue.Empty:
                 frame = None
-            now = self._clock()
             if frame is not None:
-                self._do(self._core.handle(nodemod.Frame(now, frame)))
+                self._handle_frame(frame)
                 for _ in range(63):  # a burst is taken together, but the tick must not starve
                     try:
                         frame = self._inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._do(self._core.handle(nodemod.Frame(self._clock(), frame)))
+                    self._handle_frame(frame)
             for _ in range(32):
                 try:
                     request = self._admin_inbox.get_nowait()
@@ -303,11 +322,19 @@ class NodeRuntime:
                 if isinstance(request, _Call):
                     self._answer_call(request)
                     continue
+                self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(_with_time(request, now)))
             now = self._clock()
             if now >= next_tick:
+                self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(nodemod.Tick(now)))
                 next_tick = max(next_tick + self._tick_ms, now)
+
+    def _handle_frame(self, item) -> None:
+        """Hand a frame to the core with the time it arrived, but never earlier than the last event the core saw: its clock does not go back."""
+        arrived, frame = item
+        now = self._last_now = max(arrived, self._last_now)
+        self._do(self._core.handle(nodemod.Frame(now, frame)))
 
     def _answer_call(self, call) -> None:
         try:

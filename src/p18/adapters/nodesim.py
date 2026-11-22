@@ -36,11 +36,12 @@ from p18.adapters.storage_mem import MemFileStore
 from p18.core.store import Meta, recover
 
 TICK_MS = 10
+HELD_LIMIT = 1024  # the size of the inbox of the runtime
 
 
 class NodeSim:
     def __init__(self, n=3, seed=0, config: raft.Config = raft.Config(), loss=0.0, dup=0.0, delay=(1, 30), drift=0.01,
-                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", **node_options):
+                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", sink_factory=None, arrival_stamps=True, **node_options):
         self.seed = seed
         self.rng = random.Random(seed)
         self.cfg = config
@@ -49,6 +50,7 @@ class NodeSim:
         self.lease_slack_ms = lease_slack_ms
         self.key, self.cluster = key, cluster
         self.node_options = node_options
+        self.sinks = {i: sink_factory(i, lambda: self.t) for i in self.ids} if sink_factory else {}  # what each node reports, kept across restarts
         self.t = 0.0
         self.queue: list = []
         self.counter = 0
@@ -60,7 +62,10 @@ class NodeSim:
         self.incarnation = {i: 0 for i in self.ids}
         self.groups: Optional[List[set]] = None
         self.violations: List[str] = []
+        self.reply_loss: Dict[str, float] = {}  # node -> share of its answers to the administrator that never arrive
         self.paused: set = set()  # processes that are stopped but keep their memory (SIGSTOP)
+        self.held: Dict[str, list] = {i: [] for i in self.ids}  # frames that reached a paused node: (its clock on arrival, frame)
+        self.arrival_stamps = arrival_stamps  # True: a frame is handled with the time it arrived, as the runtime does. False: with the time it is taken from the queue
         self.views: Dict[str, object] = {}
         self.replies: Dict[object, tuple] = {}  # req_id -> (time, node, outcome)
         self.requests: Dict[object, tuple] = {}  # req_id -> (op_id, principal, digest)
@@ -112,7 +117,7 @@ class NodeSim:
             self._violate(f"recovery: {node_id} cannot start: {problem}")
             return
         restored, state = rebuilt
-        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), restored=restored, state=state)
+        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), sink=self.sinks.get(node_id), restored=restored, state=state)
         self.nodes[node_id] = core
         self._do(node_id, core.start(0.0))
         self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
@@ -136,6 +141,8 @@ class NodeSim:
         self.saved[node_id] = raft.Restored(core.raft.term, core.raft.voted_for, tuple(core.raft.log))
         self.nodes[node_id] = None
         self.views.pop(node_id, None)
+        self.held[node_id] = []
+        self.paused.discard(node_id)
         self.files[node_id].crash()
 
     def log_of(self, node_id):
@@ -160,7 +167,18 @@ class NodeSim:
             self.paused.add(node_id)
 
     def resume(self, node_id):
+        """Let a paused process go on. It first takes the frames that arrived while it was stopped, in order, as it would from its socket."""
+        if node_id not in self.paused:
+            return
         self.paused.discard(node_id)
+        held, self.held[node_id] = self.held[node_id], []
+        for arrived, frame in held:
+            core = self.nodes[node_id]
+            if core is None:
+                break
+            stamp = arrived if self.arrival_stamps else self.local(node_id)
+            self._do(node_id, core.handle(nodemod.Frame(stamp, frame)))
+            self._after_event(node_id)
 
     def set_drift(self, node_id, rate):
         """Make the clock of a node run at ``rate`` times real time, without a jump."""
@@ -188,40 +206,16 @@ class NodeSim:
         ``None`` if the node is down or paused (nobody answers). Otherwise a dict with the node, the time, the regime it
         was in, the response code, AA, the extended error code, the records, and the serial if the SOA was asked.
         """
-        from p18.core.codec import CLASS_IN, Header, Message, Question, TYPE_SOA, decode_message, encode_message
-        from p18.core.names import parse_name
         from p18.core.resolver import resolve
+
+        from .observe import question_wire, read_answer
 
         view = self.views.get(node_id)
         if view is None or not self.is_up(node_id) or node_id in self.paused:
             return None
-        qname, error = parse_name(name)
-        assert error is None, error
-        extra = ()
-        if edns:
-            from p18.core.codec import ROOT, Raw, ResourceRecord
-
-            extra = (ResourceRecord(ROOT, 41, 1232, 0, Raw(b"")),)
-        wire, error = encode_message(Message(Header(id=1), (Question(qname, qtype, CLASS_IN),), additional=extra))
-        assert error is None, error
         local = self.local(node_id)
-        reply, _ = decode_message(resolve(view, local, wire))
-        ede = None
-        for record in reply.additional:
-            if record.rtype == 41:
-                data = record.rdata.data
-                pos = 0
-                while pos + 4 <= len(data):
-                    code, size = int.from_bytes(data[pos:pos + 2], "big"), int.from_bytes(data[pos + 2:pos + 4], "big")
-                    if code == 15:
-                        ede = int.from_bytes(data[pos + 4:pos + 6], "big")
-                    pos += 4 + size
-        serial = None
-        for record in reply.answers:
-            if record.rtype == TYPE_SOA:
-                serial = record.rdata.serial
-        return {"t": self.t, "node": node_id, "name": name, "qtype": qtype, "regime": regime(view, local).value, "rcode": reply.header.rcode,
-                "aa": reply.header.aa, "ede": ede, "answers": reply.answers, "serial": serial}
+        seen = read_answer(resolve(view, local, question_wire(name, qtype, edns), True))
+        return {"t": self.t, "node": node_id, "name": name, "qtype": qtype, "regime": regime(view, local).value, **seen}
 
     def connected(self, a, b):
         return self.groups is None or any(a in g and b in g for g in self.groups)
@@ -245,6 +239,9 @@ class NodeSim:
             if isinstance(action, nodemod.Send):
                 self._send(node_id, action.dst, action.frame)
             elif isinstance(action, nodemod.AdminReply):
+                rate = self.reply_loss.get(node_id)
+                if rate and self.rng.random() < rate:
+                    continue  # the work was done, the answer is lost on its way to the administrator
                 self.replies.setdefault(action.req_id, []).append((self.t, node_id, action.outcome))
                 self._check_reply(node_id, action)
             elif isinstance(action, nodemod.Publish):
@@ -401,7 +398,10 @@ class NodeSim:
             elif kind == "frame":
                 dst, src, frame = data
                 core = self.nodes[dst]
-                if core is not None and dst not in self.paused:  # a stopped process receives nothing: the frame is lost
+                if core is not None and dst in self.paused:  # a stopped process does not read: the frame waits in its socket buffer
+                    if len(self.held[dst]) < HELD_LIMIT:
+                        self.held[dst].append((self.local(dst), frame))
+                elif core is not None:
                     self._do(dst, core.handle(nodemod.Frame(self.local(dst), frame)))
                     self._after_event(dst)
             elif kind == "call":

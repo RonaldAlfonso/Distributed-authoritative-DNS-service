@@ -1,0 +1,424 @@
+"""Runs a scenario on Ray (component T3, level 3; docs/testing/test-plan.md sections 5 to 7).
+
+The same scenario file as on the simulator, the same judge, but real: each node is an actor in its own process, time is the clock of this
+machine, and the faults are commands to the nodes (``faults``). What the run records is what an outside observer could see:
+
+- the **replies** to every request, with the time they arrived;
+- every **DNS answer** asked of a node every ``1000 / queries_per_s`` ms, with the regime the node was in when it answered (the actor
+  answers with the same ``resolve`` as the front end and says so; a node that is paused or down answers nothing);
+- the **status** of every node every 100 ms;
+- the **faults** that were executed, with their real time.
+
+The order of the faults and the times they start are fixed by the scenario; thread scheduling is not, so a run is not repeatable to
+the millisecond (the seed fixes which frames the loss and delay faults pick). Timing checks allow one heartbeat plus the sampling
+period (``History.tolerance_ms``).
+
+``kill`` stops the actor for good and ``restart`` creates it again with the same name and files, so a restarted node reads its term,
+vote and log back from disk. A restart takes the time of starting a process, which a scenario for both levels must allow for.
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from p18.core import raft, scenario_ops
+from p18.core.scenario import Scenario
+from p18.core.scenario_judge import CheckResult, History, Report, judge
+
+from . import flood
+from .observe import question_wire, read_answer
+
+SAMPLE_MS = 100
+STATUS_TIMEOUT_S = 0.4
+QUERY_TIMEOUT_S = 1.0
+ADMIN_TIMEOUT_S = 2.0
+RETRY_PAUSE_S = 0.25
+MAX_TRIES = 12
+STABLE_TIMEOUT_S = 90.0
+
+
+class _RayRun:
+    def __init__(self, scenario: Scenario, cluster) -> None:
+        self.sc, self.cluster = scenario, cluster
+        self.ids = list(cluster.ids)
+        self.t0 = 0.0
+        self.t0_wall_ms = 0.0
+        self.aliases: dict = {}
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="p18-requests")  # the requests of the load, which can wait seconds for a leader
+        self.fault_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="p18-faults")  # apart, so that a slow group never delays a fault
+        self.samples: list = []
+        self.queries: list = []
+        self.writes: dict = {}
+        self.probes: list = []
+        self.faults_log: list = []
+        self.down: set = set()
+        self.paused: set = set()
+        self.last_role: dict = {}
+        self.leader_hint: str | None = None
+        self.net = {"blocks": {}, "loss": 0.0, "duplicate": 0.0, "delay": None, "drift": {}}  # what a restarted node must be told again
+        self.write_counter = 0
+        self.reply_loss: dict = {}  # node -> share of its answers to the administrator that are dropped here, as if lost on the way
+        self.reply_rng = random.Random(scenario.seed)
+        self.zone = scenario_ops.setup_zone(scenario.load, scenario.setup)
+
+    # --- time and names ----------------------------------------------------------------------
+
+    def rel(self) -> float:
+        return (time.monotonic() - self.t0) * 1000.0
+
+    def node(self, ref: str) -> str:
+        return self.aliases.get(ref, ref)
+
+    def sleep_until(self, when_ms: float) -> bool:
+        """Wait until ``when_ms`` after time 0. False if the run was stopped first."""
+        while not self.stop.is_set():
+            left = when_ms - self.rel()
+            if left <= 0:
+                return True
+            self.stop.wait(min(left, 50) / 1000.0)
+        return False
+
+    # --- the run -----------------------------------------------------------------------------
+
+    def start(self) -> str | None:
+        c = self.cluster
+        if not c.wait_until(lambda: c.leader() is not None and c.all_fresh(), STABLE_TIMEOUT_S):
+            return "the group did not become stable within %d s" % STABLE_TIMEOUT_S
+        self.t0, self.t0_wall_ms = time.monotonic(), time.time() * 1000.0
+        leader = c.leader()
+        self.aliases = {"$leader": leader}
+        for position, node in enumerate(i for i in self.ids if i != leader):
+            self.aliases["$follower" if position == 0 else "$follower%d" % (position + 1)] = node
+        threads = [threading.Thread(target=self.sampler, name="p18-sampler", daemon=True), threading.Thread(target=self.scheduler, name="p18-scheduler", daemon=True)]
+        load = self.sc.load
+        if load and load["writes_per_s"] > 0:
+            threads.append(threading.Thread(target=self.writer, daemon=True))
+        if load and load["queries_per_s"] > 0:
+            threads += [threading.Thread(target=self.asker, args=(node,), daemon=True) for node in self.ids]
+        for t in threads:
+            t.start()
+        self.sleep_until(self.sc.end)
+        self.stop.set()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.fault_pool.shutdown(wait=True, cancel_futures=True)
+        return None
+
+    # --- the observer ------------------------------------------------------------------------
+
+    def sampler(self) -> None:
+        ray = self.cluster.ray
+        while not self.stop.is_set():
+            started = self.rel()
+            row = {"t": started, "nodes": {}}
+            asked = {}
+            for node in self.ids:
+                if node not in self.down:
+                    try:
+                        asked[node] = self.cluster.actors[node].read.remote("status", None, None, STATUS_TIMEOUT_S)
+                    except Exception:
+                        pass
+            ready, _ = ray.wait(list(asked.values()), num_returns=len(asked), timeout=STATUS_TIMEOUT_S + 0.5) if asked else ([], [])
+            for node in self.ids:
+                status = None
+                if node in asked and asked[node] in ready:
+                    try:
+                        status = ray.get(asked[node], timeout=1.0)
+                    except Exception:
+                        status = None
+                if status is None:
+                    row["nodes"][node] = {"regime": "down", "role": self.last_role.get(node) if node in self.paused else None}
+                    if node in self.paused:
+                        row["nodes"][node]["paused"] = True
+                    continue
+                self.last_role[node] = status["role"]
+                row["nodes"][node] = {
+                    "regime": status["regime"], "role": status["role"], "term": status["term"], "commit": status["commit_index"],
+                    "applied": status["last_applied"], "last_index": status.get("last_index"), "leader": status["leader"],
+                    "digests": tuple(tuple(z) for z in status["zones"]), "divergent": bool(status["divergent"]),
+                }
+            row["leaders"] = [n for n, v in row["nodes"].items() if v.get("role") == raft.LEADER]
+            fresh = [n for n in row["leaders"] if row["nodes"][n]["regime"] == "fresh"]
+            self.leader_hint = (fresh or row["leaders"] or [None])[0]
+            self.samples.append(row)
+            self.stop.wait(max(0.0, SAMPLE_MS - (self.rel() - started)) / 1000.0)
+
+    def asker(self, node: str) -> None:
+        load, ray = self.sc.load, self.cluster.ray
+        interval = 1000.0 / load["queries_per_s"]
+        k = 0
+        while self.sleep_until((k + 1) * interval):
+            k += 1
+            if node in self.down:
+                continue
+            for name, qtype in scenario_ops.questions(load, self.zone, k):
+                asked = self.rel()
+                try:
+                    seen = ray.get(self.cluster.actors[node].observe.remote(question_wire(name, qtype)), timeout=QUERY_TIMEOUT_S)
+                except Exception:
+                    seen = None
+                if seen is None:
+                    continue  # nobody answered: a node that is down or paused
+                record = {"t": asked, "node": node, "name": name, "qtype": qtype, "regime": seen["regime"], "divergent": seen["divergent"], **read_answer(seen["reply"])}
+                with self.lock:
+                    self.queries.append(record)
+
+    # --- the requests ------------------------------------------------------------------------
+
+    def target(self, action: dict | None = None) -> str:
+        if action is not None and action.get("node") is not None:
+            return self.node(action["node"])
+        return self.leader_hint or self.ids[0]
+
+    def admin(self, node: str, op, op_id: str):
+        """One request to one node. Records the reply. None if the node did not answer at all (it is down)."""
+        try:
+            outcome = self.cluster.admin(node, op, op_id, timeout=ADMIN_TIMEOUT_S)
+        except Exception:
+            return None
+        rate = self.reply_loss.get(node)
+        if rate and self.reply_rng.random() < rate:
+            return None  # the node did the work and answered, but the answer is lost
+        with self.lock:
+            self.writes.setdefault(op_id, []).append((self.rel(), node, outcome))
+        return outcome
+
+    def register(self, op_id: str) -> None:
+        with self.lock:
+            self.writes.setdefault(op_id, [])
+
+    def retrying(self, op, op_id: str) -> None:
+        """The request of an administrator who does not give up: the same ID, to the leader, again until a final answer."""
+        self.register(op_id)
+        target = self.target()
+        for attempt in range(MAX_TRIES):
+            if self.stop.is_set():
+                return
+            outcome = self.admin(target, op, op_id)
+            if outcome is not None and outcome.status in ("accepted", "rejected"):
+                return
+            target = outcome.leader if outcome is not None and outcome.code == "not_leader" and outcome.leader else (self.leader_hint or self.ids[(attempt + 1) % len(self.ids)])
+            self.stop.wait(RETRY_PAUSE_S)
+
+    def writer(self) -> None:
+        load = self.sc.load
+        interval = 1000.0 / load["writes_per_s"]
+        k = 0
+        while self.sleep_until((k + 1) * interval):
+            k += 1
+            op, op_id = scenario_ops.load_request(load, self.zone, k)
+            self.pool.submit(self.retrying, op, op_id)
+
+    # --- the faults --------------------------------------------------------------------------
+
+    def scheduler(self) -> None:
+        for action in sorted(list(self.sc.setup) + list(self.sc.faults), key=lambda a: a["at"]):
+            if not self.sleep_until(action["at"]):
+                return
+            self.fault_pool.submit(self.execute, action)  # a restart takes seconds and must not hold back the faults after it
+
+    def execute(self, action: dict) -> None:
+        command = action["do"]
+        entry = {"t": self.rel(), "do": command, **{k: v for k, v in action.items() if k not in ("at", "do")}}
+        with self.lock:
+            self.faults_log.append(entry)
+        try:
+            if command == "flood":
+                self.do_flood(action, entry)
+            else:
+                getattr(self, "do_" + command)(action)
+        except Exception as failure:  # a fault that could not be applied is a failed scenario, not a crashed runner
+            entry["error"] = "%s: %s" % (type(failure).__name__, failure)
+
+    def up(self) -> list:
+        return [i for i in self.ids if i not in self.down]
+
+    def do_create_zone(self, action: dict) -> None:
+        op, op_id = scenario_ops.create_zone_op(action)
+        self.retrying(op, op_id)
+
+    def do_write(self, action: dict) -> None:
+        with self.lock:
+            self.write_counter += 1
+            counter = self.write_counter
+        op, op_id = scenario_ops.write_op(action, counter)
+        self.register(op_id)
+        target = self.target(action)
+        futures = [self.pool.submit(self.admin, target, op, op_id) for _ in range(action.get("tries", 1))]
+        for f in futures:
+            f.result()
+
+    def do_partition(self, action: dict) -> None:
+        self.cut([[self.node(n) for n in group] for group in action["groups"]])
+
+    def do_isolate(self, action: dict) -> None:
+        victim = self.node(action["node"])
+        self.cut([[victim], [i for i in self.ids if i != victim]])
+
+    def cut(self, groups: list) -> None:
+        for group in groups:
+            for node in group:
+                self.net["blocks"][node] = [i for i in self.ids if i not in group]
+        for node, peers in list(self.net["blocks"].items()):
+            if node not in self.down:
+                self.cluster.fault(node, {"do": "block", "peers": peers})
+
+    def do_heal(self, action: dict) -> None:
+        self.net["blocks"] = {}
+        self.cluster.fault_all({"do": "heal"}, self.up())
+
+    def do_loss(self, action: dict) -> None:
+        self.net["loss"] = action["rate"]
+        self.cluster.fault_all({"do": "loss", "rate": action["rate"]}, self.up())
+
+    def do_duplicate(self, action: dict) -> None:
+        self.net["duplicate"] = action["rate"]
+        self.cluster.fault_all({"do": "duplicate", "rate": action["rate"]}, self.up())
+
+    def do_delay(self, action: dict) -> None:
+        self.net["delay"] = (action["min"], action["max"])
+        self.cluster.fault_all({"do": "delay", "min": action["min"], "max": action["max"]}, self.up())
+
+    def do_reply_loss(self, action: dict) -> None:
+        self.reply_loss[self.node(action["node"])] = action["rate"]
+
+    def do_kill(self, action: dict) -> None:
+        node = self.node(action["node"])
+        self.down.add(node)
+        self.paused.discard(node)
+        self.cluster.stop_node(node)
+
+    def do_restart(self, action: dict) -> None:
+        node = self.node(action["node"])
+        if node not in self.down:
+            return
+        self.cluster.start_node(node)
+        for command in self.replay(node):  # the new process knows no faults: tell it the ones that still hold
+            self.cluster.fault(node, command)
+        self.down.discard(node)
+
+    def replay(self, node: str) -> list:
+        net, commands = self.net, []
+        if net["blocks"].get(node):
+            commands.append({"do": "block", "peers": net["blocks"][node]})
+        if net["loss"]:
+            commands.append({"do": "loss", "rate": net["loss"]})
+        if net["duplicate"]:
+            commands.append({"do": "duplicate", "rate": net["duplicate"]})
+        if net["delay"]:
+            commands.append({"do": "delay", "min": net["delay"][0], "max": net["delay"][1]})
+        if net["drift"].get(node, 1.0) != 1.0:
+            commands.append({"do": "drift", "rate": net["drift"][node]})
+        return commands
+
+    def do_pause(self, action: dict) -> None:
+        node = self.node(action["node"])
+        self.paused.add(node)
+        self.cluster.fault(node, {"do": "pause"})
+
+    def do_resume(self, action: dict) -> None:
+        node = self.node(action["node"])
+        self.cluster.fault(node, {"do": "resume"})
+        self.paused.discard(node)
+
+    def do_drift(self, action: dict) -> None:
+        node = self.node(action["node"])
+        self.net["drift"][node] = action["rate"]
+        self.cluster.fault(node, {"do": "drift", "rate": action["rate"]})
+
+    def do_flood(self, action: dict, entry: dict) -> None:
+        """Aim a load generator in another process at one node for ``duration_ms``, and meanwhile probe the node as an ordinary client would.
+        The entry of the fault log gets what was sent and how many requests the node itself refused."""
+        node, kind, seconds = self.node(action["node"]), action["kind"], action["duration_ms"] / 1000.0
+        before = self.cluster.stats(node)
+        if kind == "dns":
+            port = self.cluster.dns_port(node)
+            query = question_wire(self.zone if not self.sc.load else self.sc.load["names"][0], 1)
+            process = flood.start_dns_flood(port, seconds, action["rate"], query)
+            probe = lambda k: flood.dns_probe(port, query)
+        else:
+            port = self.cluster.admin_port(node)
+            process = flood.start_admin_flood(port, seconds, action["rate"], self.zone)
+            probe = lambda k: flood.admin_probe(port, "probe-%d-%d" % (int(self.t0_wall_ms), k), self.zone)
+        k, end = 0, time.monotonic() + seconds + action.get("probe_after_ms", 0) / 1000.0  # the probes go on after the flood to see the node recover
+        while time.monotonic() < end and not self.stop.is_set():
+            k += 1
+            asked = self.rel()
+            result = probe(k)
+            with self.lock:
+                self.probes.append({"t": asked, "node": node, "kind": kind, "result": result})
+            self.stop.wait(0.1)
+        output = flood.finish(process, 15.0)
+        after = self.cluster.stats(node)
+        if kind == "dns":
+            entry["sent"] = int(output) if output.isdigit() else 0
+            entry["refused_by_node"] = after["dns"].get("udp_queue_full", 0) - before["dns"].get("udp_queue_full", 0)
+        else:
+            counts = json.loads(output) if output.startswith("{") else {}
+            entry["sent"] = sum(counts.values())
+            entry["answers_by_status"] = counts
+            # Explicit refusals: its own queue said rate_limited, or the HTTP answer was 429 or 503 (not ready, no leader). A 421 is the node
+            # naming another leader: it lost the leadership under the flood, which is counted apart.
+            entry["refused_by_node"] = after.get("admin_rate_limited", 0) - before.get("admin_rate_limited", 0) + counts.get("429", 0) + counts.get("503", 0)
+
+    def do_corrupt(self, action: dict) -> None:
+        answer = self.cluster.fault(self.node(action["node"]), {"do": "corrupt", "zone": action["zone"], "name": action["name"], "value": action["value"]})
+        if not answer.get("ok"):
+            raise RuntimeError(answer.get("error"))
+
+
+def _history(run: _RayRun) -> History:
+    params = run.sc.params
+    window = params.get("stale_window_ms", raft.Config().stale_window_ms)
+    heartbeat = params.get("heartbeat_ms", raft.Config().heartbeat_ms)
+    writes = {op_id: sorted(replies, key=lambda r: r[0]) for op_id, replies in run.writes.items()}
+    return History(run.sc.name, run.sc.end, window, run.zone, tuple(run.ids), dict(run.aliases), sorted(run.queries, key=lambda q: q["t"]), run.samples, writes,
+            sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, sorted(run.probes, key=lambda p: p["t"]), tolerance_ms=heartbeat + SAMPLE_MS)
+
+
+def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
+    """Run a scenario on Ray and judge it. Starts and stops its own group of actors, with files in a directory of its own.
+    With ``run_dir`` the files of the run are written there (``run_record``), the events of the nodes among them."""
+    from .cluster import RayCluster
+
+    report = Report(scenario.name)
+    if 3 not in scenario.levels:
+        report.results.append(CheckResult("levels", False, "this scenario runs only at level %s" % ", ".join(str(l) for l in scenario.levels)))
+        return report
+    data_dir = tempfile.mkdtemp(prefix="p18-scenario-")
+    if run_dir is not None:
+        os.makedirs(run_dir, exist_ok=True)
+    cluster = RayCluster(scenario.nodes, cluster="scn", raft_config=raft.Config(**scenario.params), data_dir=data_dir, faults=True, fault_seed=scenario.seed,
+                         events_dir=run_dir, admin=any(a["do"] == "flood" and a["kind"] == "admin" for a in scenario.faults))
+    try:
+        cluster.start()
+        run = _RayRun(scenario, cluster)
+        problem = run.start()
+        if problem:
+            report.results.append(CheckResult("start", False, problem))
+            return report
+        history = report.history = _history(run)
+        judge(history, report)
+        errors = [f for f in run.faults_log if "error" in f]
+        for f in errors:
+            report.results.append(CheckResult("fault %s" % f["do"], False, f["error"]))
+        report.stats = {"queries": len(run.queries), "requests": len(run.writes), "samples": len(run.samples), "faults": len(run.faults_log)}
+        if run_dir is not None:
+            from .run_record import write_run
+
+            write_run(run_dir, scenario, history, report, 3, None,
+                      {"seed": scenario.seed, "clock": "wall ms since the epoch for the t of an event; every other time is ms since the stable start",
+                       "t0_wall_ms": run.t0_wall_ms})
+        return report
+    finally:
+        cluster.shutdown()
+        shutil.rmtree(data_dir, ignore_errors=True)

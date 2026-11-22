@@ -17,6 +17,18 @@
       "zone": "example.test.",
       "name": "www.example.test.",
       "value": "192.0.2.1"
+    },
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "other.test."
+    },
+    {
+      "at": 0,
+      "do": "write",
+      "zone": "other.test.",
+      "name": "www.other.test.",
+      "value": "192.0.2.77"
     }
   ],
   "load": {
@@ -24,6 +36,9 @@
     "queries_per_s": 10,
     "names": [
       "www.example.test."
+    ],
+    "watch": [
+      "www.other.test."
     ]
   },
   "faults": [
@@ -79,6 +94,17 @@
       "from": 3500,
       "to": 8000,
       "name": "www.example.test.",
+      "qtype": 1,
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 10
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 3500,
+      "to": 8000,
+      "name": "www.other.test.",
       "qtype": 1,
       "rcode": "NOERROR",
       "aa": true,
