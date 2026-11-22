@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import tempfile
 import threading
@@ -64,6 +65,8 @@ class _RayRun:
         self.leader_hint: str | None = None
         self.net = {"blocks": {}, "loss": 0.0, "duplicate": 0.0, "delay": None, "drift": {}}  # what a restarted node must be told again
         self.write_counter = 0
+        self.reply_loss: dict = {}  # node -> share of its answers to the administrator that are dropped here, as if lost on the way
+        self.reply_rng = random.Random(scenario.seed)
         self.zone = scenario_ops.setup_zone(scenario.load, scenario.setup)
 
     # --- time and names ----------------------------------------------------------------------
@@ -182,6 +185,9 @@ class _RayRun:
             outcome = self.cluster.admin(node, op, op_id, timeout=ADMIN_TIMEOUT_S)
         except Exception:
             return None
+        rate = self.reply_loss.get(node)
+        if rate and self.reply_rng.random() < rate:
+            return None  # the node did the work and answered, but the answer is lost
         with self.lock:
             self.writes.setdefault(op_id, []).append((self.rel(), node, outcome))
         return outcome
@@ -281,6 +287,9 @@ class _RayRun:
     def do_delay(self, action: dict) -> None:
         self.net["delay"] = (action["min"], action["max"])
         self.cluster.fault_all({"do": "delay", "min": action["min"], "max": action["max"]}, self.up())
+
+    def do_reply_loss(self, action: dict) -> None:
+        self.reply_loss[self.node(action["node"])] = action["rate"]
 
     def do_kill(self, action: dict) -> None:
         node = self.node(action["node"])
@@ -397,7 +406,7 @@ def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
         if problem:
             report.results.append(CheckResult("start", False, problem))
             return report
-        history = _history(run)
+        history = report.history = _history(run)
         judge(history, report)
         errors = [f for f in run.faults_log if "error" in f]
         for f in errors:

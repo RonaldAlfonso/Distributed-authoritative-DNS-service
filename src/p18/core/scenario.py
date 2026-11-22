@@ -29,6 +29,7 @@ COMMANDS = {
     "heal": (set(), set()),
     "loss": ({"rate"}, set()),
     "duplicate": ({"rate"}, set()),
+    "reply_loss": ({"node", "rate"}, set()),  # the answers of that node to the administrator are lost, not the work (SC-03)
     "delay": ({"min", "max"}, set()),
     "kill": ({"node"}, set()),
     "restart": ({"node"}, set()),
@@ -50,12 +51,14 @@ CHECKS = {
     "stepped_down": ({"node", "within_ms"}, {"after"}),
     "answers": ({"node", "from", "to"}, {"rcode", "aa", "ede", "regime", "min", "name", "qtype"}),
     "converged": ({"within_ms"}, {"after"}),
-    "outcome": ({"id"}, {"status", "code", "duplicate", "between"}),
+    "outcome": ({"id"}, {"status", "code", "duplicate", "between", "absent"}),
+    "term_unchanged": ({"node", "from", "to"}, set()),  # Pre-Vote: a node that cannot reach the others does not raise the term
+    "replies": ({"from", "to", "only"}, {"min"}),  # every reply to a request in the window has one of these statuses
     "accepted_at_least": ({"count"}, set()),
     "probes": ({"node", "kind", "from", "to"}, {"answered_at_least", "ok_at_least"}),  # level 3: what a client of the flooded node got meanwhile
     "flood": ({"node", "kind", "refused_at_least"}, set()),  # level 3: the node itself refused that many requests of the flood
 }
-LOAD_FIELDS = ({"writes_per_s", "queries_per_s", "names"}, {"zone", "pairs", "node"})
+LOAD_FIELDS = ({"writes_per_s", "queries_per_s", "names"}, {"zone", "pairs", "node", "watch", "soa_only"})
 
 
 @dataclass(frozen=True)
@@ -115,7 +118,7 @@ def _action(obj, nodes: int, where: str, allowed=None):
         groups = obj["groups"]
         if not (isinstance(groups, list) and len(groups) >= 2 and all(isinstance(g, list) and g and all(_node(n, nodes) for n in g) for g in groups)):
             return "%s: groups is a list of at least two non-empty lists of nodes" % where
-    if command in ("loss", "duplicate") and not _rate(obj["rate"]):
+    if command in ("loss", "duplicate", "reply_loss") and not _rate(obj["rate"]):
         return "%s: rate is a number from 0 to 1" % where
     if command == "delay" and not (_int(obj["min"]) and _int(obj["max"]) and obj["min"] <= obj["max"]):
         return "%s: delay needs min <= max in milliseconds" % where
@@ -157,7 +160,7 @@ def _check(obj, nodes: int, end: int, where: str):
         return "%s: node %r is not n0..n%d or %s" % (where, obj["node"], nodes - 1, "$leader/$follower...")
     if kind == "invariants" and "ids" in obj and not (isinstance(obj["ids"], list) and all(i in INVARIANTS for i in obj["ids"])):
         return "%s: ids is a list of %s" % (where, ", ".join(INVARIANTS))
-    if kind in ("regime", "answers", "probes"):
+    if kind in ("regime", "answers", "probes", "term_unchanged", "replies"):
         window = obj.get("between") if kind == "regime" else [obj.get("from"), obj.get("to")]
         if not (isinstance(window, list) and len(window) == 2 and all(_int(x) for x in window) and window[0] <= window[1] <= end):
             return "%s: the window is two times, in order, no later than the end" % where
@@ -193,6 +196,16 @@ def _check(obj, nodes: int, end: int, where: str):
         window = obj.get("between")
         if "between" in obj and not (isinstance(window, list) and len(window) == 2 and all(_int(x) for x in window) and window[0] <= window[1]):
             return "%s: between is two times, in order" % where
+    if kind == "outcome" and "absent" in obj:
+        if obj["absent"] is not True:
+            return "%s: absent is true" % where
+        if any(k in obj for k in ("status", "code", "duplicate")):
+            return "%s: absent says there was no reply, so it takes no status, code or duplicate" % where
+    if kind == "replies":
+        if not (isinstance(obj["only"], list) and obj["only"] and all(x in ("accepted", "rejected", "refused", "unknown") for x in obj["only"])):
+            return "%s: only is a list of accepted, rejected, refused or unknown" % where
+        if "min" in obj and not _int(obj["min"], 0):
+            return "%s: min is a count" % where
     if kind == "accepted_at_least" and not _int(obj["count"], 0):
         return "%s: count is a number" % where
     if kind in ("probes", "flood") and obj["kind"] not in FLOOD_KINDS:
@@ -268,6 +281,10 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
             return None, "load: names is a non-empty list of names"
         if "node" in load and not _node(load["node"], nodes):
             return None, "load: node is not a node of the scenario"
+        if "watch" in load and not (isinstance(load["watch"], list) and all(isinstance(x, str) for x in load["watch"])):
+            return None, "load: watch is a list of names that are only asked about"
+        if "soa_only" in load and not isinstance(load["soa_only"], bool):
+            return None, "load: soa_only is a boolean"
     expect = obj["expect"]
     if not isinstance(expect, list) or not expect:
         return None, "expect is a non-empty list of checks"

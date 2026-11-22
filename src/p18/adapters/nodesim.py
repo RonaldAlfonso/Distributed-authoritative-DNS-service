@@ -62,6 +62,7 @@ class NodeSim:
         self.incarnation = {i: 0 for i in self.ids}
         self.groups: Optional[List[set]] = None
         self.violations: List[str] = []
+        self.reply_loss: Dict[str, float] = {}  # node -> share of its answers to the administrator that never arrive
         self.paused: set = set()  # processes that are stopped but keep their memory (SIGSTOP)
         self.held: Dict[str, list] = {i: [] for i in self.ids}  # frames that reached a paused node: (its clock on arrival, frame)
         self.arrival_stamps = arrival_stamps  # True: a frame is handled with the time it arrived, as the runtime does. False: with the time it is taken from the queue
@@ -238,6 +239,9 @@ class NodeSim:
             if isinstance(action, nodemod.Send):
                 self._send(node_id, action.dst, action.frame)
             elif isinstance(action, nodemod.AdminReply):
+                rate = self.reply_loss.get(node_id)
+                if rate and self.rng.random() < rate:
+                    continue  # the work was done, the answer is lost on its way to the administrator
                 self.replies.setdefault(action.req_id, []).append((self.t, node_id, action.outcome))
                 self._check_reply(node_id, action)
             elif isinstance(action, nodemod.Publish):

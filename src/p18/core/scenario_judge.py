@@ -76,6 +76,7 @@ class Report:
     results: list = field(default_factory=list)
     violations: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    history: object = field(default=None, repr=False, compare=False)  # what the run recorded, for whoever wants numbers from it
 
     @property
     def passed(self) -> bool:
@@ -403,6 +404,8 @@ def _check_outcome(h, check, found):
     if "between" in check:
         low, high = check["between"]
         replies = [r for r in replies if low <= r[0] <= high]
+    if check.get("absent"):
+        return not replies, "no reply" if not replies else "%d replies, the first at t=%.0f" % (len(replies), replies[0][0])
     if not replies:
         return False, "no reply to %s%s" % (check["id"], " in the window" if "between" in check else "")
     outcome = replies[-1][2]  # the last reply, of the window if there is one
@@ -410,6 +413,28 @@ def _check_outcome(h, check, found):
         if key in check and getattr(outcome, key) != check[key]:
             return False, "%s was answered %s=%r, expected %r" % (check["id"], key, getattr(outcome, key), check[key])
     return True, "%s/%s" % (outcome.status, outcome.code)
+
+
+def _check_term_unchanged(h, check, found):
+    node = h.node(check["node"])
+    low, high = check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
+    terms = [(r["t"], r["nodes"][node]["term"]) for r in h.samples if low <= r["t"] <= high and r["nodes"][node].get("term") is not None]
+    if not terms:
+        return False, "no sample of the term of %s between %d and %d" % (node, low, high)
+    first = terms[0][1]
+    moved = next(((t, term) for t, term in terms if term != first), None)
+    return moved is None, ("term %d throughout" % first) if moved is None else "the term of %s went from %d to %d at t=%.0f" % (node, first, moved[1], moved[0])
+
+
+def _check_replies(h, check, found):
+    low, high = check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
+    seen = [(t, node, o) for replies in h.writes.values() for t, node, o in replies if low <= t <= high]
+    if len(seen) < check.get("min", 1):
+        return False, "%d replies between %d and %d, need %d" % (len(seen), low, high, check.get("min", 1))
+    wrong = next(((t, node, o) for t, node, o in seen if o.status not in check["only"]), None)
+    if wrong is not None:
+        return False, "at t=%.0f %s answered %s/%s, expected only %s" % (wrong[0], wrong[1], wrong[2].status, wrong[2].code, "/".join(check["only"]))
+    return True, "%d replies, all %s" % (len(seen), "/".join(check["only"]))
 
 
 def _check_accepted_at_least(h, check, found):
@@ -443,6 +468,8 @@ def _check_flood(h, check, found):
 
 
 _CHECKS = {
+    "term_unchanged": _check_term_unchanged,
+    "replies": _check_replies,
     "probes": _check_probes,
     "flood": _check_flood,
     "invariants": _check_invariants,
