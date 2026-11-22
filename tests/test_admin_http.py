@@ -218,14 +218,13 @@ class SafetyTest(unittest.TestCase):
         config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
         return NodeRuntime.recover(config, MemFileStore(), LocalNet().transport("n0"))
 
-    def test_there_is_no_authentication_yet_so_only_the_loopback_address_is_accepted(self):
+    def test_without_a_key_file_only_the_loopback_address_is_accepted(self):
+        # With no key file there is no authentication; with one, any address (tests/test_admin_auth_http.py).
         runtime = self.runtime()
         for host in ("0.0.0.0", "192.168.1.5", "::"):
             with self.assertRaises(ValueError):
                 AdminHttp(runtime, host=host)
         AdminHttp(runtime, host="127.0.0.1").stop()
-        remote = AdminHttp(runtime, host="0.0.0.0", allow_remote=True)  # an explicit choice
-        remote.stop()
 
     def test_stopping_right_after_starting_never_blocks(self):
         """http.server's own shutdown() can wait for ever when it is called before the serving loop has begun."""

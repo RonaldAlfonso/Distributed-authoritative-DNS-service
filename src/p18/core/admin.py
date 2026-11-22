@@ -207,12 +207,24 @@ def outcome_response(outcome) -> tuple[int, dict]:
     return 504, body
 
 
+def refusal_response(code: str, detail: str = "") -> tuple[int, dict]:
+    """The HTTP status and the JSON body of a request that the endpoint refuses before the node sees it (DS-03 7.1)."""
+    body = {"status": "refused", "code": code}
+    if detail:
+        body["detail"] = detail
+    return _REFUSED.get(code, 400), body
+
+
 def op_state_response(op_id: str, record) -> tuple[int, dict]:
-    """The state of an operation from the deduplication table: found with its outcome, or not found."""
+    """The state of an operation from the deduplication table: found with its outcome and who sent it (DS-03 8.5), or
+    not found."""
     if record is None:
         return 404, {"id": op_id, "status": "not_found"}
-    return 200, {"id": op_id, "status": "accepted" if record["accepted"] else "rejected", "code": record["code"],
-                 "version": record["version"], "index": record["index"]}
+    body = {"id": op_id, "status": "accepted" if record["accepted"] else "rejected", "code": record["code"],
+            "version": record["version"], "index": record["index"]}
+    if record.get("principal"):
+        body["principal"] = record["principal"]
+    return 200, body
 
 
 def zone_json(zone, regime: str) -> dict:

@@ -113,10 +113,12 @@ class NodeRuntime:
         state=None,
         admin_host: str | None = None,
         admin_port: int = 0,
-        admin_allow_remote: bool = False,
+        admin_keys=None,
     ) -> None:
         """``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
-        store read back (see ``NodeCore``); without them the node starts as a new one. ``recover`` does both steps."""
+        store read back (see ``NodeCore``); without them the node starts as a new one. ``recover`` does both steps.
+        ``admin_keys`` (the ``Keys`` of ``admin-keys.json``) makes the administrative endpoint take signed requests
+        only; without it the endpoint is open, on the loopback address only."""
         self.config = config
         self._clock, self._wall = clock, wall
         self._sink = sink or NullSink()
@@ -132,7 +134,8 @@ class NodeRuntime:
         self._thread = threading.Thread(target=self._run, name="p18-loop-" + config.node_id, daemon=True)
         self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop) for peer in config.peers}
         self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view) if dns_host else None
-        self._admin_http = AdminHttp(self, admin_host, admin_port, allow_remote=admin_allow_remote) if admin_host else None
+        self._admin_http = AdminHttp(self, admin_host, admin_port, keys=admin_keys,
+                                     wall_s=lambda: self._wall() / 1000.0) if admin_host else None
         self.stopped_reason: str | None = None
         self._stats = collections.Counter()
         self._stats["recovered_entries"] = len(restored.log) if restored is not None else 0  # log entries read back from disk at start
