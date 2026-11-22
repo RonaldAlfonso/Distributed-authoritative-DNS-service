@@ -15,7 +15,14 @@ A ``History`` holds:
   (``(zone, version, hash)`` for every zone). A paused node has regime ``down`` but its true role;
 - ``writes``: for each operation ID, every reply to every request sent, ``(t, node, outcome)``, oldest first, where the outcome
   has ``status``, ``code``, ``version``, ``index`` and ``duplicate``;
-- ``faults``: the commands that were executed, ``{"t", "do", ...}``.
+- ``faults``: the commands that were executed, ``{"t", "do", ...}``. A ``flood`` entry also holds what the run learned about it:
+  ``sent`` and ``refused_by_node``, the number of requests the flooded node itself refused;
+- ``probes``: a client of a flooded node, asking at a steady pace over the real socket or HTTP and recording whether it got
+  a normal answer (``ok``), an explicit refusal (``refused``), another answer (``error``) or nothing (``timeout``).
+
+Timing checks allow ``tolerance_ms``. A window in which something must hold (``regime``, ``answers``) shrinks by that much at both
+ends, because the change may come a little late and go a little early; a time within which something must happen (``leader_elected``,
+``stepped_down``, ``converged``) grows by it. It is 0 on the simulator, where time is exact.
 
 Invariants hold for every run. A violation names the invariant, the time and the node, so the reader can go to the place.
 ``judge`` also takes violations found by the simulator's own checks, which see more than a client does, and adds them.
@@ -49,6 +56,8 @@ class History:
     writes: dict = field(default_factory=dict)
     faults: list = field(default_factory=list)
     expect: tuple = ()
+    probes: list = field(default_factory=list)  # level 3, during a flood: {"t", "node", "kind", "result"}; result is ok, refused, error or timeout
+    tolerance_ms: float = 0  # at level 3 the clocks and the sampling are not exact: one heartbeat plus the sampling period (test-plan 5.1)
 
     def node(self, ref: str) -> str:
         return self.aliases.get(ref, ref)
@@ -67,6 +76,7 @@ class Report:
     results: list = field(default_factory=list)
     violations: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    history: object = field(default=None, repr=False, compare=False)  # what the run recorded, for whoever wants numbers from it
 
     @property
     def passed(self) -> bool:
@@ -126,7 +136,8 @@ def _inv1_inv2_replies(h: History, add) -> None:
     INV-1: an accepted change sits at an index that is committed at the end (some node's commit index reached it), and no two
     different operations were accepted at one index.
     """
-    final_commit = max((n["commit"] for n in (h.samples[-1]["nodes"].values() if h.samples else ()) if n.get("commit") is not None), default=None)
+    last = h.samples[-1] if h.samples else None
+    final_commit = max((n["commit"] for n in (last["nodes"].values() if last else ()) if n.get("commit") is not None), default=None)
     by_index: dict = {}
     for op_id in sorted(h.writes):
         finals = [(t, node, o) for t, node, o in h.writes[op_id] if _final(o) and o.index is not None and o.code not in ("id_reused", "malformed")]
@@ -141,7 +152,7 @@ def _inv1_inv2_replies(h: History, add) -> None:
             other = by_index.setdefault(o.index, op_id)
             if other != op_id:
                 add("INV-1", "t=%.0f %s and %s were both accepted at index %d" % (t, other, op_id, o.index))
-            if final_commit is not None and o.index > final_commit:
+            if final_commit is not None and t <= last["t"] and o.index > final_commit:  # a reply after the last sample cannot be checked against it
                 add("INV-1", "t=%.0f %s was accepted at index %d, but no node had committed more than %d at the end" % (t, op_id, o.index, final_commit))
 
 
@@ -325,7 +336,7 @@ def _check_invariants(h, check, found):
 
 def _check_regime(h, check, found):
     node = h.node(check["node"])
-    low, high = check["between"]
+    low, high = check["between"][0] + h.tolerance_ms, check["between"][1] - h.tolerance_ms
     rows = [(r["t"], r["nodes"][node]["regime"]) for r in h.samples if low <= r["t"] <= high]
     if not rows:
         return False, "no sample of %s between %d and %d" % (node, low, high)
@@ -340,7 +351,7 @@ def _check_leader_elected(h, check, found):
         return False, "the fault %r the check points at did not run" % check["after"]
     among = [h.node(n) for n in check["among"]] if "among" in check else list(h.nodes)
     for row in h.samples:
-        if start <= row["t"] <= start + check["within_ms"]:
+        if start <= row["t"] <= start + check["within_ms"] + h.tolerance_ms:
             if any(row["nodes"][n].get("role") == raft.LEADER and row["nodes"][n]["regime"] == "fresh" for n in among):
                 return True, "after %.0f ms" % (row["t"] - start)
     return False, "no fresh leader among %s within %d ms of t=%.0f" % (among, check["within_ms"], start)
@@ -352,13 +363,13 @@ def _check_stepped_down(h, check, found):
         return False, "the fault %r the check points at did not run" % check["after"]
     node = h.node(check["node"])
     for row in h.samples:
-        if start <= row["t"] <= start + check["within_ms"] and row["nodes"][node].get("role") != raft.LEADER:
+        if start <= row["t"] <= start + check["within_ms"] + h.tolerance_ms and row["nodes"][node].get("role") != raft.LEADER:
             return True, "after %.0f ms" % (row["t"] - start)
     return False, "%s was still a leader %d ms after t=%.0f" % (node, check["within_ms"], start)
 
 
 def _check_answers(h, check, found):
-    node, low, high = h.node(check["node"]), check["from"], check["to"]
+    node, low, high = h.node(check["node"]), check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
     chosen = [q for q in h.queries if q["node"] == node and low <= q["t"] <= high and ("name" not in check or q["name"] == check["name"]) and ("qtype" not in check or q["qtype"] == check["qtype"])]
     if len(chosen) < check.get("min", 1):
         return False, "%d answers from %s between %d and %d, need %d" % (len(chosen), node, low, high, check.get("min", 1))
@@ -380,7 +391,7 @@ def _check_converged(h, check, found):
     if start is None:
         return False, "the fault %r the check points at did not run" % check["after"]
     for row in h.samples:
-        if not start <= row["t"] <= start + check["within_ms"]:
+        if not start <= row["t"] <= start + check["within_ms"] + h.tolerance_ms:
             continue
         nodes = row["nodes"].values()
         if all(n["regime"] == "fresh" for n in nodes) and len({n["digests"] for n in nodes}) == 1 and len(row["leaders"]) == 1:
@@ -393,6 +404,8 @@ def _check_outcome(h, check, found):
     if "between" in check:
         low, high = check["between"]
         replies = [r for r in replies if low <= r[0] <= high]
+    if check.get("absent"):
+        return not replies, "no reply" if not replies else "%d replies, the first at t=%.0f" % (len(replies), replies[0][0])
     if not replies:
         return False, "no reply to %s%s" % (check["id"], " in the window" if "between" in check else "")
     outcome = replies[-1][2]  # the last reply, of the window if there is one
@@ -402,12 +415,63 @@ def _check_outcome(h, check, found):
     return True, "%s/%s" % (outcome.status, outcome.code)
 
 
+def _check_term_unchanged(h, check, found):
+    node = h.node(check["node"])
+    low, high = check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
+    terms = [(r["t"], r["nodes"][node]["term"]) for r in h.samples if low <= r["t"] <= high and r["nodes"][node].get("term") is not None]
+    if not terms:
+        return False, "no sample of the term of %s between %d and %d" % (node, low, high)
+    first = terms[0][1]
+    moved = next(((t, term) for t, term in terms if term != first), None)
+    return moved is None, ("term %d throughout" % first) if moved is None else "the term of %s went from %d to %d at t=%.0f" % (node, first, moved[1], moved[0])
+
+
+def _check_replies(h, check, found):
+    low, high = check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
+    seen = [(t, node, o) for replies in h.writes.values() for t, node, o in replies if low <= t <= high]
+    if len(seen) < check.get("min", 1):
+        return False, "%d replies between %d and %d, need %d" % (len(seen), low, high, check.get("min", 1))
+    wrong = next(((t, node, o) for t, node, o in seen if o.status not in check["only"]), None)
+    if wrong is not None:
+        return False, "at t=%.0f %s answered %s/%s, expected only %s" % (wrong[0], wrong[1], wrong[2].status, wrong[2].code, "/".join(check["only"]))
+    return True, "%d replies, all %s" % (len(seen), "/".join(check["only"]))
+
+
 def _check_accepted_at_least(h, check, found):
     accepted = {op_id for op_id, replies in h.writes.items() if any(o.status == "accepted" for _, _, o in replies)}
     return len(accepted) >= check["count"], "%d accepted" % len(accepted)
 
 
+def _check_probes(h, check, found):
+    node, kind = h.node(check["node"]), check["kind"]
+    low, high = check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
+    chosen = [p for p in h.probes if p["node"] == node and p["kind"] == kind and low <= p["t"] <= high]
+    if not chosen:
+        return False, "no probe of %s between %d and %d" % (node, low, high)
+    answered = sum(1 for p in chosen if p["result"] in ("ok", "refused", "error")) / len(chosen)
+    ok = sum(1 for p in chosen if p["result"] == "ok") / len(chosen)
+    detail = "%d probes: %.0f%% answered, %.0f%% normally" % (len(chosen), answered * 100, ok * 100)
+    if "answered_at_least" in check and answered < check["answered_at_least"]:
+        return False, detail + ", expected answered at least %.0f%%" % (check["answered_at_least"] * 100)
+    if "ok_at_least" in check and ok < check["ok_at_least"]:
+        return False, detail + ", expected normal at least %.0f%%" % (check["ok_at_least"] * 100)
+    return True, detail
+
+
+def _check_flood(h, check, found):
+    node, kind = h.node(check["node"]), check["kind"]
+    floods = [f for f in h.faults if f["do"] == "flood" and h.node(f["node"]) == node and f["kind"] == kind]
+    if not floods:
+        return False, "no %s flood of %s ran" % (kind, node)
+    refused = sum(f.get("refused_by_node", 0) for f in floods)
+    return refused >= check["refused_at_least"], "%d requests refused by %s (%d sent)" % (refused, node, sum(f.get("sent", 0) for f in floods))
+
+
 _CHECKS = {
+    "term_unchanged": _check_term_unchanged,
+    "replies": _check_replies,
+    "probes": _check_probes,
+    "flood": _check_flood,
     "invariants": _check_invariants,
     "regime": _check_regime,
     "leader_elected": _check_leader_elected,
