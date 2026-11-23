@@ -364,7 +364,7 @@ Three levels, from cheap to realistic. Each higher level re-uses the core unchan
 | `Transport` | `block(peers)` and `heal` per node (a partition is a `block` on every node, each blocking the other side; an isolation is a partition of one), `loss(rate)`, `duplicate(rate)`, `delay(min, max)` (with its own delay line, so frames can arrive out of order) |
 | `Clock` | `drift(rate)` without a jump; `pause` and `resume`, which are **cooperative**: the node loop and its DNS and administrative answers stop, frames wait in the inbox, and the Ray worker stays alive (a real `SIGSTOP` of a worker would make Ray think it died) |
 | State | `corrupt(zone, name, value)` changes one record without a new version, on the loop thread |
-| `FileStore` | **Not built at node level.** `slow(ms)`, `fail_after(n_writes)` and `crash_at(point)` exist only as test helpers of the store (`tests/test_crash.py`) |
+| `FileStore` | `FaultyFileStore` (`adapters/filefaults.py`) wraps the disk of a node: `crash_at(point, nth)` goes off at a named point of what the node writes (before or after the flush of the log, before or after `hardstate`, before or after a snapshot): on the simulator a power cut that drops the memory and the unflushed bytes, on Ray the process ends as if killed. `damage_disk(how)` damages the files of a stopped node (cut record, flipped byte, deleted hardstate, damaged snapshot). `fail_after(n_writes)` makes every write fail after that many: the node stops, its status view says why and its data expires. `slow(ms)` makes every flush and replace take that long more (a slow disk slows replication and never queries; Ray only). `MeteredFileStore` times the fsyncs for the metrics |
 | Process | `stop_node` and `start_node` of the cluster launcher: the actor is killed for good and created again with the same name and files |
 | Client load | `flood` (DNS over UDP or administrative requests over HTTP, from another process) with probes that ask as an ordinary client would |
 
@@ -390,12 +390,12 @@ A scenario is a data file: a list of timed commands, the client actions, and the
 | 1 | C2 `zone` with the apply function and the zone hash | Built, merged |
 | 2 | C3 `resolver` and A1 | Built, merged |
 | 3 | `node` around the spike's `raft`: dedup table, view, `fresh_until`, no-op ready rule | Built, merged (`core/node.py`, `core/state.py`) |
-| 4 | C8 `msg` and the frame codec, with golden vectors | Built, merged. `InstallSnapshot` is only a message type: the node counts it as unsupported |
-| 5 | C6 `store` and A5 | Built, merged, with recovery. The node does not write snapshots or hints, and the log is never compacted |
+| 4 | C8 `msg` and the frame codec, with golden vectors | Built, merged. `InstallSnapshot` and `SnapshotReply` are handled by the log (chunks, resend from where the follower is, verification, install) |
+| 5 | C6 `store` and A5 | Built, merged, with recovery. The node takes a snapshot every `snapshot_every` applied entries, writes the hint every tau while fresh, and compacts the log (`Store.compact`, `Raft.compact`) |
 | 6 | A2, A3 on Ray and the level-3 topology | Built, merged, with the administrative HTTP endpoint (A4 basics) |
 | 7 | T3, T4, T5: scenario runner, fault injector, topology launcher | Built, in review: simulator and Ray, 13 scenario files, random faults, overload |
-| 8 | Catch-up by snapshot: snapshot and hint emission, compaction, `InstallSnapshot` | **Next.** Needed by SC-08 and EXP-3 |
-| 9 | Node-level `FileStore` wrappers (`crash_at`, `slow`, `fail_after`) | Next, for SC-07 and SC-09 with a node in a group |
+| 8 | Catch-up by snapshot: snapshot and hint emission, compaction, `InstallSnapshot` | Built: SC-08a and b, SC-09c and e, SC-07g and h, EXP-3 |
+| 9 | Node-level `FileStore` wrappers | Built: `crash_at`, `damage_disk`, `fail_after`, `slow`, with SC-07, SC-09 and SC-13 |
 
 ## 10. Open questions
 

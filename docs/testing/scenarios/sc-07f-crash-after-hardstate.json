@@ -1,0 +1,70 @@
+{
+  "name": "SC-07f a follower loses power after it recorded its vote and before it voted",
+  "nodes": 3,
+  "seed": 25,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 3,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2800,
+      "do": "crash_at",
+      "node": "$follower",
+      "point": "after_hardstate"
+    },
+    {
+      "at": 3000,
+      "do": "kill",
+      "node": "$leader"
+    },
+    {
+      "at": 8000,
+      "do": "restart",
+      "node": "$follower"
+    },
+    {
+      "at": 8500,
+      "do": "restart",
+      "node": "$leader"
+    }
+  ],
+  "end": 16000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 10
+    },
+    {
+      "check": "converged",
+      "within_ms": 6000,
+      "after": 8500
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        6000,
+        7800
+      ],
+      "is": "down"
+    }
+  ]
+}

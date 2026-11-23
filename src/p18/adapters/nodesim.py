@@ -32,6 +32,7 @@ from p18.core import node as nodemod, raft
 from p18.core.state import OP
 from p18.core.view import Regime, regime
 
+from p18.adapters.filefaults import FaultyFileStore, PowerCut, POINTS, damage
 from p18.adapters.storage_mem import MemFileStore
 from p18.core.store import Meta, recover
 
@@ -41,7 +42,7 @@ HELD_LIMIT = 1024  # the size of the inbox of the runtime
 
 class NodeSim:
     def __init__(self, n=3, seed=0, config: raft.Config = raft.Config(), loss=0.0, dup=0.0, delay=(1, 30), drift=0.01,
-                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", sink_factory=None, arrival_stamps=True, **node_options):
+                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", sink_factory=None, arrival_stamps=True, segment_size=None, **node_options):
         self.seed = seed
         self.rng = random.Random(seed)
         self.cfg = config
@@ -54,7 +55,15 @@ class NodeSim:
         self.t = 0.0
         self.queue: list = []
         self.counter = 0
-        self.files = {i: MemFileStore() for i in self.ids}  # the disk of each node: a crash is a power cut that loses what was not flushed
+        self.files = {i: FaultyFileStore(MemFileStore()) for i in self.ids}  # the disk of each node: a crash is a power cut that loses what was not flushed
+        self.traps: Dict[str, str] = {}  # node -> a crash point that is not a file write (after_commit, after_apply)
+        self.cut: set = set()  # nodes the power was cut on at a trap: what they find on their disk may be shorter than what they had in memory
+        self.damaged: set = set()  # nodes whose files a scenario damaged: failing to start is then expected
+        self.start_errors: List[dict] = []  # {"t", "node", "code", "detail"} for every node that refused to start on its files
+        self.refused: Dict[str, str] = {}  # node -> why it is not running, as its status view would say
+        self.failing: set = set()  # nodes whose disk a scenario made fail: stopping is then expected
+        self.stops: List[dict] = []  # {"t", "node", "reason"} for every node that stopped itself while it ran
+        self.stopped: Dict[str, str] = {}  # node -> why it stopped
         self.saved = {i: raft.Restored() for i in self.ids}  # what each node had when it stopped, to check that it reads it back
         self.rate = {i: 1.0 + self.rng.uniform(-drift, drift) for i in self.ids}
         self.nodes: Dict[str, Optional[nodemod.NodeCore]] = {i: None for i in self.ids}
@@ -65,6 +74,7 @@ class NodeSim:
         self.reply_loss: Dict[str, float] = {}  # node -> share of its answers to the administrator that never arrive
         self.paused: set = set()  # processes that are stopped but keep their memory (SIGSTOP)
         self.held: Dict[str, list] = {i: [] for i in self.ids}  # frames that reached a paused node: (its clock on arrival, frame)
+        self.segment_size = segment_size  # None: the default of the store; a small one makes the log many segments, so that compaction removes some
         self.arrival_stamps = arrival_stamps  # True: a frame is handled with the time it arrived, as the runtime does. False: with the time it is taken from the queue
         self.views: Dict[str, object] = {}
         self.replies: Dict[object, tuple] = {}  # req_id -> (time, node, outcome)
@@ -103,13 +113,22 @@ class NodeSim:
         self.boot[node_id] = self.t
         peers = tuple(i for i in self.ids if i != node_id)
         config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, **self.node_options)
-        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster))
+        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster), **({"segment_size": self.segment_size} if self.segment_size else {}))
         if error is not None:
-            self._violate(f"recovery: {node_id} cannot start: {error}")
+            if node_id in self.damaged:  # a scenario damaged these files: refusing to start is what must happen
+                self.start_errors.append({"t": self.t, "node": node_id, "code": error.code, "detail": error.detail})
+                self.refused[node_id] = "%s: %s" % (error.code, error.detail)
+            else:
+                self._violate(f"recovery: {node_id} cannot start: {error}")
             return
+        self.refused.pop(node_id, None)
         read, saved = recovered.restored, self.saved[node_id]
-        if (read.term, read.voted_for, read.log) != (saved.term, saved.voted_for, saved.log):
-            self._violate(f"durability: {node_id} read back other term, vote or log than it had when it stopped")
+        lenient = node_id in self.cut or node_id in self.damaged  # a power cut in the middle of a write, or a cut record: the disk holds less than the memory did, never something else
+        self.cut.discard(node_id)
+        self.damaged.discard(node_id)
+        if not self._same_disk(read, saved, lenient):
+            self._violate(f"durability: {node_id} read back a term or a log that is not "
+                          + ("a prefix of what it had when the power went off" if lenient else "what it had when it stopped"))
         if snapshot is None and recovered.snapshot is not None:
             snapshot = (recovered.snapshot.index, recovered.snapshot.state)
         rebuilt, problem = nodemod.rebuild_state(read, snapshot)
@@ -117,18 +136,90 @@ class NodeSim:
             self._violate(f"recovery: {node_id} cannot start: {problem}")
             return
         restored, state = rebuilt
-        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), sink=self.sinks.get(node_id), restored=restored, state=state)
+        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), sink=self.sinks.get(node_id), restored=restored, state=state,
+                                last_current_ms=recovered.last_current_ms)
         self.nodes[node_id] = core
-        self._do(node_id, core.start(0.0))
+        self._do(node_id, core.start(0.0, int(self.t)))
         self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
+        self._watch(node_id, core)
+        core.on_state_replaced = lambda state, nid=node_id, core=core: self._state_replaced(nid, core, state)
+
+    def _watch(self, node_id, core):
+        """Put the checks of the simulator, and the crash traps, around the apply of the state of a node."""
         original = core.state.apply
 
         def watched(index, term, command, nid=node_id, core=core, original=original):
+            if self.traps.get(nid) == "after_commit":
+                del self.traps[nid]
+                raise PowerCut("after_commit")  # the commit is known, the entry is not applied
             outcome = original(index, term, command)
             self._on_apply(nid, core, index, command, outcome)
+            if self.traps.get(nid) == "after_apply":
+                del self.traps[nid]
+                raise PowerCut("after_apply")  # applied, and nobody has been told
             return outcome
 
         core.state.apply = watched
+
+    def _state_replaced(self, node_id, core, state):
+        """A snapshot from the leader replaced the state of a node: it must hold what every other node held at that index."""
+        digests = tuple(state.digests())
+        seen = self.applied_state.get(state.last_applied)
+        if seen is None:
+            self.applied_state[state.last_applied] = (None, digests)
+        elif seen[1] != digests:
+            self._violate(f"state machine safety: {node_id} installed a snapshot at index {state.last_applied} with other zones than the first node that applied it")
+        self._watch(node_id, core)
+
+    @staticmethod
+    def _same_disk(read, saved, lenient):
+        """Whether what a node read back from its disk is what it had in memory when it stopped. The disk can hold more of the old log than the
+        memory did (it removes whole segments, the memory exactly), never less of what the memory held, unless the power was cut in a write."""
+        if lenient:
+            if read.term > saved.term:
+                return False
+        elif (read.term, read.voted_for) != (saved.term, saved.voted_for):
+            return False
+        read_end, saved_end = read.base + len(read.log), saved.base + len(saved.log)
+        if read_end > saved_end or (not lenient and read_end != saved_end):
+            return False
+        for index in range(max(read.base, saved.base) + 1, read_end + 1):
+            if read.log[index - read.base - 1] != saved.log[index - saved.base - 1]:
+                return False
+        return True
+
+    def _handle(self, node_id, event):
+        """Give an event to a node. If it reaches a crash trap the power goes off: the node loses its memory and what it did not flush,
+        and nothing it was about to do (the messages and the reply of this event) happens."""
+        try:
+            return self.nodes[node_id].handle(event)
+        except PowerCut:
+            self.cut.add(node_id)
+            self.crash(node_id)
+            return []
+
+    def crash_at(self, node_id, point, nth=1):
+        """Cut the power on a node when it next reaches ``point`` (SC-07): a file point of ``filefaults.POINTS``, ``after_commit`` (the commit
+        is known, the entry is not applied) or ``after_apply`` (applied, not yet answered)."""
+        if point in POINTS:
+            self.files[node_id].crash_at(point, nth)
+        elif point in ("after_commit", "after_apply"):
+            self.traps[node_id] = point
+        else:
+            raise ValueError("unknown crash point %r" % point)
+
+    def fail_after(self, node_id, writes):
+        """Make the disk of a running node fail after ``writes`` more writes: every write then raises ``OSError`` (SC-13)."""
+        self.files[node_id].fail_after(writes)
+        self.failing.add(node_id)
+
+    def damage_disk(self, node_id, how):
+        """Damage the files of a node that is down (SC-09). Returns what was done, as text."""
+        if self.is_up(node_id):
+            raise ValueError("the files of a running node are not damaged: stop it first")
+        done = damage(self.files[node_id].inner, how)
+        self.damaged.add(node_id)
+        return done
 
     def is_up(self, node_id):
         return self.nodes[node_id] is not None
@@ -138,17 +229,22 @@ class NodeSim:
         core = self.nodes[node_id]
         if core is None:
             return
-        self.saved[node_id] = raft.Restored(core.raft.term, core.raft.voted_for, tuple(core.raft.log))
+        self.saved[node_id] = raft.Restored(core.raft.term, core.raft.voted_for, tuple(core.raft.log), 0, core.raft.base, core.raft.base_term)
         self.nodes[node_id] = None
+        self.traps.pop(node_id, None)
+        self.stopped.pop(node_id, None)
+        self.failing.discard(node_id)
+        self.files[node_id].disarm()
         self.views.pop(node_id, None)
         self.held[node_id] = []
         self.paused.discard(node_id)
         self.files[node_id].crash()
 
     def log_of(self, node_id):
-        """The log of a node, or the one it had when it stopped."""
+        """``(base, entries)``: the log of a node, or the one it had when it stopped. Entry ``base + 1`` is the first it holds (the ones before it
+        are in a snapshot)."""
         core = self.nodes[node_id]
-        return core.raft.log if core is not None else list(self.saved[node_id].log)
+        return (core.raft.base, core.raft.log) if core is not None else (self.saved[node_id].base, list(self.saved[node_id].log))
 
     def restart(self, node_id, snapshot=None):
         if not self.is_up(node_id):
@@ -177,7 +273,7 @@ class NodeSim:
             if core is None:
                 break
             stamp = arrived if self.arrival_stamps else self.local(node_id)
-            self._do(node_id, core.handle(nodemod.Frame(stamp, frame)))
+            self._do(node_id, self._handle(node_id, nodemod.Frame(stamp, frame)))
             self._after_event(node_id)
 
     def set_drift(self, node_id, rate):
@@ -247,7 +343,11 @@ class NodeSim:
             elif isinstance(action, nodemod.Publish):
                 self.views[node_id] = action.view
             elif isinstance(action, nodemod.Stop):
-                self._violate(f"{node_id} stopped: {action.reason}")
+                if node_id in self.failing:  # its disk was made to fail: stopping with the reason is the right answer
+                    self.stops.append({"t": self.t, "node": node_id, "reason": action.reason})
+                    self.stopped[node_id] = action.reason
+                else:
+                    self._violate(f"{node_id} stopped: {action.reason}")
 
     def _send(self, src, dst, frame):
         self.frames_sent += 1
@@ -267,16 +367,22 @@ class NodeSim:
 
         self.requests[req_id] = (op_id, principal, ops.digest(op))
         request = nodemod.AdminRequest(self.local(node_id), req_id, principal, op_id, op, int(self.t))
-        self._do(node_id, self.nodes[node_id].handle(request))
+        self._do(node_id, self._handle(node_id, request))
         self._after_event(node_id)
         return req_id
 
     def read(self, node_id, what="status", zone=None):
-        """Read a node's status or zones now. Returns the data, or None if the node is down or paused."""
+        """Read a node's status or zones now. Returns the data, or None if the node is down or paused. A node that refused to start on its
+        files says so: ``{"stopped": reason}``."""
+        if node_id in self.refused:
+            return {"node": node_id, "regime": "down", "stopped": self.refused[node_id]}
+        if node_id in self.stopped:
+            view = self.views.get(node_id)
+            return {"node": node_id, "role": None, "regime": regime(view, self.local(node_id)).value if view is not None else "down", "stopped": self.stopped[node_id]}
         if not self.is_up(node_id) or node_id in self.paused:
             return None
         request = nodemod.AdminRead(self.local(node_id), "read", "admin", what, zone)
-        for action in self.nodes[node_id].handle(request):
+        for action in self._handle(node_id, request):
             if isinstance(action, nodemod.ReadReply):
                 return action.data
         return None
@@ -330,7 +436,7 @@ class NodeSim:
             if key not in self.seen_leader:
                 self.seen_leader.add(key)
                 for index, entry in self.committed.items():
-                    if index > len(r.log) or r.log[index - 1] != entry:
+                    if index > r._last_index() or (index > r.base and r._entry(index) != entry):
                         self._violate(f"leader completeness: {node_id} leader of term {r.term} lacks committed entry {index}")
                         break
         self._scan_commits()
@@ -349,7 +455,9 @@ class NodeSim:
             if r.commit_index <= self.max_commit:
                 continue
             for index in range(self.max_commit + 1, r.commit_index + 1):
-                entry = r.log[index - 1]
+                if index <= r.base:
+                    continue  # compacted before the simulator looked: a snapshot holds it
+                entry = r._entry(index)
                 if self.committed.get(index, entry) != entry:
                     self._violate(f"committed entry {index} changed")
                 self.committed[index] = entry
@@ -367,15 +475,16 @@ class NodeSim:
         return self.commit_term[position - 1] if position else 0
 
     def check_logs(self):
-        """Log matching: the same term at an index means the same log up to that index."""
+        """Log matching: the same term at an index means the same log up to that index. The logs are compared where both hold entries."""
         for a in self.ids:
             for b in self.ids:
                 if a >= b:
                     continue
-                log_a, log_b = self.log_of(a), self.log_of(b)
-                for i in range(min(len(log_a), len(log_b)), 0, -1):
-                    if log_a[i - 1].term == log_b[i - 1].term:
-                        if log_a[:i] != log_b[:i]:
+                (base_a, log_a), (base_b, log_b) = self.log_of(a), self.log_of(b)
+                low, high = max(base_a, base_b) + 1, min(base_a + len(log_a), base_b + len(log_b))
+                for i in range(high, low - 1, -1):
+                    if log_a[i - base_a - 1].term == log_b[i - base_b - 1].term:
+                        if any(log_a[j - base_a - 1] != log_b[j - base_b - 1] for j in range(low, i + 1)):
                             self._violate(f"log matching: {a} and {b} differ before index {i}")
                         break
 
@@ -392,7 +501,7 @@ class NodeSim:
                 core = self.nodes[node_id]
                 if core is not None and self.incarnation[node_id] == incarnation:
                     if node_id not in self.paused:
-                        self._do(node_id, core.handle(nodemod.Tick(self.local(node_id))))
+                        self._do(node_id, self._handle(node_id, nodemod.Tick(self.local(node_id), int(self.t))))
                         self._after_event(node_id)
                     self._schedule(TICK_MS, "tick", node_id, incarnation)
             elif kind == "frame":
@@ -402,7 +511,7 @@ class NodeSim:
                     if len(self.held[dst]) < HELD_LIMIT:
                         self.held[dst].append((self.local(dst), frame))
                 elif core is not None:
-                    self._do(dst, core.handle(nodemod.Frame(self.local(dst), frame)))
+                    self._do(dst, self._handle(dst, nodemod.Frame(self.local(dst), frame)))
                     self._after_event(dst)
             elif kind == "call":
                 data[0]()
@@ -518,10 +627,10 @@ class _Clients:
 
 
 def run_chaos(seed, n=3, chaos_ms=30000, heal_ms=20000, config=raft.Config(), drift=0.01, loss_choices=(0.0, 0.05, 0.2, 0.4), delay=(1, 30),
-              lease_slack_ms=500, key=None):
+              lease_slack_ms=500, key=None, **node_options):
     """Random faults and retrying clients for ``chaos_ms``, then no faults. Checks safety all the time, and at the end that the group
-    is whole again: a leader, every node fresh, the same zones everywhere."""
-    sim = NodeSim(n, seed, config, loss=0.0, dup=0.05, delay=delay, drift=drift, lease_slack_ms=lease_slack_ms, key=key, admin_timeout_ms=2000)
+    is whole again: a leader, every node fresh, the same zones everywhere. ``node_options`` go to the nodes (for instance ``snapshot_every``)."""
+    sim = NodeSim(n, seed, config, loss=0.0, dup=0.05, delay=delay, drift=drift, lease_slack_ms=lease_slack_ms, key=key, admin_timeout_ms=2000, **node_options)
     rng = sim.rng
     clients = _Clients(sim, rng, ["alpha.test.", "beta.test."])
 

@@ -156,6 +156,10 @@ class DnsFrontend:
             if sock is not None:
                 sock.close()
 
+    def queue_size(self) -> int:
+        """The datagrams waiting for a worker now (the queue is bounded: ``queue_size`` of the constructor)."""
+        return self._queue.qsize()
+
     def stats(self) -> dict:
         """Counters since start. ``rcodes`` counts answers by the low four bits of RCODE."""
         with self._lock:

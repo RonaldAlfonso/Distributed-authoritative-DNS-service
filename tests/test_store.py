@@ -532,8 +532,7 @@ class RecoverTest(unittest.TestCase):
         self.assertEqual((recovered.restored.applied, len(recovered.notes)), (0, 2))
 
     def test_a_snapshot_that_does_not_match_the_log_is_skipped(self):
-        for snapshot, path in ((Snapshot(12, 2, b"{}"), snapshot_path(12)),  # beyond the end of the log
-                               (Snapshot(8, 1, b"{}"), snapshot_path(8)),  # entry 8 has term 2
+        for snapshot, path in ((Snapshot(8, 1, b"{}"), snapshot_path(8)),  # entry 8 has term 2
                                (Snapshot(4, 1, b"{}"), snapshot_path(9))):  # named after another entry
             with self.subTest(snapshot=snapshot, path=path):
                 self.files.replace(path, snapshot_bytes(snapshot))
@@ -541,6 +540,16 @@ class RecoverTest(unittest.TestCase):
                 self.assertIsNone(recovered.snapshot)
                 self.assertTrue(recovered.notes[0].startswith("skipped " + path))
                 self.files.remove(path)
+
+    def test_a_snapshot_ahead_of_the_whole_log_is_taken_and_the_log_is_dropped(self):
+        """A snapshot installed from the leader is written before the old log is removed, so a crash in between leaves this."""
+        self.store.save_snapshot(Snapshot(12, 2, b'{"at":12}'))
+        recovered = self.recovered()
+        self.assertEqual(recovered.snapshot, Snapshot(12, 2, b'{"at":12}'))
+        self.assertEqual((recovered.restored.log, recovered.restored.base, recovered.restored.base_term, recovered.restored.applied), ((), 12, 2, 12))
+        self.assertTrue(any(note.startswith("dropped the log") for note in recovered.notes))
+        self.assertEqual(self.files.list("log/"), [])  # the repair removed it, and the next recovery has nothing to note
+        self.assertEqual(self.recovered().notes, ())
 
     def test_applied_is_the_snapshot_or_the_committed_entries_of_the_hint(self):
         self.store.save_snapshot(Snapshot(4, 1, b"{}"))
@@ -738,3 +747,89 @@ class MetaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CompactionTest(unittest.TestCase):
+    """DS-03 6.4: whole segments before a snapshot are removed, and a node whose log starts late recovers from the snapshot and what follows."""
+
+    def setUp(self):
+        self.files = MemFileStore()
+        self.store, _ = open_store(self.files)
+        self.store.save_hard_state(1, None)
+        self.store.replace_log_suffix(1, ops(12))  # four segments of three entries with SMALL
+
+    def segments(self):
+        return self.files.list("log/")
+
+    def test_only_whole_segments_before_the_point_are_removed_and_the_newest_stays(self):
+        self.assertEqual(len(self.segments()), 4)
+        self.assertEqual(self.store.compact(5), 1)  # segment 1-3 holds only entries before 5, segment 4-6 holds entry 5
+        self.assertEqual([p[-24:] for p in self.segments()], ["00000000000000000004.seg", "00000000000000000007.seg", "00000000000000000010.seg"])
+        self.assertEqual(self.store.compact(5), 0)
+        self.assertEqual(self.store.compact(1000), 2)  # the last segment is never removed
+        self.assertEqual(len(self.segments()), 1)
+        self.assertEqual(self.store.last_index(), 12)
+
+    def test_a_log_that_starts_late_is_read_back_with_its_base_and_with_a_snapshot(self):
+        self.store.save_snapshot(Snapshot(8, 1, b'{"at":8}'))
+        self.store.compact(8)
+        recovered = recovered_from(self.files)
+        self.assertEqual((recovered.restored.base, len(recovered.restored.log), recovered.snapshot.index), (6, 6, 8))
+        self.assertIsNone(recovered.restored.base_term)  # the term of entry 6 is not on disk; nothing needs it while the log holds entries
+        self.assertEqual(recovered.restored.applied, 8)
+        self.assertEqual(recovered.store.last_index(), 12)
+
+    def test_the_store_goes_on_writing_after_a_compaction_and_a_restart(self):
+        self.store.save_snapshot(Snapshot(8, 1, b"{}"))
+        self.store.compact(8)
+        recovered = recovered_from(self.files)
+        recovered.store.replace_log_suffix(13, ops(2, first=13))
+        recovered.store.replace_log_suffix(11, ops(1, term=2, first=11))  # a cut inside the log that is held
+        again = recovered_from(self.files)
+        self.assertEqual((again.restored.base, again.restored.log[-1].term, again.store.last_index()), (6, 2, 11))
+        with self.assertRaises(ValueError):
+            again.store.replace_log_suffix(6, ops(1, first=6))  # compacted: cannot be written
+
+    def test_a_log_that_starts_late_without_a_snapshot_stops_the_node(self):
+        self.store.save_snapshot(Snapshot(8, 1, b"{}"))
+        self.store.compact(8)
+        self.files.replace(snapshot_path(8), flip(self.files.read(snapshot_path(8)), 30))
+        self.assertEqual(open_error(self.files), "damaged_snapshot")
+
+    def test_an_older_snapshot_is_used_when_the_newest_is_damaged_and_the_log_reaches_back_to_it(self):
+        self.store.save_snapshot(Snapshot(7, 1, b'{"at":7}'))
+        self.store.save_snapshot(Snapshot(10, 1, b'{"at":10}'))
+        self.store.compact(7)  # keeps the segment of entry 7
+        self.files.replace(snapshot_path(10), flip(self.files.read(snapshot_path(10)), 30))
+        recovered = recovered_from(self.files)
+        self.assertEqual((recovered.snapshot.index, recovered.restored.base), (7, 6))
+
+    def test_a_snapshot_that_ends_before_the_log_starts_leaves_a_gap_and_is_skipped(self):
+        self.store.save_snapshot(Snapshot(2, 1, b"{}"))
+        self.store.save_snapshot(Snapshot(8, 1, b"{}"))
+        self.store.compact(8)
+        self.files.replace(snapshot_path(8), flip(self.files.read(snapshot_path(8)), 30))
+        self.assertEqual(open_error(self.files), "damaged_snapshot")  # the one at 2 is older than the log: entries 3 to 6 are nowhere
+
+    def test_installing_a_snapshot_replaces_the_log_and_the_next_entry_follows_it(self):
+        self.store.install_snapshot(Snapshot(20, 3, b'{"at":20}'))
+        self.assertEqual((self.segments(), self.store.last_index()), ([], 20))
+        self.store.replace_log_suffix(21, ops(2, term=3, first=21))
+        recovered = recovered_from(self.files)
+        self.assertEqual((recovered.restored.base, recovered.restored.base_term, len(recovered.restored.log), recovered.restored.applied), (20, 3, 2, 20))
+        with self.assertRaises(ValueError):
+            self.store.replace_log_suffix(5, ops(1, first=5))
+
+    def test_a_crash_in_the_middle_of_an_install_is_recovered(self):
+        """The snapshot is written first. Whatever of the old log is left when the power goes off, recovery drops it."""
+        self.store.save_snapshot(Snapshot(20, 3, b'{"at":20}'))
+        self.files.remove(self.segments()[0])  # the first of the removals, and then the power went off
+        recovered = recovered_from(self.files)
+        self.assertEqual((recovered.restored.log, recovered.restored.base, recovered.restored.applied), ((), 20, 20))
+        self.assertEqual(self.segments(), [])
+
+    def test_the_snapshot_file_and_the_indexes_can_be_read_back_for_sending(self):
+        self.store.save_snapshot(Snapshot(4, 1, b"{}"))
+        self.assertEqual(self.store.snapshot_indexes(), [4])
+        self.assertEqual(self.store.snapshot_file(4), snapshot_bytes(Snapshot(4, 1, b"{}")))
+        self.assertIsNone(self.store.snapshot_file(5))

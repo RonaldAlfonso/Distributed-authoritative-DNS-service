@@ -138,9 +138,10 @@ Expected results follow DS-02 sections 4 to 6 and the expected outcomes of ADR 0
 | SC-09 | Damaged disk | (a) Cut the last record of the log. (b) Flip a byte in the middle of the log. (c) Damage the newest snapshot. (d) Delete `hardstate` | (a) truncated, normal recovery. (b) node stops with `damaged_log` and the status view says so. (c) older snapshot used. (d) stops with `damaged_hardstate`. No node ever answers from damaged data | R7, R8 |
 | SC-10 | A divergent zone | Change one stored record on one node without a new version | Within one heartbeat of the digest the node marks the zone Divergent and answers SERVFAIL with EDE 24 for it only, other zones unaffected. The status view gives the reason. After a snapshot is installed it is Current again | R7 |
 | SC-11 | Process pause | `SIGSTOP` a follower for 3 s, then `SIGCONT`. Then the same on the leader | A paused follower resumes not Fresh until it hears a leader. A paused leader resumes, finds it has no majority acknowledgements, steps down and does not serve as Fresh. No answer claims Fresh with data older than the slack of INV-6 | R6 |
+| SC-13 | A failing and a slow disk | (a) After 5 more writes, every write of a follower fails (`fail_after`). (b) Every flush of a follower takes 250 ms longer (`slow`) | (a) The node stops, says why in its status view, and its data goes Stale and then Expired (SERVFAIL, EDE 24). The others go on. (b) Replication of that node slows and queries are not affected: a slow disk slows replication, never queries [AR 2.2] | R3.12, R7 |
 | SC-12 | Overload of one node | Flood one node with queries (DNS-35) and with administrative requests | That node refuses explicitly and keeps its bounded queues. Replication and the other nodes are not affected. It recovers when the flood ends | R3.12 |
 
-Scenarios SC-01 to 06, 08, 10, 11 and a simplified SC-07 run at level 2. All scenarios run at level 3, except SC-07 points that need the storage wrapper and SC-11 on a Ray actor, which depend on [AR Q24].
+All scenarios run at level 2 and at level 3, with three exceptions: the points `after_commit` and `after_apply` of SC-07 exist only in the simulator, and SC-12 and SC-13b (a flood, a slow disk) need sockets and real time and run only on Ray. SC-11 on a Ray actor is a cooperative pause: the loop and the answers of the node stop and frames wait in its inbox, because a real `SIGSTOP` of a worker would make Ray think it died (this settles [AR Q24]). SC-07 on Ray ends the process at the point, as `kill -9`, and the bytes it had written stay in the page cache: it tests a node that dies there, and the simulator is where the unflushed bytes are lost. The files are in `docs/testing/scenarios/`, with the README that fixes their fields.
 
 ### 5.3 Security cases
 
@@ -174,7 +175,7 @@ Checked by the runner over the recorded history of every run, at both levels.
 | INV-5 | Every response matches the table of DS-02 section 6 for the regime the node reported at that moment | R6.1 |
 | INV-6 | A node that is Fresh answers with a serial at least as new as the newest serial committed more than 500 ms earlier. A node that is Stale answers with one at least as new as that committed more than W + 500 ms earlier | DS-02 4.3, 4.4 |
 | INV-7 | At most one leader per term, and every leader holds every entry committed in earlier terms | ADR 8.1 |
-| INV-8 | The serial of a zone on one node never decreases | DS-03 3 |
+| INV-8 | The serial of a zone on one node never decreases while the node runs. After a restart it may go back, by no more than the lag of its commit hint: it may not return anything older than what was committed more than τ plus a slack before the last answer it gave | DS-03 3, 6.3 |
 
 At level 2 the invariants INV-1 to 8 are evaluated on the simulator's own state, as in the spike. At level 3 they are evaluated only from observations: the history of client operations with timestamps, the SOA serial and flags of every DNS answer, the status views sampled every 100 ms, and the event logs of the nodes. The serial of the SOA is the zone version modulo 2³², so a client can read the version of any node with a normal DNS query [DS-03 3].
 
@@ -185,7 +186,7 @@ The injector is a driver that executes the `faults` of a scenario, plus wrappers
 | Part | Design |
 |------|--------|
 | Scenario clock | Simulated at level 2. At level 3 the driver uses its monotonic clock and sleeps until each `at` time |
-| Commands | `partition`, `isolate`, `heal`, `loss`, `delay`, `duplicate` (transport wrapper). `slow`, `fail_after`, `crash_at` (file store wrapper). `drift`, `pause` (clock wrapper). `kill`, `restart`, `stop`, `cont` (process control by A3). `corrupt` (file edits on a stopped node's directory). `flood` (a client load) |
+| Commands | `partition`, `isolate`, `heal`, `loss`, `delay`, `duplicate` (transport wrapper; a partition is a `block` on every node). `slow`, `fail_after`, `crash_at` (file store wrapper). `drift`, `pause`, `resume` (clock wrapper). `kill`, `restart` (process control by A3; `stop` and `cont` are the cooperative `pause` and `resume`). `corrupt` (one record of a running node, without a new version) and `damage_disk` (file edits on a stopped node's directory). `reply_loss` (the answer to the administrator is lost). `flood` (a client load) |
 | Delivery to a node | At level 3 the wrappers are set by `fault(command)` calls to the actor. They are applied at the next tick of the loop, so a command has an effect within 10 ms |
 | Determinism | Level 2: the seed fixes the whole run. Level 3: the random choices of the wrappers (which message is dropped) use a seed written in the scenario, but thread timing is not fixed, so only the order of faults is reproducible |
 | Record | Every executed command is written to `faults.jsonl` with its real time and the node |
@@ -252,11 +253,12 @@ Each experiment writes a `result.json` and a short section in `docs/testing/resu
 
 | Order | Piece | Needs |
 |-------|-------|-------|
-| 1 | The scenario runner on the simulator, the history recorder and INV-1 to 4, 7 | The spike (done). A `node` that applies operations (AR section 9, item 3) |
-| 2 | Golden vectors and the byte-level client | The codec (done) |
-| 3 | The `dig` harness and DNS-01 to 35 | The resolver and the frontend (WP1.3, 1.4) |
-| 4 | The Ray driver, the wrappers and level-3 scenarios | A2, A3 (layer L3) |
-| 5 | SEC cases and the experiments | A4, A6 (layer L5) |
+| 1 | The scenario runner on the simulator, the history recorder and INV-1 to 4, 7 | Done, with INV-1 to 8 |
+| 2 | Golden vectors and the byte-level client | Done |
+| 3 | The `dig` harness and DNS-01 to 35 | Done |
+| 4 | The Ray driver, the wrappers and level-3 scenarios | Done: 29 scenario files, the random faults of SC-90, the run directory |
+| 5 | The experiments | EXP-1 to EXP-7 are done and their numbers are in `docs/testing/results.md` |
+| 6 | SEC cases | Open: the signed requests are merged; the black-box cases against a running node are not (layer L5) |
 
 Level 2 can start as soon as the `node` exists, and it does not wait for the frontend.
 
@@ -266,7 +268,7 @@ Level 2 can start as soon as the `node` exists, and it does not wait for the fro
 |----|----------|-----|
 | Q28 | The thresholds of section 8.2 are proposals. They are to be set from the first measured runs | Team |
 | Q29 | Whether the differential test against BIND (4.3) is worth the setup. It needs Docker on both members' machines | Team |
-| Q30 | How a scenario observes `stale` in an answer (a status sample at the same time, or a field in the answer). The wire has no standard mark for Stale [DS-02 section 6] | AR-01, this plan |
+| Q30 | ~~How a scenario observes `stale` in an answer.~~ Settled: the node answers a test query through `observe` and says which regime it was in, so the regime of an answer is exact; the wire still has no mark for Stale [DS-02 section 6] | AR-01, this plan |
 | Q31 | Whether the status view and the metrics are reachable also over a DNS CH-class query, which would let `dig` read them. It is optional [DS-02 Q15] | Team |
 | Q32 | The format of the metrics endpoint or file. The architecture has a sink but no endpoint | AR-01 |
 | Q33 | A scale target for EXP-7 and EXP-6. The catalog gives none | Team |

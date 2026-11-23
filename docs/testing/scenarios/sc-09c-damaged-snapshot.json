@@ -1,0 +1,68 @@
+{
+  "name": "SC-09c the newest snapshot is damaged and the node starts from the older one and the log",
+  "nodes": 3,
+  "seed": 42,
+  "params": {
+    "stale_window_ms": 5000,
+    "snapshot_every": 10,
+    "log_keep": 12,
+    "segment_size": 300
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 5,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 9000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 9500,
+      "do": "damage_disk",
+      "node": "$follower",
+      "how": "damage_snapshot"
+    },
+    {
+      "at": 10000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 20000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 30
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        4000,
+        19000
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "converged",
+      "within_ms": 6000,
+      "after": "restart"
+    }
+  ]
+}

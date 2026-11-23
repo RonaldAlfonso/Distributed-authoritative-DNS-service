@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from p18.core import raft, scenario_ops
 from p18.core.names import parse_name
-from p18.core.scenario import Scenario
+from p18.core.scenario import DYNAMIC_NODES, Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
 
 from .jsonl_sink import JsonlSink
@@ -40,9 +40,12 @@ class _Run:
 
     def __init__(self, scenario: Scenario, record_events: bool = False) -> None:
         self.sc = scenario
-        params = {k: v for k, v in scenario.params.items()}
+        from p18.core.scenario import NODE_PARAMS
+
+        params = {k: v for k, v in scenario.params.items() if k not in NODE_PARAMS}
+        node_params = {k: v for k, v in scenario.params.items() if k in NODE_PARAMS}
         self.config = raft.Config(**params) if params else raft.Config()
-        self.sim = NodeSim(scenario.nodes, scenario.seed, self.config, admin_timeout_ms=2000,
+        self.sim = NodeSim(scenario.nodes, scenario.seed, self.config, admin_timeout_ms=2000, **node_params,
                            sink_factory=(lambda node_id, clock: JsonlSink(None, clock)) if record_events else None)
         self.t0 = 0.0
         self.aliases: dict = {}
@@ -54,6 +57,7 @@ class _Run:
         self.write_counter = 0
         self.pending_writes: dict = {}
         self.next_target = 0
+        self.last_killed = None
         self.load_zone = None
 
     # --- time and names ----------------------------------------------------------------------
@@ -63,6 +67,14 @@ class _Run:
 
     def node(self, ref: str) -> str:
         return self.aliases.get(ref, ref)
+
+    def resolve(self, action: dict):
+        """The action with a name that is known only now (``$now_leader``, ``$last_killed``) put in its place, or None if there is nobody for it."""
+        ref = action.get("node")
+        if ref not in DYNAMIC_NODES:
+            return action
+        who = self.sim.leader() if ref == "$now_leader" else self.last_killed
+        return None if who is None else {**action, "node": who}
 
     def at(self, when_ms: float, fn) -> None:
         self.sim.at(max(0.0, self.t0 + when_ms - self.sim.t), fn)
@@ -115,7 +127,14 @@ class _Run:
 
     def execute(self, action: dict) -> None:
         sim, command = self.sim, action["do"]
+        resolved = self.resolve(action)
+        if resolved is None:  # there is no leader (or nobody was killed) at this moment: the fault does not happen, and the log says so
+            self.faults_log.append({"t": self.now(), "do": command, "skipped": "no node for %s" % action["node"], **{k: v for k, v in action.items() if k not in ("at", "do")}})
+            return
+        action = resolved
         self.faults_log.append({"t": self.now(), "do": command, **{k: v for k, v in action.items() if k not in ("at", "do")}})
+        if command == "kill":
+            self.last_killed = self.node(action["node"])
         if command == "create_zone":
             self.create_zone(action)
         elif command == "write":
@@ -131,6 +150,14 @@ class _Run:
             sim.loss = action["rate"]
         elif command == "duplicate":
             sim.dup = action["rate"]
+        elif command == "crash_at":
+            if sim.is_up(self.node(action["node"])):
+                sim.crash_at(self.node(action["node"]), action["point"], action.get("nth", 1))
+        elif command == "fail_after":
+            if sim.is_up(self.node(action["node"])):
+                sim.fail_after(self.node(action["node"]), action["writes"])
+        elif command == "damage_disk":
+            sim.damage_disk(self.node(action["node"]), action["how"])
         elif command == "reply_loss":
             sim.reply_loss[self.node(action["node"])] = action["rate"]
         elif command == "delay":
@@ -183,6 +210,8 @@ class _Run:
             counter = {"k": 0}
 
             def writer():
+                if "until_ms" in load and self.now() >= load["until_ms"]:
+                    return  # the writes stop here; the queries go on
                 counter["k"] += 1
                 op, op_id = scenario_ops.load_request(load, zone, counter["k"])
                 self.pending_writes[op_id] = {"op": op, "tries": 0, "last": None}
@@ -248,6 +277,18 @@ def _simulator_findings(sim) -> dict:
     return found
 
 
+def _counters(sim) -> dict:
+    """The counters of each node that is running, summed over their labels: ``frame_sent`` counts every type of frame together."""
+    out = {}
+    for node, core in sim.nodes.items():
+        if core is not None:
+            totals: dict = {}
+            for (name, _), value in core.counters.items():
+                totals[name] = totals.get(name, 0) + value
+            out[node] = totals
+    return out
+
+
 def _history(run: "_Run") -> History:
     writes: dict = {}
     for attempt in run.attempts:
@@ -259,7 +300,7 @@ def _history(run: "_Run") -> History:
     for replies in writes.values():
         replies.sort(key=lambda r: r[0])
     return History(run.sc.name, run.sc.end, run.config.stale_window_ms, run.load_zone.to_text() if run.load_zone else "", tuple(run.sim.ids), dict(run.aliases),
-                   run.queries, run.samples, writes, run.faults_log, run.sc.expect)
+                   run.queries, run.samples, writes, run.faults_log, run.sc.expect, start_errors=list(run.sim.start_errors), stops=list(run.sim.stops), counters=_counters(run.sim), hint_every_ms=run.sc.params.get("hint_every_ms", 1000))
 
 
 def run_scenario(scenario: Scenario, run_dir: str | None = None) -> Report:

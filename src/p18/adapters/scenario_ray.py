@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
 import tempfile
 import threading
@@ -28,11 +29,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from p18.core import raft, scenario_ops
-from p18.core.scenario import Scenario
+from p18.core.scenario import DYNAMIC_NODES, Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
 
 from . import flood
+from .filefaults import damage
 from .observe import question_wire, read_answer
+from .storage_fs import FsFileStore
 
 SAMPLE_MS = 100
 STATUS_TIMEOUT_S = 0.4
@@ -58,11 +61,15 @@ class _RayRun:
         self.queries: list = []
         self.writes: dict = {}
         self.probes: list = []
+        self.start_errors: list = []
+        self.stops: list = []
+        self.refused: set = set()  # nodes that started and refused to: their status says why
         self.faults_log: list = []
         self.down: set = set()
         self.paused: set = set()
         self.last_role: dict = {}
         self.leader_hint: str | None = None
+        self.last_killed: str | None = None
         self.net = {"blocks": {}, "loss": 0.0, "duplicate": 0.0, "delay": None, "drift": {}}  # what a restarted node must be told again
         self.write_counter = 0
         self.reply_loss: dict = {}  # node -> share of its answers to the administrator that are dropped here, as if lost on the way
@@ -76,6 +83,14 @@ class _RayRun:
 
     def node(self, ref: str) -> str:
         return self.aliases.get(ref, ref)
+
+    def resolve(self, action: dict):
+        """The action with a name that is known only now (``$now_leader``, ``$last_killed``) put in its place, or None if there is nobody for it."""
+        ref = action.get("node")
+        if ref not in DYNAMIC_NODES:
+            return action
+        who = self.leader_hint if ref == "$now_leader" else self.last_killed
+        return None if who is None else {**action, "node": who}
 
     def sleep_until(self, when_ms: float) -> bool:
         """Wait until ``when_ms`` after time 0. False if the run was stopped first."""
@@ -139,6 +154,11 @@ class _RayRun:
                     row["nodes"][node] = {"regime": "down", "role": self.last_role.get(node) if node in self.paused else None}
                     if node in self.paused:
                         row["nodes"][node]["paused"] = True
+                    continue
+                if status.get("stopped"):  # the node is alive and its loop is not: a refused start, or a stop it chose (a failed write)
+                    row["nodes"][node] = {"regime": status["regime"], "role": None, "stopped": status["stopped"]}
+                    if node not in self.refused and not any(e["node"] == node for e in self.stops):
+                        self.stops.append({"t": started, "node": node, "reason": status["stopped"]})
                     continue
                 self.last_role[node] = status["role"]
                 row["nodes"][node] = {
@@ -213,7 +233,7 @@ class _RayRun:
         load = self.sc.load
         interval = 1000.0 / load["writes_per_s"]
         k = 0
-        while self.sleep_until((k + 1) * interval):
+        while (k + 1) * interval <= load.get("until_ms", float("inf")) and self.sleep_until((k + 1) * interval):
             k += 1
             op, op_id = scenario_ops.load_request(load, self.zone, k)
             self.pool.submit(self.retrying, op, op_id)
@@ -228,6 +248,12 @@ class _RayRun:
 
     def execute(self, action: dict) -> None:
         command = action["do"]
+        resolved = self.resolve(action)
+        if resolved is None:  # nobody leads (or was killed) at this moment: the fault does not happen, and the log says so
+            with self.lock:
+                self.faults_log.append({"t": self.rel(), "do": command, "skipped": "no node for %s" % action["node"], **{k: v for k, v in action.items() if k not in ("at", "do")}})
+            return
+        action = resolved
         entry = {"t": self.rel(), "do": command, **{k: v for k, v in action.items() if k not in ("at", "do")}}
         with self.lock:
             self.faults_log.append(entry)
@@ -293,15 +319,56 @@ class _RayRun:
 
     def do_kill(self, action: dict) -> None:
         node = self.node(action["node"])
+        self.last_killed = node
         self.down.add(node)
         self.paused.discard(node)
         self.cluster.stop_node(node)
 
+    def do_crash_at(self, action: dict) -> None:
+        answer = self.cluster.fault(self.node(action["node"]), {"do": "crash_at", "point": action["point"], "nth": action.get("nth", 1)})
+        if not answer.get("ok"):
+            raise RuntimeError(answer.get("error"))
+
+    def do_fail_after(self, action: dict) -> None:
+        answer = self.cluster.fault(self.node(action["node"]), {"do": "fail_after", "writes": action["writes"]})
+        if not answer.get("ok"):
+            raise RuntimeError(answer.get("error"))
+
+    def do_slow(self, action: dict) -> None:
+        answer = self.cluster.fault(self.node(action["node"]), {"do": "slow", "ms": action["ms"]})
+        if not answer.get("ok"):
+            raise RuntimeError(answer.get("error"))
+
+    def do_damage_disk(self, action: dict) -> None:
+        node = self.node(action["node"])
+        running = self.cluster.status(node)
+        if running is not None and not running.get("stopped"):
+            raise RuntimeError("the files of %s are not damaged while it runs: stop it first" % node)
+        damage(FsFileStore(os.path.join(self.cluster.data_dir, node)), action["how"])
+
     def do_restart(self, action: dict) -> None:
         node = self.node(action["node"])
         if node not in self.down:
+            if self.cluster.status(node) is not None:
+                return  # it is running
+            self.down.add(node)  # it ended by itself (a crash point) and nobody told the driver
+        try:
+            self.cluster.start_node(node)
+            started = self.cluster.status(node)
+            if started is not None and started.get("stopped"):  # the node came up and refused to start on its files; its status says why
+                found = re.search(r"(damaged_\w+|unknown_format|wrong_node)", started["stopped"])
+                with self.lock:
+                    self.refused.add(node)
+                    self.start_errors.append({"t": self.rel(), "node": node, "code": found.group(1) if found else "refused", "detail": started["stopped"][:200]})
+                return
+        except Exception as failure:  # the node refused to start on its files: its constructor raised RecoveryError
+            text = str(failure)
+            found = re.search(r"(damaged_\w+|unknown_format|wrong_node)", text)
+            if found is None:
+                raise
+            with self.lock:
+                self.start_errors.append({"t": self.rel(), "node": node, "code": found.group(1), "detail": text.strip().splitlines()[-1][:200]})
             return
-        self.cluster.start_node(node)
         for command in self.replay(node):  # the new process knows no faults: tell it the ones that still hold
             self.cluster.fault(node, command)
         self.down.discard(node)
@@ -376,13 +443,46 @@ class _RayRun:
             raise RuntimeError(answer.get("error"))
 
 
-def _history(run: _RayRun) -> History:
+def _runtime_stats(run: _RayRun) -> dict:
+    """The runtime stats of each node that is up at the end: queues (now and the most that waited), the time of the fsyncs, frames dropped."""
+    out = {}
+    for node in run.ids:
+        if node in run.down:
+            continue
+        try:
+            stats = run.cluster.stats(node)
+        except Exception:
+            continue
+        keep = ("queues", "disk", "inbox_high_water", "inbox_dropped", "outbound_dropped", "send_errors", "admin_rate_limited", "recovered_entries")
+        out[node] = {k: stats[k] for k in keep if k in stats} | ({"dns": {k: v for k, v in stats["dns"].items() if k != "rcodes"}} if "dns" in stats else {})
+    return out
+
+
+def _counters(run: _RayRun) -> dict:
+    """The counters of each node that is up at the end, summed over their labels (the name before the first comma of the key)."""
+    out = {}
+    for node in run.ids:
+        if node in run.down:
+            continue
+        try:
+            stats = run.cluster.stats(node)
+        except Exception:
+            continue
+        totals: dict = {}
+        for key, value in stats.get("node", {}).items():
+            name = key.split(",", 1)[0]
+            totals[name] = totals.get(name, 0) + value
+        out[node] = totals
+    return out
+
+
+def _history(run: _RayRun, counters: dict | None = None) -> History:
     params = run.sc.params
     window = params.get("stale_window_ms", raft.Config().stale_window_ms)
     heartbeat = params.get("heartbeat_ms", raft.Config().heartbeat_ms)
     writes = {op_id: sorted(replies, key=lambda r: r[0]) for op_id, replies in run.writes.items()}
     return History(run.sc.name, run.sc.end, window, run.zone, tuple(run.ids), dict(run.aliases), sorted(run.queries, key=lambda q: q["t"]), run.samples, writes,
-            sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, sorted(run.probes, key=lambda p: p["t"]), tolerance_ms=heartbeat + SAMPLE_MS)
+            sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, start_errors=list(run.start_errors), stops=list(run.stops), counters=counters or {}, hint_every_ms=run.sc.params.get("hint_every_ms", 1000), runtime=_runtime_stats(run), probes=sorted(run.probes, key=lambda p: p["t"]), tolerance_ms=heartbeat + SAMPLE_MS)
 
 
 def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
@@ -397,7 +497,11 @@ def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
     data_dir = tempfile.mkdtemp(prefix="p18-scenario-")
     if run_dir is not None:
         os.makedirs(run_dir, exist_ok=True)
-    cluster = RayCluster(scenario.nodes, cluster="scn", raft_config=raft.Config(**scenario.params), data_dir=data_dir, faults=True, fault_seed=scenario.seed,
+    from p18.core.scenario import NODE_PARAMS
+
+    raft_params = {k: v for k, v in scenario.params.items() if k not in NODE_PARAMS}
+    node_params = {k: v for k, v in scenario.params.items() if k in NODE_PARAMS}
+    cluster = RayCluster(scenario.nodes, cluster="scn", raft_config=raft.Config(**raft_params), node_options=node_params, data_dir=data_dir, faults=True, fault_seed=scenario.seed,
                          events_dir=run_dir, admin=any(a["do"] == "flood" and a["kind"] == "admin" for a in scenario.faults))
     try:
         cluster.start()
@@ -406,7 +510,7 @@ def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
         if problem:
             report.results.append(CheckResult("start", False, problem))
             return report
-        history = report.history = _history(run)
+        history = report.history = _history(run, _counters(run))
         judge(history, report)
         errors = [f for f in run.faults_log if "error" in f]
         for f in errors:

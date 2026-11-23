@@ -8,13 +8,16 @@ Times are milliseconds from the moment the group is stable (a leader exists and 
 
 Node names are ``n0`` to ``n8``, or a name that means "whoever it is at time 0": ``$leader``, and ``$follower``,
 ``$follower2``, ``$follower3`` and so on for the nodes that are not the leader, in the order of their names. That lets one
-scenario say "kill the leader" without depending on which node a seed elects.
+scenario say "kill the leader" without depending on which node a seed elects. Two names are resolved when the action runs: ``$now_leader``
+(whoever leads then) and ``$last_killed`` (the node the last ``kill`` stopped), so that one scenario can kill the leader again and again.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-RAFT_PARAMS = ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch")
+RAFT_PARAMS = ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch", "snapshot_chunk")
+NODE_PARAMS = ("snapshot_every", "log_keep", "hint_every_ms", "segment_size")  # of the node and its files, not of the log: DS-03 6.3, 6.4
+PARAMS = RAFT_PARAMS + NODE_PARAMS
 REGIMES = ("fresh", "stale", "expired", "starting", "down")
 INVARIANTS = tuple("INV-%d" % i for i in range(1, 9))
 MAX_NODES = 9
@@ -37,9 +40,17 @@ COMMANDS = {
     "resume": ({"node"}, set()),
     "drift": ({"node", "rate"}, set()),
     "corrupt": ({"node", "zone", "name", "value"}, set()),
+    "crash_at": ({"node", "point"}, {"nth"}),  # the power goes off the nth time the node reaches a point of what it writes (SC-07)
+    "fail_after": ({"node", "writes"}, set()),  # after that many writes every write of the node fails: the node stops and says why
+    "slow": ({"node", "ms"}, set()),  # a slow disk: level 3 only, the simulator has no real time to spend
+    "damage_disk": ({"node", "how"}, set()),  # damage the files of a node that is stopped (SC-09)
     "flood": ({"node", "kind", "rate", "duration_ms"}, {"probe_after_ms"}),  # level 3 only: a load generator in another process, aimed at one node
 }
 FLOOD_KINDS = ("dns", "admin")
+FILE_POINTS = ("before_log_flush", "after_log_flush", "before_hardstate", "after_hardstate", "before_snapshot", "after_snapshot")
+SIM_POINTS = ("after_commit", "after_apply")  # not file writes: they exist only in the node simulator
+CRASH_POINTS = FILE_POINTS + SIM_POINTS
+DAMAGES = ("cut_last_record", "flip_byte", "delete_hardstate", "damage_snapshot", "damage_all_snapshots")
 LEVELS = (2, 3)
 SETUP_COMMANDS = ("create_zone", "write")
 
@@ -56,9 +67,13 @@ CHECKS = {
     "replies": ({"from", "to", "only"}, {"min"}),  # every reply to a request in the window has one of these statuses
     "accepted_at_least": ({"count"}, set()),
     "probes": ({"node", "kind", "from", "to"}, {"answered_at_least", "ok_at_least"}),  # level 3: what a client of the flooded node got meanwhile
+    "counter": ({"node", "name"}, {"at_least", "at_most"}),  # a counter of the node at the end of the run: snapshots taken or installed, for instance
+    "propagation": ({"p99_ms"}, set()),  # from Accepted to visible on every node (SOA polled by the load): p99 at most this
+    "stopped": ({"node"}, {"reason"}),  # the node stopped itself while it ran, with a reason that contains this text
+    "refused_to_start": ({"node", "code"}, set()),  # the node did not start on its damaged files, with this reason (SC-09)
     "flood": ({"node", "kind", "refused_at_least"}, set()),  # level 3: the node itself refused that many requests of the flood
 }
-LOAD_FIELDS = ({"writes_per_s", "queries_per_s", "names"}, {"zone", "pairs", "node", "watch", "soa_only"})
+LOAD_FIELDS = ({"writes_per_s", "queries_per_s", "names"}, {"zone", "pairs", "node", "watch", "soa_only", "until_ms"})
 
 
 @dataclass(frozen=True)
@@ -83,8 +98,11 @@ def _rate(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1
 
 
+DYNAMIC_NODES = ("$now_leader", "$last_killed")  # resolved when the action runs: whoever leads then, and the node a ``kill`` stopped last
+
+
 def _node(value, nodes: int) -> bool:
-    if value == "$leader":
+    if value == "$leader" or value in DYNAMIC_NODES:
         return True
     if isinstance(value, str) and value.startswith("$follower"):
         rest = value[len("$follower"):]
@@ -127,6 +145,17 @@ def _action(obj, nodes: int, where: str, allowed=None):
     for key in ("zone", "name", "value"):
         if key in obj and not isinstance(obj[key], str):
             return "%s: %s is a string" % (where, key)
+    if command == "crash_at":
+        if obj["point"] not in CRASH_POINTS:
+            return "%s: point is one of %s" % (where, ", ".join(CRASH_POINTS))
+        if "nth" in obj and not _int(obj["nth"], 1, 1000):
+            return "%s: nth is a positive number" % where
+    if command == "fail_after" and not _int(obj["writes"], 0, 1_000_000):
+        return "%s: writes is a number of writes from 0" % where
+    if command == "slow" and not _int(obj["ms"], 0, 10_000):
+        return "%s: ms is from 0 to 10000" % where
+    if command == "damage_disk" and obj["how"] not in DAMAGES:
+        return "%s: how is one of %s" % (where, ", ".join(DAMAGES))
     if command == "flood":
         if obj["kind"] not in FLOOD_KINDS:
             return "%s: kind is %s" % (where, " or ".join(FLOOD_KINDS))
@@ -216,6 +245,17 @@ def _check(obj, nodes: int, end: int, where: str):
             return "%s: give answered_at_least or ok_at_least" % where
         if not all(isinstance(obj[k], (int, float)) and not isinstance(obj[k], bool) and 0 <= obj[k] <= 1 for k in shares):
             return "%s: a share is a number from 0 to 1" % where
+    if kind == "propagation" and not _int(obj["p99_ms"], 1):
+        return "%s: p99_ms is a time in milliseconds" % where
+    if kind == "stopped" and "reason" in obj and not (isinstance(obj["reason"], str) and obj["reason"]):
+        return "%s: reason is a text that the reason of the stop contains" % where
+    if kind == "counter":
+        if not (isinstance(obj["name"], str) and obj["name"]):
+            return "%s: name is the name of a counter" % where
+        if not ("at_least" in obj or "at_most" in obj) or not all(_int(obj[k], 0) for k in ("at_least", "at_most") if k in obj):
+            return "%s: give at_least or at_most, as counts" % where
+    if kind == "refused_to_start" and not (isinstance(obj["code"], str) and obj["code"]):
+        return "%s: code is the reason the store gives, such as damaged_log" % where
     if kind == "flood" and not _int(obj["refused_at_least"], 0):
         return "%s: refused_at_least is a count" % where
     return None
@@ -242,8 +282,8 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
     if not _int(obj["end"], 1):
         return None, "end is a time in milliseconds"
     params = obj.get("params", {})
-    if not isinstance(params, dict) or any(k not in RAFT_PARAMS or not _int(v, 1) for k, v in params.items()):
-        return None, "params holds only %s, as positive integers" % ", ".join(RAFT_PARAMS)
+    if not isinstance(params, dict) or any(k not in PARAMS or not _int(v, 1) for k, v in params.items()):
+        return None, "params holds only %s, as positive integers" % ", ".join(PARAMS)
     levels = obj.get("levels", list(LEVELS))
     if not (isinstance(levels, list) and levels and len(set(levels)) == len(levels) and all(isinstance(x, int) and not isinstance(x, bool) and x in LEVELS for x in levels)):
         return None, "levels is a list of 2 and 3, each at most once"
@@ -263,6 +303,10 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
             return None, error
         if action["at"] > obj["end"]:
             return None, "faults[%d]: at is after the end of the scenario" % i
+        if action["do"] == "slow" and 2 in levels:
+            return None, "faults[%d]: a slow disk takes real time and runs only on Ray: set levels to [3]" % i
+        if action["do"] == "crash_at" and action["point"] in SIM_POINTS and 3 in levels:
+            return None, "faults[%d]: %s is a point of the node simulator only: set levels to [2]" % (i, action["point"])
         if action["do"] == "flood":
             if 2 in levels:
                 return None, "faults[%d]: a flood runs only on Ray: set levels to [3]" % i
@@ -285,6 +329,8 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
             return None, "load: watch is a list of names that are only asked about"
         if "soa_only" in load and not isinstance(load["soa_only"], bool):
             return None, "load: soa_only is a boolean"
+        if "until_ms" in load and not _int(load["until_ms"], 1):
+            return None, "load: until_ms is the time at which the writes stop"
     expect = obj["expect"]
     if not isinstance(expect, list) or not expect:
         return None, "expect is a non-empty list of checks"

@@ -56,7 +56,12 @@ class History:
     writes: dict = field(default_factory=dict)
     faults: list = field(default_factory=list)
     expect: tuple = ()
+    start_errors: list = field(default_factory=list)  # {"t", "node", "code", "detail"}: a node that refused to start on its files
+    stops: list = field(default_factory=list)  # {"t", "node", "reason"}: a node that stopped itself while it ran (a failed write, a broken invariant)
+    runtime: dict = field(default_factory=dict)  # level 3: node -> the stats of its runtime at the end (queues, disk, counters), for the metrics of the run
+    counters: dict = field(default_factory=dict)  # node -> {counter name: total at the end of the run}
     probes: list = field(default_factory=list)  # level 3, during a flood: {"t", "node", "kind", "result"}; result is ok, refused, error or timeout
+    hint_every_ms: int = 1000  # tau (DS-03 6.3): how far behind the commit hint of a node can be when it stops
     tolerance_ms: float = 0  # at level 3 the clocks and the sampling are not exact: one heartbeat plus the sampling period (test-plan 5.1)
 
     def node(self, ref: str) -> str:
@@ -284,14 +289,31 @@ def _inv7_leaders(h: History, add) -> None:
                 committed = max(committed, n["commit"])
 
 
+HINT_SLACK_MS = 500
+
+
 def _inv8_serial_monotonic(h: History, add) -> None:
+    """The serial of a zone on one node never goes down while the node runs. After a restart it may go back a little: the node replays its log
+    up to the commit of its hint, which is written at most every tau (DS-03 6.3), so what it serves again is at most tau older than what it had
+    served. It may not go back to anything older than what was committed more than tau plus a slack before the last answer it gave."""
+    restarts: dict = {}
+    for f in h.faults:
+        if f["do"] == "restart" and not f.get("skipped"):
+            restarts.setdefault(h.node(f["node"]), []).append(f["t"])
+    known = _Committed(h)
     last: dict = {}
     for q in sorted(h.queries, key=lambda q: q["t"]):
         if q["serial"] is None:
             continue
         before = last.get(q["node"])
         if before is not None and q["serial"] < before[0]:
-            add("INV-8", "t=%.0f %s answered serial %d after %d at t=%.0f" % (q["t"], q["node"], q["serial"], before[0], before[1]))
+            restarted = any(before[1] < r <= q["t"] for r in restarts.get(q["node"], ()))
+            floor = known.version_after(h.zone, known.index_at(before[1] - h.hint_every_ms - HINT_SLACK_MS)) if restarted else None
+            if not restarted:
+                add("INV-8", "t=%.0f %s answered serial %d after %d at t=%.0f" % (q["t"], q["node"], q["serial"], before[0], before[1]))
+            elif floor is not None and q["serial"] < floor % SERIAL_MOD:
+                add("INV-8", "t=%.0f %s answered serial %d after a restart, but %d had been committed more than %d ms before it served %d at t=%.0f"
+                    % (q["t"], q["node"], q["serial"], floor, h.hint_every_ms + HINT_SLACK_MS, before[0], before[1]))
         last[q["node"]] = (q["serial"], q["t"])
 
 
@@ -394,7 +416,9 @@ def _check_converged(h, check, found):
         if not start <= row["t"] <= start + check["within_ms"] + h.tolerance_ms:
             continue
         nodes = row["nodes"].values()
-        if all(n["regime"] == "fresh" for n in nodes) and len({n["digests"] for n in nodes}) == 1 and len(row["leaders"]) == 1:
+        # whole: one leader, every node Fresh, the same zones, and the same log (a node that was cut off with entries nobody committed has lost them)
+        same_log = len({(n.get("applied"), n.get("last_index")) for n in nodes}) == 1
+        if all(n["regime"] == "fresh" for n in nodes) and len({n["digests"] for n in nodes}) == 1 and len(row["leaders"]) == 1 and same_log:
             return True, "after %.0f ms" % (row["t"] - start)
     return False, "the group was not whole within %d ms of t=%.0f" % (check["within_ms"], start)
 
@@ -458,6 +482,57 @@ def _check_probes(h, check, found):
     return True, detail
 
 
+def _check_propagation(h, check, found):
+    from .scenario_metrics import percentiles, visible_delays
+
+    delays = visible_delays(h)
+    seen = [d["delay_ms"] for d in delays if d["delay_ms"] is not None]
+    never = sum(1 for d in delays if d["delay_ms"] is None)
+    if not seen:
+        return False, "no change was seen by any node"
+    p = percentiles(seen)
+    detail = "%d changes on every node: p50 %.0f ms, p99 %.0f ms, max %.0f ms, %d never seen" % (len(seen), p[50], p[99], p[100], never)
+    if never:
+        return False, detail
+    if "p99_ms" in check and p[99] > check["p99_ms"] + h.tolerance_ms:
+        return False, detail + ", expected p99 at most %d ms" % check["p99_ms"]
+    return True, detail
+
+
+def _check_stopped(h, check, found):
+    node = h.node(check["node"])
+    found_stops = [e for e in h.stops if e["node"] == node]
+    if not found_stops:
+        return False, "%s did not stop" % node
+    wanted = check.get("reason")
+    if wanted and not all(wanted in e["reason"] for e in found_stops):
+        return False, "%s stopped with %r, expected a reason with %r" % (node, found_stops[0]["reason"], wanted)
+    return True, found_stops[0]["reason"]
+
+
+def _check_counter(h, check, found):
+    node = h.node(check["node"])
+    if node not in h.counters:
+        return False, "no counters of %s were kept" % node
+    value = h.counters[node].get(check["name"], 0)
+    if "at_least" in check and value < check["at_least"]:
+        return False, "%s counted %d %s, expected at least %d" % (node, value, check["name"], check["at_least"])
+    if "at_most" in check and value > check["at_most"]:
+        return False, "%s counted %d %s, expected at most %d" % (node, value, check["name"], check["at_most"])
+    return True, "%d %s" % (value, check["name"])
+
+
+def _check_refused_to_start(h, check, found):
+    node = h.node(check["node"])
+    errors = [e for e in h.start_errors if e["node"] == node]
+    if not errors:
+        return False, "%s did not refuse to start" % node
+    wrong = [e["code"] for e in errors if e["code"] != check["code"]]
+    if wrong:
+        return False, "%s refused to start with %s, expected %s" % (node, wrong[0], check["code"])
+    return True, "%s: %s" % (errors[0]["code"], errors[0]["detail"])
+
+
 def _check_flood(h, check, found):
     node, kind = h.node(check["node"]), check["kind"]
     floods = [f for f in h.faults if f["do"] == "flood" and h.node(f["node"]) == node and f["kind"] == kind]
@@ -468,6 +543,10 @@ def _check_flood(h, check, found):
 
 
 _CHECKS = {
+    "propagation": _check_propagation,
+    "stopped": _check_stopped,
+    "counter": _check_counter,
+    "refused_to_start": _check_refused_to_start,
     "term_unchanged": _check_term_unchanged,
     "replies": _check_replies,
     "probes": _check_probes,
