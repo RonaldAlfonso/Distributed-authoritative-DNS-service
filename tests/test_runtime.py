@@ -138,6 +138,34 @@ class ReplicationTest(ClusterCase):
         self.assertTrue(wait_for(lambda: c.fresh([i for i in c.ids if i != victim])))
 
 
+class StatsTest(ClusterCase):
+    def test_the_stats_give_the_queues_and_the_time_of_the_fsyncs(self):
+        from p18.adapters.filefaults import MeteredFileStore
+        from p18.adapters.runtime import NodeRuntime as Runtime
+
+        c = self.cluster
+        leader = c.leader()
+        c.runtimes[leader].admin(create(), "zone-stats")
+        stats = c.runtimes[leader].stats()
+        queues = stats["queues"]
+        self.assertEqual((queues["inbox_bound"], queues["admin_bound"]), (1024, 256))
+        self.assertLessEqual(queues["inbox_now"], queues["inbox_bound"])
+        self.assertEqual(sorted(queues["outbound_now"]), sorted(i for i in c.ids if i != leader))
+        self.assertGreaterEqual(stats["inbox_high_water"], 1)
+        self.assertIn("queue_now", stats["dns"])
+        self.assertNotIn("disk", stats)  # these nodes have plain files: nothing times them
+        metered = MeteredFileStore(MemFileStore())
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        runtime = Runtime.recover(config, metered, LocalNet().transport("n0"))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+        self.assertTrue(wait_for(lambda: runtime.read("status")["role"] == "leader"))
+        runtime.admin(create(), "z")
+        disk = runtime.stats()["disk"]
+        self.assertGreaterEqual(disk["flushes"], 1)  # an entry was flushed before it counted
+        self.assertGreaterEqual(disk["replaces"], 1)  # the term and the vote
+
+
 class DiskTest(ClusterCase):
     def test_a_node_restarted_after_a_power_cut_reads_its_log_back_and_catches_up(self):
         c = self.cluster
@@ -149,14 +177,48 @@ class DiskTest(ClusterCase):
         c.runtimes[victim].stop()
         c.net.runtimes.pop(victim)
         c.files[victim].crash()  # a power cut: whatever was not flushed is lost
+        from p18.core.store import decode_hint
+
+        hint = decode_hint(c.files[victim].read("hint"))  # written about once a second while the node was fresh; None if it was not yet
         reborn = c.build(victim)
         c.runtimes[victim] = reborn
         self.assertGreaterEqual(reborn.stats()["recovered_entries"], 3)  # the no-op and the two operations were on disk
-        self.assertEqual(reborn._core.raft.last_applied, 0)  # applied again as the leader announces its commit
+        self.assertEqual(reborn._core.raft.last_applied, hint.commit if hint else 0)  # up to what the hint says was committed; the rest as the leader announces its commit
         reborn.start()
         self.assertTrue(wait_for(lambda: c.fresh() and len({r._core.raft.last_applied for r in c.runtimes.values()}) == 1, 15.0))
         self.assertEqual(c.dig(victim, "www.example.com.").answers[0].rdata, A(bytes([10, 0, 0, 6])))
         self.assertEqual(len({tuple(r.read("zones")) for r in c.runtimes.values()}), 1)
+
+    def test_a_disk_that_fails_stops_the_node_and_its_status_still_says_why(self):
+        from p18.adapters.filefaults import FaultyFileStore
+
+        files = FaultyFileStore(MemFileStore())
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        runtime = NodeRuntime.recover(config, files, LocalNet().transport("n0"))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+        self.assertTrue(wait_for(lambda: runtime.view is not None and runtime.read("status")["role"] == "leader"))  # a group of one
+        files.fail_after(0)
+        self.assertEqual(runtime.admin(create(), "z").status, "unknown")  # the write failed: the node stopped and gave no answer
+        self.assertTrue(wait_for(lambda: runtime.stopped_reason is not None))
+        status = runtime.read("status", timeout=0.5)
+        self.assertIn("disk failure", status["stopped"])  # the loop has ended and the status view answers all the same
+        self.assertIsNone(status["role"])
+
+    def test_the_runtime_gives_the_node_the_hint_the_files_and_the_size_of_a_segment(self):
+        """A node that restarts must know when it was last fresh (the hint) and must keep its log in the segments it was told to."""
+        from p18.core.raft import Entry
+        from p18.core.store import Hint, Meta, Snapshot, recover
+
+        files = MemFileStore()
+        store = recover(files, Meta("n0", "local"))[0].store
+        store.save_hard_state(1, None)
+        store.replace_log_suffix(1, [Entry(1, None)] * 5)
+        store.save_hint(Hint(123456, 4))
+        config = nodemod.NodeConfig("local", "n0", ("n1", "n2"), boot_ms=1, raft=FAST)
+        runtime = NodeRuntime.recover(config, files, LocalNet().transport("n0"), segment_size=200)
+        self.assertEqual(runtime._core._restored_last_current_ms, 123456)
+        self.assertEqual((runtime._core.raft.last_applied, runtime._core.storage._segment_size), (4, 200))  # the entries the hint says were committed are applied
 
     def test_a_damaged_disk_stops_the_start_instead_of_guessing(self):
         files = MemFileStore()

@@ -322,17 +322,51 @@ class RestartTest(unittest.TestCase):
         converge(sim)
         victim = next(i for i in sim.ids if i != leader)
         expected = sim.nodes[victim].state.digests()
+        sim.run_for(1500)  # the node writes its hint every second while it is fresh
         sim.crash(victim)
         sim.run_for(500)
         sim.restart(victim)
-        self.assertTrue(sim.views[victim].starting)
-        self.assertEqual(ask(sim, victim, "h1.example.com.").header.rcode, 2)  # SERVFAIL, not a false NXDOMAIN or REFUSED
+        # DS-02 5.1: it loaded state up to the commit of the hint and was fresh a moment ago, so it is Stale and serves what it has
+        view = sim.views[victim]
+        self.assertFalse(view.starting)
+        self.assertEqual(regime(view, sim.local(victim)), Regime.STALE)
+        stale = ask(sim, victim, "h1.example.com.")
+        self.assertEqual((stale.header.rcode, stale.header.aa, stale.answers[0].rdata), (0, True, a("10.0.2.1")))
         settle(sim)
         converge(sim)
         self.assertEqual(sim.nodes[victim].state.digests(), expected)
-        self.assertEqual(ask(sim, victim, "h1.example.com.").answers[0].rdata, a("10.0.2.1"))
-        self.assertFalse(sim.views[victim].starting)
+        self.assertEqual(regime(sim.views[victim], sim.local(victim)), Regime.FRESH)
         self.assertEqual(sim.violations, [])
+
+    def test_a_node_that_was_away_longer_than_the_stale_window_restarts_expired(self):
+        """DS-02 5.1: Starting ends in Expired when the age since the last time it was fresh is more than W. It answers SERVFAIL (EDE 24) until it has heard a leader."""
+        sim = NodeSim(3, seed=7, config=raft.Config(stale_window_ms=3000))
+        settle(sim)
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        submit(sim, leader, put("h1.example.com.", TYPE_A, 60, a("10.0.2.1")), "r1")
+        converge(sim)
+        sim.run_for(1500)
+        victim = next(i for i in sim.ids if i != leader)
+        sim.crash(victim)
+        sim.partition([[victim], [i for i in sim.ids if i != victim]])  # it will come back cut off
+        sim.run_for(6000)
+        sim.restart(victim)
+        self.assertEqual(regime(sim.views[victim], sim.local(victim)), Regime.EXPIRED)
+        expired = ask(sim, victim, "h1.example.com.")
+        self.assertEqual(expired.header.rcode, 2)
+        sim.partition(None)
+        settle(sim)
+        converge(sim)
+        self.assertEqual(regime(sim.views[victim], sim.local(victim)), Regime.FRESH)
+        self.assertEqual(sim.violations, [])
+
+    def test_a_node_with_nothing_loaded_starts_and_answers_servfail_until_it_has_been_fresh(self):
+        sim = NodeSim(3, seed=7)
+        victim = sim.ids[0]
+        sim.crash(victim)  # it never wrote anything
+        sim.restart(victim)
+        self.assertTrue(sim.views[victim].starting)
 
     def test_a_node_restarted_from_a_snapshot_applies_only_what_came_after_it(self):
         sim = NodeSim(3, seed=7)
@@ -350,10 +384,11 @@ class RestartTest(unittest.TestCase):
         expected, last = sim.nodes[victim].state.digests(), sim.nodes[victim].raft.last_applied
         sim.crash(victim)
         sim.run_for(500)
+        sim.files[victim].inner.remove("hint")  # this test is about the snapshot: with no hint nothing after it was known to be committed
         sim.restart(victim, snapshot)
         core = sim.nodes[victim]
         self.assertEqual((core.raft.last_applied, core.state.last_applied), (snapshot[0], snapshot[0]))
-        self.assertTrue(sim.views[victim].starting)
+        self.assertEqual(regime(sim.views[victim], sim.local(victim)), Regime.EXPIRED)  # last time fresh unknown: DS-03 6.5 step 6
         self.assertEqual(ask(sim, victim, "a1.example.com.").header.rcode, 2)  # SERVFAIL until it has caught up
         settle(sim)
         converge(sim)
@@ -466,14 +501,15 @@ class FrameHandlingTest(unittest.TestCase):
         self.assertEqual(self.count(sim, follower, "heartbeat_not_newer"), 1)
         self.assertFalse(core.raft.is_fresh(sim.local(follower)))
 
-    def test_snapshot_messages_are_not_supported_yet_and_are_counted(self):
+    def test_snapshot_messages_are_understood_and_one_nobody_asked_for_does_nothing(self):
         sim = NodeSim(3, seed=3)
         settle(sim)
         leader = sim.leader()
         peer = next(i for i in sim.ids if i != leader)
         frame = msg.encode_frame(msg.SnapshotReply(1, 1, 0, True), "sim", peer, sim.nodes[leader].tracker._latest[peer][0], 10**6)[0]
         sim.nodes[leader].handle(nodemod.Frame(sim.local(leader), frame))
-        self.assertEqual(self.count(sim, leader, "frame_dropped", reason="unsupported_type"), 1)
+        self.assertEqual(self.count(sim, leader, "frame_dropped", reason="unsupported_type"), 0)
+        self.assertEqual(sim.violations, [])
 
     def test_big_entries_are_sent_a_few_at_a_time(self):
         from p18.core.codec import TXT

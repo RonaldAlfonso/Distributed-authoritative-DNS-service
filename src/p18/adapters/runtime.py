@@ -114,6 +114,7 @@ class NodeRuntime:
         tick_ms: float = 10.0,
         restored=None,
         state=None,
+        last_current_ms=None,
         admin_host: str | None = None,
         admin_port: int = 0,
         admin_keys=None,
@@ -131,10 +132,11 @@ class NodeRuntime:
             clock = faults.clock  # a clock that can drift, over the one given
         self._clock, self._wall = clock, wall
         self._sink = sink or NullSink()
-        self._core = nodemod.NodeCore(config, storage, rand or (lambda lo, hi: random.randint(lo, hi)), self._sink, restored, state)
+        self._core = nodemod.NodeCore(config, storage, rand or (lambda lo, hi: random.randint(lo, hi)), self._sink, restored, state, last_current_ms)
         self._inbox: queue.Queue = queue.Queue(maxsize=inbox_size)
         self._admin_inbox: queue.Queue = queue.Queue(maxsize=_ADMIN_QUEUE)
         self._tick_ms = tick_ms
+        self._files = None  # the files of the node, set by ``recover``: they may keep the metrics of the disk
         self._last_now = 0.0  # the time of the last event the core was given
         self._futures: dict = {}
         self._next_req = 0
@@ -151,13 +153,13 @@ class NodeRuntime:
         self._stats["recovered_entries"] = len(restored.log) if restored is not None else 0  # log entries read back from disk at start
 
     @classmethod
-    def recover(cls, config: nodemod.NodeConfig, files, transport, **options) -> "NodeRuntime":
+    def recover(cls, config: nodemod.NodeConfig, files, transport, segment_size: int | None = None, **options) -> "NodeRuntime":
         """Read back what the node keeps in ``files`` (a ``FileStore``) and build the runtime from it (DS-03 6.5): the
         term, the vote and the log, and the state of the newest good snapshot with the entries the node knew were
         committed applied after it. The rest of the log is applied as the leader announces commits. A damaged disk,
         or the files of another node, raise ``RecoveryError``: the node must not start on data it cannot trust. What
         the recovery repaired or skipped goes to the sink's log."""
-        recovered, error = storemod.recover(files, storemod.Meta(config.node_id, config.cluster))
+        recovered, error = storemod.recover(files, storemod.Meta(config.node_id, config.cluster), **({"segment_size": segment_size} if segment_size else {}))
         if error is not None:
             raise RecoveryError(str(error))
         snapshot = (recovered.snapshot.index, recovered.snapshot.state) if recovered.snapshot is not None else None
@@ -165,7 +167,8 @@ class NodeRuntime:
         if problem is not None:
             raise RecoveryError(problem)
         restored, state = rebuilt
-        runtime = cls(config, recovered.store, transport, restored=restored, state=state, **options)
+        runtime = cls(config, recovered.store, transport, restored=restored, state=state, last_current_ms=recovered.last_current_ms, **options)
+        runtime._files = files
         for note in recovered.notes:
             runtime._sink.log({"event": "recovery", "node": config.node_id, "note": note})
         return runtime
@@ -173,7 +176,7 @@ class NodeRuntime:
     # --- lifecycle ---------------------------------------------------------------------------
 
     def start(self) -> None:
-        self._do(self._core.start(self._clock()))
+        self._do(self._core.start(self._clock(), self._wall()))
         for out in self._out.values():
             out.start()
         self._thread.start()
@@ -215,6 +218,11 @@ class NodeRuntime:
         out["node"] = {nodemod._counter_name(k): v for k, v in self._core.counters.items()}
         if self._dns is not None:
             out["dns"] = self._dns.stats()
+            out["dns"]["queue_now"] = self._dns.queue_size()
+        out["queues"] = {"inbox_now": self._inbox.qsize(), "inbox_bound": self._inbox.maxsize, "admin_now": self._admin_inbox.qsize(), "admin_bound": self._admin_inbox.maxsize,
+                         "outbound_now": {peer: len(o._frames) for peer, o in self._out.items()}}
+        if hasattr(self._files, "metrics"):
+            out["disk"] = self._files.metrics()  # how many fsyncs and how long they took
         if self.faults is not None:
             out["faults"] = self.faults.state()
         return out
@@ -229,6 +237,9 @@ class NodeRuntime:
         the arrival (see ``_handle_frame``)."""
         try:
             self._inbox.put_nowait((self._clock(), frame))
+            depth = self._inbox.qsize()
+            if depth > self._stats["inbox_high_water"]:
+                self._stats["inbox_high_water"] = depth  # the most frames that ever waited: the bound is the size of the inbox
         except queue.Full:
             self._stats["inbox_dropped"] += 1
 
@@ -250,6 +261,11 @@ class NodeRuntime:
         return outcome if outcome is not None else nodemod.AdminOutcome("unknown", "unknown", detail="the node stopped")
 
     def read(self, what: str = "status", zone: Name | None = None, timeout: float = 5.0, op_id: str | None = None):
+        if self.stopped_reason is not None:  # the loop has ended: the status view still says why (DS-03 6.5, R7)
+            view = self._view
+            if what != "status":
+                return None
+            return {"node": self.config.node_id, "role": None, "regime": regime(view, self._clock()).value if view is not None else "down", "stopped": self.stopped_reason}
         future, req_id = self._new_future()
         try:
             self._admin_inbox.put_nowait(nodemod.AdminRead(0.0, req_id, "admin", what, zone, op_id))
@@ -330,7 +346,7 @@ class NodeRuntime:
             now = self._clock()
             if now >= next_tick:
                 self._last_now = max(self._last_now, now)
-                self._do(self._core.handle(nodemod.Tick(now)))
+                self._do(self._core.handle(nodemod.Tick(now, self._wall())))
                 next_tick = max(next_tick + self._tick_ms, now)
 
     def _handle_frame(self, item) -> None:
