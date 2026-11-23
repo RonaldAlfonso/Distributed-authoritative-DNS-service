@@ -60,7 +60,8 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Done (WP2.1): records, log segments, `hardstate`, snapshots, `hint`, `meta` and the recovery of DS-03 6.5. Compaction comes with catch-up (L4) |
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Administrative requests and answers: JSON to typed operations and outcomes to HTTP answers (DS-03 7.1) | Done (#54) |
-| `core/auth.py` | C7 | Signed requests, the key file, identities and grants of DS-03 8.2 to 8.4. The endpoint calls it with the headers and the clock (section 5, step 1) | Layer L5. Done (WP5.1); the audit record comes in WP5.3 |
+| `core/auth.py` | C7 | Signed requests, the key file, identities and grants of DS-03 8.2 to 8.4. The endpoint calls it with the headers and the clock (section 5, step 1) | Layer L5. Done (WP5.1) |
+| `core/audit.py` | C7 | The audit record of DS-03 8.5, its hash chain and the check that finds where the chain breaks (section 5, step 5) | Layer L5. Done (WP5.3) |
 | `core/canonical.py` | | Canonical JSON of DS-03 section 5.1, shared by C4, C6, C7 and C8 | Done |
 | `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
 | `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` and `ports/filestore.py` done |
@@ -69,6 +70,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
 | `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1), `storage_fs.py` done (WP2.2), `admin_http.py` done (#54) and takes signed requests with a key file (WP5.2); `observability.py` in layer L5 |
 | `adapters/admin_client.py`, `admin_keys.py` | A4 | The signing client, which checks every answer signature, and the tool that makes and removes keys (DS-03 8.2, 8.3) | Done (WP5.2) |
+| `adapters/audit_log.py`, `audit_check.py` | A4 | The node's audit file, flushed before each answer, and the tool that checks its chain (DS-03 8.5) | Done (WP5.3) |
 
 ### 2.2 One node at run time
 
