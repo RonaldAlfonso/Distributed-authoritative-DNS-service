@@ -85,7 +85,8 @@ class RayCluster:
         return self
 
     def _create(self, node_id: str):
-        return self.actor_class.options(name=actor_name(self.cluster, node_id), namespace=NAMESPACE).remote(self.specs[node_id])
+        options = {"max_restarts": 0} if self.faults else {}  # a node a test crashed, or that refused to start, stays down until ``start_node``
+        return self.actor_class.options(name=actor_name(self.cluster, node_id), namespace=NAMESPACE, **options).remote(self.specs[node_id])
 
     def shutdown(self) -> None:
         if self._started:
@@ -151,10 +152,16 @@ class RayCluster:
                 self.actors[node_id] = self._create(node_id)
                 self.ray.get(self.actors[node_id].ping.remote(), timeout=max(1.0, end - time.monotonic()))
                 return
-            except ValueError:  # Ray still holds the name of the dead actor
+            except Exception as failure:  # Ray may still hold the name of an actor that died by itself (a crash point): clear it and try again
+                if not isinstance(failure, ValueError) and "already taken" not in str(failure):
+                    raise
+                try:
+                    self.ray.kill(self.actors[node_id], no_restart=True)
+                except Exception:
+                    pass
                 if time.monotonic() > end:
                     raise
-                time.sleep(0.1)
+                time.sleep(0.2)
 
     def stats(self, node_id: str):
         return self.ray.get(self.actors[node_id].stats.remote(), timeout=5)

@@ -136,3 +136,108 @@ class DriftAndCorruptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CrashAtTest(unittest.TestCase):
+    """SC-07 in the node simulator: the power goes off at a named point, and the node comes back from what its disk held."""
+
+    def write(self, sim, leader, k):
+        put = ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(bytes([10, 1, 0, k]))]))))
+        return sim.admin(leader, put, "w-%d" % k)
+
+    def test_each_point_takes_the_node_down_and_it_comes_back_with_nothing_invented(self):
+        for point in ("before_log_flush", "after_log_flush", "after_commit", "after_apply"):
+            with self.subTest(point):
+                sim, leader = stable(seed=4)
+                victim = leader if point != "after_commit" else next(i for i in sim.ids if i != leader)
+                sim.crash_at(victim, point)
+                self.write(sim, leader, 1)
+                self.assertTrue(sim.run_until(lambda: not sim.is_up(victim), 3000), "the power did not go off at %s" % point)
+                sim.run_for(500)
+                sim.restart(victim)
+                self.assertTrue(sim.is_up(victim))
+                self.assertTrue(sim.run_until(lambda: len(sim.leaders()) == 1 and all(sim.regime_of(i) == "fresh" for i in sim.ids), 15000))
+                self.assertEqual(sim.violations, [])
+
+    def test_after_apply_the_client_hears_nothing_and_the_retry_has_one_effect(self):
+        sim, leader = stable(seed=4)
+        sim.crash_at(leader, "after_apply")
+        req = self.write(sim, leader, 7)
+        self.assertEqual(sim.outcomes(req), [])  # the leader applied the change and the power went off before it answered
+        rest = [i for i in sim.ids if i != leader]
+        self.assertTrue(sim.run_until(lambda: sim.leader() in rest, 12000))
+        put = ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(bytes([10, 1, 0, 7]))]))))
+        final = None
+        for _ in range(20):  # a new leader refuses until it has committed an entry of its own term: the client asks again
+            again = sim.admin(sim.leader(), put, "w-7")
+            self.assertTrue(sim.run_until(lambda: bool(sim.outcomes(again)), 3000))
+            final = sim.outcomes(again)[-1]
+            if final.status == "accepted":
+                break
+            sim.run_for(200)
+        self.assertEqual((final.status, final.duplicate), ("accepted", True))  # the first run applied it: this is the recorded outcome
+        self.assertEqual(sim.violations, [])  # exactly once is one of the checks
+
+    def test_a_point_that_does_not_exist_is_refused(self):
+        sim, _ = stable()
+        with self.assertRaises(ValueError):
+            sim.crash_at("n0", "somewhere")
+
+    def test_a_trap_does_not_survive_a_crash(self):
+        sim, leader = stable(seed=4)
+        victim = next(i for i in sim.ids if i != leader)
+        sim.crash_at(victim, "before_log_flush")
+        sim.crash(victim)
+        sim.restart(victim)
+        self.write(sim, leader, 1)
+        sim.run_for(2000)
+        self.assertTrue(sim.is_up(victim))
+
+
+class DamageDiskTest(unittest.TestCase):
+    """SC-09 in the node simulator: the files of a stopped node are damaged and it starts or refuses, as DS-03 6.5 says."""
+
+    def stopped(self, seed=4):
+        sim, leader = stable(seed=seed)
+        victim = next(i for i in sim.ids if i != leader)
+        sim.crash(victim)
+        return sim, victim
+
+    def test_a_cut_last_record_is_cut_off_and_the_node_starts(self):
+        sim, victim = self.stopped()
+        sim.damage_disk(victim, "cut_last_record")
+        sim.restart(victim)
+        self.assertTrue(sim.is_up(victim))
+        self.assertEqual((sim.start_errors, sim.violations), ([], []))
+        self.assertTrue(sim.run_until(lambda: sim.regime_of(victim) == "fresh", 10000))
+
+    def test_the_other_damages_make_the_node_refuse_with_a_reason_and_say_so(self):
+        for how, code in (("flip_byte", "damaged_log"), ("delete_hardstate", "damaged_hardstate")):
+            with self.subTest(how):
+                sim, victim = self.stopped()
+                sim.damage_disk(victim, how)
+                sim.restart(victim)
+                self.assertFalse(sim.is_up(victim))
+                self.assertEqual([(e["node"], e["code"]) for e in sim.start_errors], [(victim, code)])
+                self.assertIn(code, sim.read(victim)["stopped"])  # the status view gives the reason (R7)
+                self.assertIsNone(sim.query(victim, "www.example.com."))  # nobody answers from damaged data
+                self.assertEqual(sim.violations, [])  # the damage was asked for: refusing is the right answer
+                sim.run_for(3000)
+                self.assertFalse(sim.is_up(victim))
+
+    def test_a_node_that_cannot_start_for_a_reason_nobody_caused_is_a_violation(self):
+        sim, victim = self.stopped()
+        sim.files[victim].inner.remove("hardstate")  # damaged behind the simulator's back
+        sim.restart(victim)
+        self.assertTrue(any("cannot start" in v for v in sim.violations))
+        self.assertEqual(sim.start_errors, [])
+
+    def test_the_files_of_a_running_node_are_not_damaged_and_there_is_no_snapshot_to_damage_yet(self):
+        sim, leader = stable()
+        with self.assertRaises(ValueError):
+            sim.damage_disk(leader, "flip_byte")
+        sim.crash(leader)
+        with self.assertRaises(ValueError):
+            sim.damage_disk(leader, "damage_snapshot")  # nothing writes a snapshot yet
+        with self.assertRaises(ValueError):
+            sim.damage_disk(leader, "burn")

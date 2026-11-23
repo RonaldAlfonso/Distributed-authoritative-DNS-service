@@ -82,7 +82,7 @@ The directory of a chaos run that passed is deleted unless `--keep-passing`; the
 | `seed` | Fixes the whole run at level 2 (default 0) |
 | `levels` | Where it runs: `[2]`, `[3]` or `[2, 3]` (default both). A scenario with a `flood` is `[3]`: the simulator has no sockets or queues to overload. A runner given a file that is not for its level says so; the command line skips it |
 | `params` | Raft parameters in ms: `heartbeat_ms`, `election_min_ms`, `election_max_ms`, `lease_ms`, `stepdown_ms`, `stale_window_ms`, plus `max_batch`. The rest keep the defaults of DS-02 section 3 |
-| `setup` | Actions at the start: `create_zone`, `write`. Setup requests are sent again until the group takes them |
+| `setup` | Actions at the start: `create_zone`, `write`. A `create_zone` is sent again until the group takes it. A `write` is sent once, to the leader, so give it a time after the zone exists (the files use 800 ms) |
 | `load` | `writes_per_s`, `queries_per_s`, `names` (inside the zone `setup` creates), optional `zone`, `pairs`, `watch` (names, in other zones, that are asked about and never written: they show that a fault does not reach another zone) and `soa_only` (ask only for the SOA, which the experiments poll). Writes keep retrying with one ID each, to the leader. Every node is asked about `names` and about the SOA at `queries_per_s`. With `pairs`, every second write changes two record sets of one name in one batch and every node is asked about that name too: that is the evidence for INV-4 |
 | `faults` | Actions at a time `at` (below) |
 | `end` | When the run stops |
@@ -105,6 +105,8 @@ The directory of a chaos run that passed is deleted unless `--keep-passing`; the
 | `pause`, `resume` | `node`: the process stops and keeps its memory (`SIGSTOP`, `SIGCONT`). It receives nothing and answers nothing |
 | `drift` | `node`, `rate` from 0.5 to 2: its clock runs at that speed |
 | `corrupt` | `node`, `zone`, `name`, `value` (an IPv4 address): changes a record without a new version |
+| `crash_at` | `node`, `point`, optional `nth` (default 1): the power goes off the nth time the node reaches the point. File points: `before_log_flush` (an entry appended, not yet flushed), `after_log_flush` (durable, nobody told), `before_hardstate` and `after_hardstate` (recording a term or a vote), `before_snapshot` and `after_snapshot`. On the simulator the node also loses its memory and the bytes it had not flushed, and two more points exist, `after_commit` (the commit is known, the entry is not applied) and `after_apply` (applied, not answered), so a file that uses them is `levels: [2]`. On Ray the process ends as if killed (`kill -9`) and stays down until a `restart`; the bytes it had written stay in the page cache, so what a power cut would lose is not lost there |
+| `damage_disk` | `node`, `how`: `cut_last_record` (the tail of the last record), `flip_byte` (a byte in the middle of the log), `delete_hardstate`, `damage_snapshot` (needs a snapshot, which nothing writes yet). The node must be stopped (`kill` first); the `restart` that follows then starts it or not, as DS-03 6.5 says |
 | `reply_loss` | `node`, `rate` from 0 to 1: that share of the answers of the node to the administrator never arrives. The change is made, the administrator does not hear (SC-03). 0 puts it right |
 | `flood` | Level 3 only. `node`, `kind` (`dns`: UDP queries to its DNS port; `admin`: HTTP writes to its administrative port), `rate` (requests per second, at most), `duration_ms`; optional `probe_after_ms`. A load generator in another process aims at the node while a probe, one request at a time, asks it the way an ordinary client would; the probe goes on for `probe_after_ms` after the flood to see the node recover |
 
@@ -120,6 +122,7 @@ The directory of a chaos run that passed is deleted unless `--keep-passing`; the
 | `converged` | `within_ms`, optional `after` | one leader, every node Fresh and the same zones, within the time |
 | `outcome` | `id`, optional `status`, `code`, `duplicate`, `between`; or `absent: true` | the last reply to that ID (inside the window if given) has those fields. With `absent` there is no reply at all in the window (the reply was lost) |
 | `replies` | `from`, `to`, `only` (a list of `accepted`, `rejected`, `refused`, `unknown`), optional `min` (default 1) | at least `min` replies to requests in the window, and every one has one of those statuses. SC-02 uses it: a request made while there is no leader is refused or unknown, never accepted |
+| `refused_to_start` | `node`, `code` | the node refused to start on its files and every refusal had that reason (`damaged_log`, `damaged_hardstate`, `damaged_meta`, `damaged_snapshot`, `unknown_format`, `wrong_node`). SC-09 |
 | `term_unchanged` | `node`, `from`, `to` | the term of the node is the same in every sample of the window: Pre-Vote keeps a node that cannot reach the others from raising it (SC-05) |
 | `accepted_at_least` | `count` | that many different operation IDs were accepted |
 | `probes` | `node`, `kind` (`dns` or `admin`), `from`, `to`, and `answered_at_least` and/or `ok_at_least` (shares from 0 to 1) | of the probes of that node in the window, at least that share got an answer of any kind (`answered`) or a normal one (`ok`: NOERROR or NXDOMAIN, or an administrative request that was decided). Level 3 |
@@ -157,11 +160,13 @@ the simulator's own checks, which see the whole system, are added on top.
 | `sc-04-concurrent-writers` | SC-04: a CNAME and an A at one name; two writes with a stale `if_version` |
 | `sc-05a-minority-with-old-leader`, `sc-05b-minority-without-leader`, `sc-05c-three-nodes-two-and-one` | SC-05 |
 | `sc-06-lossy-network` | SC-06 |
+| `sc-07a` to `sc-07f` | SC-07: the power goes off before and after the flush of the log, as a vote is recorded (before and after `hardstate`), after a commit is known and before the entry is applied, and after a change is applied and before it is answered. Each node restarts from its disk, the group settles, and every invariant holds (a retried request has one effect, no pair is seen in part). `sc-07c` and `sc-07d` are for the simulator |
+| `sc-09a`, `sc-09b`, `sc-09d` | SC-09: the last record is cut and the node starts; a byte of the log is changed and it refuses with `damaged_log`; the hardstate is deleted and it refuses with `damaged_hardstate`. The others keep the majority and keep answering. `sc-09c` (a damaged snapshot) waits for the node to write snapshots |
 | `sc-10-divergent-zone` | SC-10, up to the point of marking the zone, and that another zone of the same node is not affected; the return to Current needs `InstallSnapshot` |
 | `sc-11a-paused-follower`, `sc-11b-paused-leader` | SC-11. They are also the regression test of a rule found by the first chaos run on Ray: a frame is handled with the time it arrived, not the time the loop takes it, so a heartbeat that queued up in a paused process has expired when it is read (a fault the simulator reproduces: `NodeSim(arrival_stamps=False)` makes both scenarios fail INV-6) |
 | `sc-12a-dns-flood`, `sc-12b-admin-flood` | SC-12, level 3 only: a follower flooded with DNS queries, the leader flooded with administrative requests |
 
-SC-07 (`crash_at`), SC-08 (snapshots and compaction) and SC-09 (damaged disk) are covered for the store alone by `tests/test_crash.py`. As scenarios with a node inside a group they need the node to write snapshots and hints, log compaction and `InstallSnapshot`, and file-store wrappers at node level, which are not built.
+SC-07 and SC-09 (except the snapshot case) run as scenarios with a node inside a group, and the store alone is covered by `tests/test_crash.py`. SC-08 (a node back after a long absence, by log or by `InstallSnapshot`) and the damaged snapshot of SC-09 need the node to write snapshots and hints, log compaction and `InstallSnapshot`, which are not built. The disk wrapper has no `slow` or `fail_after` yet; a node whose disk fails (an `OSError` from a write) does stop with the reason.
 
 ## Experiments
 

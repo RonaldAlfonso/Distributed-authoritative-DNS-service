@@ -370,6 +370,23 @@ class RestartTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             nodemod.NodeCore(config, recovered.store, lambda lo, hi: lo, restored=raft.Restored(applied=3))  # no state for 3 applied entries
 
+    def test_a_disk_that_fails_stops_the_node_and_it_stays_stopped(self):
+        """A write that raises OSError (disk full, device gone) is a failure the node cannot handle: it stops and says why, it does not carry on."""
+        sim = NodeSim(3, seed=9)
+        settle(sim)
+        victim = next(i for i in sim.ids if i != sim.leader())
+        store = sim.nodes[victim].raft.storage
+
+        def fail(*args, **kwargs):
+            raise OSError("no space left on device")
+
+        store.replace_log_suffix = fail
+        leader = sim.leader()
+        submit(sim, leader, create(), "z")
+        sim.run_for(500)
+        self.assertTrue(any(victim in v and "no space" in v for v in sim.violations), sim.violations)  # the simulator reports a Stop as a violation
+        sim.violations.clear()
+
     def test_the_whole_group_can_restart_and_keeps_what_was_committed(self):
         sim = NodeSim(3, seed=8)
         settle(sim)

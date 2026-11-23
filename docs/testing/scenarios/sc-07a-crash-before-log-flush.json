@@ -1,0 +1,69 @@
+{
+  "name": "SC-07a the leader loses power with an entry appended and not flushed",
+  "nodes": 3,
+  "seed": 20,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 3,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 3000,
+      "do": "crash_at",
+      "node": "$leader",
+      "point": "before_log_flush"
+    },
+    {
+      "at": 7000,
+      "do": "restart",
+      "node": "$leader"
+    }
+  ],
+  "end": 14000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 10
+    },
+    {
+      "check": "converged",
+      "within_ms": 6000,
+      "after": "restart"
+    },
+    {
+      "check": "leader_elected",
+      "among": [
+        "$follower",
+        "$follower2"
+      ],
+      "within_ms": 4000,
+      "after": 3000
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        3800,
+        6800
+      ],
+      "is": "down"
+    }
+  ]
+}

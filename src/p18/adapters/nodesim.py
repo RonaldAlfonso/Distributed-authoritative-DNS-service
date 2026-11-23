@@ -32,6 +32,7 @@ from p18.core import node as nodemod, raft
 from p18.core.state import OP
 from p18.core.view import Regime, regime
 
+from p18.adapters.filefaults import FaultyFileStore, PowerCut, POINTS, damage
 from p18.adapters.storage_mem import MemFileStore
 from p18.core.store import Meta, recover
 
@@ -54,7 +55,12 @@ class NodeSim:
         self.t = 0.0
         self.queue: list = []
         self.counter = 0
-        self.files = {i: MemFileStore() for i in self.ids}  # the disk of each node: a crash is a power cut that loses what was not flushed
+        self.files = {i: FaultyFileStore(MemFileStore()) for i in self.ids}  # the disk of each node: a crash is a power cut that loses what was not flushed
+        self.traps: Dict[str, str] = {}  # node -> a crash point that is not a file write (after_commit, after_apply)
+        self.cut: set = set()  # nodes the power was cut on at a trap: what they find on their disk may be shorter than what they had in memory
+        self.damaged: set = set()  # nodes whose files a scenario damaged: failing to start is then expected
+        self.start_errors: List[dict] = []  # {"t", "node", "code", "detail"} for every node that refused to start on its files
+        self.refused: Dict[str, str] = {}  # node -> why it is not running, as its status view would say
         self.saved = {i: raft.Restored() for i in self.ids}  # what each node had when it stopped, to check that it reads it back
         self.rate = {i: 1.0 + self.rng.uniform(-drift, drift) for i in self.ids}
         self.nodes: Dict[str, Optional[nodemod.NodeCore]] = {i: None for i in self.ids}
@@ -105,10 +111,20 @@ class NodeSim:
         config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, **self.node_options)
         recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster))
         if error is not None:
-            self._violate(f"recovery: {node_id} cannot start: {error}")
+            if node_id in self.damaged:  # a scenario damaged these files: refusing to start is what must happen
+                self.start_errors.append({"t": self.t, "node": node_id, "code": error.code, "detail": error.detail})
+                self.refused[node_id] = "%s: %s" % (error.code, error.detail)
+            else:
+                self._violate(f"recovery: {node_id} cannot start: {error}")
             return
+        self.refused.pop(node_id, None)
         read, saved = recovered.restored, self.saved[node_id]
-        if (read.term, read.voted_for, read.log) != (saved.term, saved.voted_for, saved.log):
+        if node_id in self.cut or node_id in self.damaged:  # a power cut in the middle of a write, or a cut record: the disk holds less than the memory did, never something else
+            self.cut.discard(node_id)
+            self.damaged.discard(node_id)
+            if read.log != saved.log[:len(read.log)] or read.term > saved.term:
+                self._violate(f"durability: {node_id} read back a term or a log that is not a prefix of what it had when the power went off")
+        elif (read.term, read.voted_for, read.log) != (saved.term, saved.voted_for, saved.log):
             self._violate(f"durability: {node_id} read back other term, vote or log than it had when it stopped")
         if snapshot is None and recovered.snapshot is not None:
             snapshot = (recovered.snapshot.index, recovered.snapshot.state)
@@ -124,11 +140,45 @@ class NodeSim:
         original = core.state.apply
 
         def watched(index, term, command, nid=node_id, core=core, original=original):
+            if self.traps.get(nid) == "after_commit":
+                del self.traps[nid]
+                raise PowerCut("after_commit")  # the commit is known, the entry is not applied
             outcome = original(index, term, command)
             self._on_apply(nid, core, index, command, outcome)
+            if self.traps.get(nid) == "after_apply":
+                del self.traps[nid]
+                raise PowerCut("after_apply")  # applied, and nobody has been told
             return outcome
 
         core.state.apply = watched
+
+    def _handle(self, node_id, event):
+        """Give an event to a node. If it reaches a crash trap the power goes off: the node loses its memory and what it did not flush,
+        and nothing it was about to do (the messages and the reply of this event) happens."""
+        try:
+            return self.nodes[node_id].handle(event)
+        except PowerCut:
+            self.cut.add(node_id)
+            self.crash(node_id)
+            return []
+
+    def crash_at(self, node_id, point, nth=1):
+        """Cut the power on a node when it next reaches ``point`` (SC-07): a file point of ``filefaults.POINTS``, ``after_commit`` (the commit
+        is known, the entry is not applied) or ``after_apply`` (applied, not yet answered)."""
+        if point in POINTS:
+            self.files[node_id].crash_at(point, nth)
+        elif point in ("after_commit", "after_apply"):
+            self.traps[node_id] = point
+        else:
+            raise ValueError("unknown crash point %r" % point)
+
+    def damage_disk(self, node_id, how):
+        """Damage the files of a node that is down (SC-09). Returns what was done, as text."""
+        if self.is_up(node_id):
+            raise ValueError("the files of a running node are not damaged: stop it first")
+        done = damage(self.files[node_id].inner, how)
+        self.damaged.add(node_id)
+        return done
 
     def is_up(self, node_id):
         return self.nodes[node_id] is not None
@@ -140,6 +190,8 @@ class NodeSim:
             return
         self.saved[node_id] = raft.Restored(core.raft.term, core.raft.voted_for, tuple(core.raft.log))
         self.nodes[node_id] = None
+        self.traps.pop(node_id, None)
+        self.files[node_id].disarm()
         self.views.pop(node_id, None)
         self.held[node_id] = []
         self.paused.discard(node_id)
@@ -177,7 +229,7 @@ class NodeSim:
             if core is None:
                 break
             stamp = arrived if self.arrival_stamps else self.local(node_id)
-            self._do(node_id, core.handle(nodemod.Frame(stamp, frame)))
+            self._do(node_id, self._handle(node_id, nodemod.Frame(stamp, frame)))
             self._after_event(node_id)
 
     def set_drift(self, node_id, rate):
@@ -267,16 +319,19 @@ class NodeSim:
 
         self.requests[req_id] = (op_id, principal, ops.digest(op))
         request = nodemod.AdminRequest(self.local(node_id), req_id, principal, op_id, op, int(self.t))
-        self._do(node_id, self.nodes[node_id].handle(request))
+        self._do(node_id, self._handle(node_id, request))
         self._after_event(node_id)
         return req_id
 
     def read(self, node_id, what="status", zone=None):
-        """Read a node's status or zones now. Returns the data, or None if the node is down or paused."""
+        """Read a node's status or zones now. Returns the data, or None if the node is down or paused. A node that refused to start on its
+        files says so: ``{"stopped": reason}``."""
+        if node_id in self.refused:
+            return {"node": node_id, "regime": "down", "stopped": self.refused[node_id]}
         if not self.is_up(node_id) or node_id in self.paused:
             return None
         request = nodemod.AdminRead(self.local(node_id), "read", "admin", what, zone)
-        for action in self.nodes[node_id].handle(request):
+        for action in self._handle(node_id, request):
             if isinstance(action, nodemod.ReadReply):
                 return action.data
         return None
@@ -392,7 +447,7 @@ class NodeSim:
                 core = self.nodes[node_id]
                 if core is not None and self.incarnation[node_id] == incarnation:
                     if node_id not in self.paused:
-                        self._do(node_id, core.handle(nodemod.Tick(self.local(node_id))))
+                        self._do(node_id, self._handle(node_id, nodemod.Tick(self.local(node_id))))
                         self._after_event(node_id)
                     self._schedule(TICK_MS, "tick", node_id, incarnation)
             elif kind == "frame":
@@ -402,7 +457,7 @@ class NodeSim:
                     if len(self.held[dst]) < HELD_LIMIT:
                         self.held[dst].append((self.local(dst), frame))
                 elif core is not None:
-                    self._do(dst, core.handle(nodemod.Frame(self.local(dst), frame)))
+                    self._do(dst, self._handle(dst, nodemod.Frame(self.local(dst), frame)))
                     self._after_event(dst)
             elif kind == "call":
                 data[0]()

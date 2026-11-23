@@ -37,9 +37,15 @@ COMMANDS = {
     "resume": ({"node"}, set()),
     "drift": ({"node", "rate"}, set()),
     "corrupt": ({"node", "zone", "name", "value"}, set()),
+    "crash_at": ({"node", "point"}, {"nth"}),  # the power goes off the nth time the node reaches a point of what it writes (SC-07)
+    "damage_disk": ({"node", "how"}, set()),  # damage the files of a node that is stopped (SC-09)
     "flood": ({"node", "kind", "rate", "duration_ms"}, {"probe_after_ms"}),  # level 3 only: a load generator in another process, aimed at one node
 }
 FLOOD_KINDS = ("dns", "admin")
+FILE_POINTS = ("before_log_flush", "after_log_flush", "before_hardstate", "after_hardstate", "before_snapshot", "after_snapshot")
+SIM_POINTS = ("after_commit", "after_apply")  # not file writes: they exist only in the node simulator
+CRASH_POINTS = FILE_POINTS + SIM_POINTS
+DAMAGES = ("cut_last_record", "flip_byte", "delete_hardstate", "damage_snapshot")
 LEVELS = (2, 3)
 SETUP_COMMANDS = ("create_zone", "write")
 
@@ -56,6 +62,7 @@ CHECKS = {
     "replies": ({"from", "to", "only"}, {"min"}),  # every reply to a request in the window has one of these statuses
     "accepted_at_least": ({"count"}, set()),
     "probes": ({"node", "kind", "from", "to"}, {"answered_at_least", "ok_at_least"}),  # level 3: what a client of the flooded node got meanwhile
+    "refused_to_start": ({"node", "code"}, set()),  # the node did not start on its damaged files, with this reason (SC-09)
     "flood": ({"node", "kind", "refused_at_least"}, set()),  # level 3: the node itself refused that many requests of the flood
 }
 LOAD_FIELDS = ({"writes_per_s", "queries_per_s", "names"}, {"zone", "pairs", "node", "watch", "soa_only"})
@@ -127,6 +134,13 @@ def _action(obj, nodes: int, where: str, allowed=None):
     for key in ("zone", "name", "value"):
         if key in obj and not isinstance(obj[key], str):
             return "%s: %s is a string" % (where, key)
+    if command == "crash_at":
+        if obj["point"] not in CRASH_POINTS:
+            return "%s: point is one of %s" % (where, ", ".join(CRASH_POINTS))
+        if "nth" in obj and not _int(obj["nth"], 1, 1000):
+            return "%s: nth is a positive number" % where
+    if command == "damage_disk" and obj["how"] not in DAMAGES:
+        return "%s: how is one of %s" % (where, ", ".join(DAMAGES))
     if command == "flood":
         if obj["kind"] not in FLOOD_KINDS:
             return "%s: kind is %s" % (where, " or ".join(FLOOD_KINDS))
@@ -216,6 +230,8 @@ def _check(obj, nodes: int, end: int, where: str):
             return "%s: give answered_at_least or ok_at_least" % where
         if not all(isinstance(obj[k], (int, float)) and not isinstance(obj[k], bool) and 0 <= obj[k] <= 1 for k in shares):
             return "%s: a share is a number from 0 to 1" % where
+    if kind == "refused_to_start" and not (isinstance(obj["code"], str) and obj["code"]):
+        return "%s: code is the reason the store gives, such as damaged_log" % where
     if kind == "flood" and not _int(obj["refused_at_least"], 0):
         return "%s: refused_at_least is a count" % where
     return None
@@ -263,6 +279,8 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
             return None, error
         if action["at"] > obj["end"]:
             return None, "faults[%d]: at is after the end of the scenario" % i
+        if action["do"] == "crash_at" and action["point"] in SIM_POINTS and 3 in levels:
+            return None, "faults[%d]: %s is a point of the node simulator only: set levels to [2]" % (i, action["point"])
         if action["do"] == "flood":
             if 2 in levels:
                 return None, "faults[%d]: a flood runs only on Ray: set levels to [3]" % i

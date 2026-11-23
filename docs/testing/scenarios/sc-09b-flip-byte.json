@@ -1,0 +1,74 @@
+{
+  "name": "SC-09b a byte in the middle of the log is changed and the node refuses to start",
+  "nodes": 3,
+  "seed": 31,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 3,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 2500,
+      "do": "damage_disk",
+      "node": "$follower",
+      "how": "flip_byte"
+    },
+    {
+      "at": 3000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 12000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 10
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        4000,
+        12000
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "refused_to_start",
+      "node": "$follower",
+      "code": "damaged_log"
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        3500,
+        12000
+      ],
+      "is": "down"
+    }
+  ]
+}

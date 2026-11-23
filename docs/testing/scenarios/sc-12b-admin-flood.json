@@ -15,7 +15,7 @@
       "zone": "example.test."
     },
     {
-      "at": 0,
+      "at": 800,
       "do": "write",
       "zone": "example.test.",
       "name": "www.example.test.",

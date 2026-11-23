@@ -182,6 +182,22 @@ class AssertionChecksTest(unittest.TestCase):
         self.assertTrue(self.check({**spec, "id": "never sent"}, writes=writes).ok)
 
 
+class RefusedToStartCheckTest(unittest.TestCase):
+    def check(self, errors, code="damaged_log", node="n1"):
+        from p18.core.scenario_judge import evaluate
+
+        return evaluate(history(start_errors=errors), {"check": "refused_to_start", "node": node, "code": code}, {})
+
+    def test_the_node_must_have_refused_with_that_reason(self):
+        error = {"t": 5, "node": "n1", "code": "damaged_log", "detail": "a gap"}
+        self.assertTrue(self.check([error]).ok)
+        wrong = self.check([error], code="damaged_hardstate")
+        self.assertFalse(wrong.ok)
+        self.assertIn("damaged_log", wrong.detail)
+        self.assertIn("did not refuse", self.check([error], node="n2").detail)
+        self.assertFalse(self.check([]).ok)
+
+
 class ProbeRowsTest(unittest.TestCase):
     def test_a_probe_row_keeps_its_own_kind_apart_from_the_kind_of_the_row(self):
         from p18.adapters.run_record import _history_rows

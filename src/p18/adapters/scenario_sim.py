@@ -131,6 +131,11 @@ class _Run:
             sim.loss = action["rate"]
         elif command == "duplicate":
             sim.dup = action["rate"]
+        elif command == "crash_at":
+            if sim.is_up(self.node(action["node"])):
+                sim.crash_at(self.node(action["node"]), action["point"], action.get("nth", 1))
+        elif command == "damage_disk":
+            sim.damage_disk(self.node(action["node"]), action["how"])
         elif command == "reply_loss":
             sim.reply_loss[self.node(action["node"])] = action["rate"]
         elif command == "delay":
@@ -259,7 +264,7 @@ def _history(run: "_Run") -> History:
     for replies in writes.values():
         replies.sort(key=lambda r: r[0])
     return History(run.sc.name, run.sc.end, run.config.stale_window_ms, run.load_zone.to_text() if run.load_zone else "", tuple(run.sim.ids), dict(run.aliases),
-                   run.queries, run.samples, writes, run.faults_log, run.sc.expect)
+                   run.queries, run.samples, writes, run.faults_log, run.sc.expect, start_errors=list(run.sim.start_errors))
 
 
 def run_scenario(scenario: Scenario, run_dir: str | None = None) -> Report:

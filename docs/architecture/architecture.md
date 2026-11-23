@@ -364,7 +364,7 @@ Three levels, from cheap to realistic. Each higher level re-uses the core unchan
 | `Transport` | `block(peers)` and `heal` per node (a partition is a `block` on every node, each blocking the other side; an isolation is a partition of one), `loss(rate)`, `duplicate(rate)`, `delay(min, max)` (with its own delay line, so frames can arrive out of order) |
 | `Clock` | `drift(rate)` without a jump; `pause` and `resume`, which are **cooperative**: the node loop and its DNS and administrative answers stop, frames wait in the inbox, and the Ray worker stays alive (a real `SIGSTOP` of a worker would make Ray think it died) |
 | State | `corrupt(zone, name, value)` changes one record without a new version, on the loop thread |
-| `FileStore` | **Not built at node level.** `slow(ms)`, `fail_after(n_writes)` and `crash_at(point)` exist only as test helpers of the store (`tests/test_crash.py`) |
+| `FileStore` | `FaultyFileStore` (`adapters/filefaults.py`) wraps the disk of a node: `crash_at(point, nth)` goes off at a named point of what the node writes (before or after the flush of the log, before or after `hardstate`, before or after a snapshot): on the simulator a power cut that drops the memory and the unflushed bytes, on Ray the process ends as if killed. `damage_disk(how)` damages the files of a stopped node (cut record, flipped byte, deleted hardstate, damaged snapshot). **Not built:** `slow(ms)` and `fail_after(n_writes)`; a write that raises `OSError` does stop the node |
 | Process | `stop_node` and `start_node` of the cluster launcher: the actor is killed for good and created again with the same name and files |
 | Client load | `flood` (DNS over UDP or administrative requests over HTTP, from another process) with probes that ask as an ordinary client would |
 
@@ -395,7 +395,7 @@ A scenario is a data file: a list of timed commands, the client actions, and the
 | 6 | A2, A3 on Ray and the level-3 topology | Built, merged, with the administrative HTTP endpoint (A4 basics) |
 | 7 | T3, T4, T5: scenario runner, fault injector, topology launcher | Built, in review: simulator and Ray, 13 scenario files, random faults, overload |
 | 8 | Catch-up by snapshot: snapshot and hint emission, compaction, `InstallSnapshot` | **Next.** Needed by SC-08 and EXP-3 |
-| 9 | Node-level `FileStore` wrappers (`crash_at`, `slow`, `fail_after`) | Next, for SC-07 and SC-09 with a node in a group |
+| 9 | Node-level `FileStore` wrappers | `crash_at` and `damage_disk` built, with SC-07 and SC-09 (except the damaged snapshot). `slow` and `fail_after` not built |
 
 ## 10. Open questions
 
