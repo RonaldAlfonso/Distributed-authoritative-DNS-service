@@ -15,10 +15,11 @@ conditions: results are never replaced (test plan 8.3).
 |------------|-----------------------------------------------------|-----------------------------------------------------------------------------|
 | exp1       | How long from Accepted to visible?                  | idle p99 <= 500 ms, burst of 20 p99 <= 2 s                                  |
 | exp2       | How available are answers during failures?          | majority side: no query without an answer; >= 99% authoritative or stale; SERVFAIL only after W |
+| exp3       | How long does recovery take?                        | log of up to 1000 entries: p99 <= 4 s (Ray); the snapshot path is reported |
 | exp4       | How long is there no leader after the leader dies?  | p99 <= 2.5 s                                                                |
 | exp5       | How old can a Stale answer be?                      | at most W + 500 ms                                                          |
 
-EXP-3 (recovery time) needs snapshots and compaction, EXP-6 and EXP-7 are load tests of the administrative interface and of one node.
+EXP-6 and EXP-7 (what administration costs, what one node serves) are in ``experiments_load``: they report numbers and have no threshold.
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ import time
 from pathlib import Path
 
 from p18.core.scenario import parse_scenario
-from p18.core.scenario_metrics import answer_class, leaderless_ms, percentiles, stale_ages, visible_delays
+from p18.core.scenario_metrics import answer_class, leaderless_gaps, metrics, percentiles, stale_ages, visible_delays
 
 from . import run_record
 
@@ -38,6 +39,7 @@ SCENARIOS = Path(__file__).resolve().parents[3] / "docs" / "testing" / "scenario
 ZONE = "example.test."
 WWW = "www." + ZONE
 IDLE_P99_MS, BURST_P99_MS, LEADERLESS_P99_MS, STALE_SLACK_MS = 500, 2000, 2500, 500
+RECOVERY_P99_MS = 4000
 BURST = 20
 MAJORITY = {  # the nodes on the side that has the majority (or all that stay up) in each scenario
     "sc-02-leader-crash": ["$follower", "$follower2"],
@@ -117,31 +119,71 @@ def exp1(level: int, runs: int, nodes=(3, 5), duration_s: int = 30, progress=pri
     return {"experiment": "EXP-1", "question": "How long from Accepted to visible?", "level": level, "duration_s": duration_s, "rows": rows}
 
 
+# --- EXP-3: how long does recovery take ----------------------------------------------------------------------------------
+
+
+def exp3_scenario(entries: int, pause_s: int, snapshot: bool, seed: int) -> dict:
+    """A group takes ``entries`` writes (100 per second), then a follower is stopped for ``pause_s`` seconds and started again. With ``snapshot``
+    the nodes take snapshots and compact the log, so the restart reads a snapshot and the log after it; without, the whole log is read."""
+    load_ms = entries * 10
+    kill_at = load_ms + 3000  # a moment for the last snapshot and the hint
+    restart_at = kill_at + pause_s * 1000
+    params = {"stale_window_ms": 5000, **({"snapshot_every": 100, "log_keep": 50, "segment_size": 8192} if snapshot else {"snapshot_every": 10 ** 9})}
+    return _base("EXP-3 %d entries, %d s, %s" % (entries, pause_s, "snapshot" if snapshot else "log"), 3, seed, restart_at + 12000, params=params,
+                 load={"writes_per_s": 100, "queries_per_s": 5, "names": [WWW], "until_ms": load_ms},
+                 faults=[{"at": kill_at, "do": "kill", "node": "$follower"}, {"at": restart_at, "do": "restart", "node": "$follower"}])
+
+
+def exp3(level: int, runs: int, entries=(100, 1000, 10000), pauses=(2, 10), progress=print) -> dict:
+    rows = []
+    for count in entries:
+        for pause in pauses:
+            for snapshot in (False, True):
+                times, problems = [], []
+                for k in range(runs):
+                    report = run_one(exp3_scenario(count, pause, snapshot, k + 1), level)
+                    problems += _problems(report)
+                    got = metrics(report.history)["recoveries"]
+                    if got and got[0]["fresh_after_ms"] is not None:
+                        times.append(got[0]["fresh_after_ms"])
+                    progress("exp3 %d entries %d s %s run %d/%d" % (count, pause, "snapshot" if snapshot else "log", k + 1, runs))
+                p = percentiles(times)
+                limited = count <= 1000
+                rows.append({"entries": count, "pause_s": pause, "path": "snapshot" if snapshot else "log", "runs": runs, "never_fresh": runs - len(times), "problems": problems[:3],
+                             "restart_to_fresh_ms": p, "limit_p99_ms": RECOVERY_P99_MS if limited else None,
+                             "pass": bool(p) and not problems and len(times) == runs and (not limited or p[99] <= RECOVERY_P99_MS)})
+    return {"experiment": "EXP-3", "question": "How long does recovery take?", "level": level, "rows": rows}
+
+
 # --- EXP-4: how long without a leader ---------------------------------------------------------------------------------
 
 
-def exp4_scenario(nodes: int, seed: int) -> dict:
-    return _base("EXP-4 on %d nodes" % nodes, nodes, seed, 12000, params={"stale_window_ms": 5000},
-                 load={"writes_per_s": 2, "queries_per_s": 10, "names": [WWW]},
-                 faults=[{"at": 3000, "do": "kill", "node": "$leader"}, {"at": 7000, "do": "restart", "node": "$leader"}])
+def exp4_scenario(nodes: int, seed: int, kills: int = 5) -> dict:
+    """Kill whoever leads, start that node again 4 s later, wait for the group to be whole, and do it again, ``kills`` times in one run."""
+    faults, at = [], 3000
+    for _ in range(kills):
+        faults += [{"at": at, "do": "kill", "node": "$now_leader"}, {"at": at + 4000, "do": "restart", "node": "$last_killed"}]
+        at += 9000
+    return _base("EXP-4 on %d nodes, %d kills" % (nodes, kills), nodes, seed, at + 2000, params={"stale_window_ms": 5000},
+                 load={"writes_per_s": 2, "queries_per_s": 10, "names": [WWW]}, faults=faults)
 
 
-def exp4(level: int, runs: int, nodes=(3, 5), progress=print) -> dict:
+def exp4(level: int, runs: int, nodes=(3, 5), kills: int = 5, progress=print) -> dict:
     rows = []
     for size in nodes:
         gaps, never, problems = [], 0, []
         for k in range(runs):
-            report = run_one(exp4_scenario(size, k + 1), level)
+            report = run_one(exp4_scenario(size, k + 1, kills), level)
             problems += _problems(report)
-            gap = leaderless_ms(report.history)
-            if gap is None:
-                never += 1
-            else:
-                gaps.append(gap)
-            if (k + 1) % 50 == 0 or level == 3:
+            for gap in leaderless_gaps(report.history):
+                if gap is None:
+                    never += 1
+                else:
+                    gaps.append(gap)
+            if (k + 1) % 20 == 0 or level == 3:
                 progress("exp4 %d nodes run %d/%d" % (size, k + 1, runs))
         p = percentiles(gaps)
-        rows.append({"nodes": size, "runs": runs, "never_a_leader": never, "problems": problems[:3], "leaderless_ms": p, "limit_p99_ms": LEADERLESS_P99_MS,
+        rows.append({"nodes": size, "runs": runs, "kills": len(gaps) + never, "never_a_leader": never, "problems": problems[:3], "leaderless_ms": p, "limit_p99_ms": LEADERLESS_P99_MS,
                      "pass": bool(p) and p[99] <= LEADERLESS_P99_MS and not never and not problems})
     return {"experiment": "EXP-4", "question": "How long is there no leader?", "level": level, "rows": rows}
 
@@ -247,10 +289,19 @@ def markdown(result: dict, conditions: dict) -> str:
         lines = ["| Nodes | Load | Runs | Changes seen | Never visible | Per node p50 / p95 / p99 / max (ms) | Visible on every node p50 / p95 / p99 / max (ms) | Limit p99 | Pass |", "|---|---|---|---|---|---|---|---|---|"]
         for r in result["rows"]:
             lines.append("| %d | %s | %d | %d | %d | %s | %s | %d ms | %s |" % (r["nodes"], r["mode"], r["runs"], r["samples"], r["never_visible"], _fmt(r["per_node_ms"]), _fmt(r["everywhere_ms"]), r["limit_p99_ms"], "yes" if r["pass"] else "NO"))
-    elif name == "EXP-4":
-        lines = ["| Nodes | Runs | No leader again | Time without a Fresh leader p50 / p95 / p99 / max (ms) | Limit p99 | Pass |", "|---|---|---|---|---|---|"]
+    elif name in ("EXP-6", "EXP-7"):
+        from .experiments_load import markdown_rows
+
+        lines = markdown_rows(result)
+    elif name == "EXP-3":
+        lines = ["| Entries | Away | Reads | Runs | Never fresh | Restart to Fresh p50 / p95 / p99 / max (ms) | Limit p99 | Pass |", "|---|---|---|---|---|---|---|---|"]
         for r in result["rows"]:
-            lines.append("| %d | %d | %d | %s | %d ms | %s |" % (r["nodes"], r["runs"], r["never_a_leader"], _fmt(r["leaderless_ms"]), r["limit_p99_ms"], "yes" if r["pass"] else "NO"))
+            lines.append("| %d | %d s | %s | %d | %d | %s | %s | %s |" % (r["entries"], r["pause_s"], "a snapshot and the log after it" if r["path"] == "snapshot" else "the whole log", r["runs"], r["never_fresh"],
+                                                                        _fmt(r["restart_to_fresh_ms"]), "%d ms" % r["limit_p99_ms"] if r["limit_p99_ms"] else "reported", "yes" if r["pass"] else "NO"))
+    elif name == "EXP-4":
+        lines = ["| Nodes | Runs | Kills of the leader | No leader again | Time without a Fresh leader p50 / p95 / p99 / max (ms) | Limit p99 | Pass |", "|---|---|---|---|---|---|---|"]
+        for r in result["rows"]:
+            lines.append("| %d | %d | %d | %d | %s | %d ms | %s |" % (r["nodes"], r["runs"], r["kills"], r["never_a_leader"], _fmt(r["leaderless_ms"]), r["limit_p99_ms"], "yes" if r["pass"] else "NO"))
     elif name == "EXP-2":
         lines = ["| Scenario | Runs | Answers by class (every node) | Authoritative or stale until W after the fault | Authoritative or stale on the majority side | Missing on the majority side | SERVFAIL before expiry | Pass |", "|---|---|---|---|---|---|---|---|"]
         for r in result["rows"]:
@@ -260,7 +311,7 @@ def markdown(result: dict, conditions: dict) -> str:
         lines = ["| Scenario | Runs | Stale answers | Age of the data p50 / p95 / p99 / max (ms) | Limit | Pass |", "|---|---|---|---|---|---|"]
         for r in result["rows"]:
             lines.append("| %s | %d | %d | %s | %d ms | %s |" % (r["scenario"], r["runs"], r["stale_answers"], _fmt(r["age_ms"]), r["limit_ms"], "yes" if r["pass"] else "NO"))
-    notes = [p for r in result["rows"] for p in r["problems"]]
+    notes = [p for r in result["rows"] for p in r.get("problems", [])]
     tail = "\n\nQuestion: %s Commit `%s`, Python %s%s, %s, load average %s." % (
         result["question"], (conditions["commit"] or "unknown")[:10], conditions["python"], (", Ray %s" % conditions["ray"]) if conditions["level"] == 3 and conditions["ray"] else "",
         conditions["platform"], ", ".join("%.1f" % x for x in conditions["load_average"] or []))
@@ -271,19 +322,37 @@ def markdown(result: dict, conditions: dict) -> str:
     return head + "\n".join(lines) + tail + "\n"
 
 
+def _load():
+    from . import experiments_load
+
+    return experiments_load
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("experiment", choices=("exp1", "exp2", "exp4", "exp5"))
+    parser.add_argument("experiment", choices=("exp1", "exp2", "exp3", "exp4", "exp5", "exp6", "exp7"))
     parser.add_argument("--level", type=int, choices=(2, 3), default=2)
     parser.add_argument("--runs", type=int, default=5, help="runs per row: seeds on the simulator, repeats on Ray")
     parser.add_argument("--nodes", default="3,5", help="group sizes for exp1 and exp4")
     parser.add_argument("--duration", type=int, default=30, help="seconds of each run of exp1 (the plan says 120)")
+    parser.add_argument("--entries", default="100,1000,10000", help="sizes of the log for exp3")
+    parser.add_argument("--pauses", default="2,10", help="seconds the node is away in exp3")
+    parser.add_argument("--kills", type=int, default=5, help="kills of the leader in each run of exp4")
+    parser.add_argument("--writes", type=int, default=1000, help="writes of each run of exp6")
+    parser.add_argument("--inflight", default="1,4,16", help="requests in flight in exp6")
+    parser.add_argument("--rates", default="500,1000,2000,4000,8000,16000", help="queries per second asked of the node in exp7")
+    parser.add_argument("--seconds", type=int, default=10, help="seconds at each rate in exp7 (the plan says 30)")
     parser.add_argument("--out", help="write result.json in this directory")
     parser.add_argument("--append", help="add the result to this results file")
     args = parser.parse_args(argv)
+    if args.experiment in ("exp6", "exp7"):
+        args.level = 3  # real sockets and real processes: there is nothing to measure on the simulator
     sizes = tuple(int(x) for x in args.nodes.split(","))
     started = time.time()
-    result = {"exp1": lambda: exp1(args.level, args.runs, sizes, args.duration), "exp2": lambda: exp2(args.level, args.runs), "exp4": lambda: exp4(args.level, args.runs, sizes),
+    result = {"exp1": lambda: exp1(args.level, args.runs, sizes, args.duration), "exp2": lambda: exp2(args.level, args.runs), "exp3": lambda: exp3(args.level, args.runs, tuple(int(x) for x in args.entries.split(",")), tuple(int(x) for x in args.pauses.split(","))),
+              "exp4": lambda: exp4(args.level, args.runs, sizes, args.kills),
+              "exp6": lambda: _load().exp6(args.runs, args.writes, tuple(int(x) for x in args.inflight.split(","))),
+              "exp7": lambda: _load().exp7(tuple(int(x) for x in args.rates.split(",")), args.seconds, args.runs),
               "exp5": lambda: exp5(args.level, args.runs)}[args.experiment]()
     result["seconds"] = round(time.time() - started)
     conditions = run_record.conditions(args.level)
