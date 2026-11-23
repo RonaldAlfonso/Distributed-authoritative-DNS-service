@@ -14,6 +14,7 @@ What it adds to the classic algorithm, all from ADR 0001:
   * a leader that steps down when a majority has not acknowledged it for `stepdown_ms`;
   * a freshness lease and the three regimes Fresh, Stale and Expired (section 4.5, DS-02).
 """
+import hashlib
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -32,6 +33,7 @@ class Config:
     stepdown_ms: int = 300
     stale_window_ms: int = 30000
     max_batch: int = 64
+    snapshot_chunk: int = 256 * 1024  # octets of a snapshot in one InstallSnapshot (AR-01 4.2)
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,10 @@ class Restored:
     voted_for: Optional[str] = None
     log: Tuple[Entry, ...] = ()
     applied: int = 0
+    # The log read back starts after ``base``: entries 1 to ``base`` were compacted away (DS-03 6.4), and ``log[0]`` is entry ``base + 1``.
+    # ``base_term`` is the term of entry ``base`` when the recovery knows it (a snapshot at ``base`` says it), else None.
+    base: int = 0
+    base_term: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +105,27 @@ class AppendEntries:
 
 
 @dataclass(frozen=True)
+class InstallSnapshot:
+    term: int
+    leader: str
+    index: int  # the last entry the snapshot includes
+    snap_term: int  # the term of that entry
+    total: int  # size of the whole snapshot in octets
+    sha256: str  # of the whole snapshot, lowercase hexadecimal
+    offset: int
+    data: bytes  # this chunk
+    done: bool
+
+
+@dataclass(frozen=True)
+class SnapshotReply:
+    term: int
+    index: int
+    next_offset: int  # where the leader should go on, the octets the follower holds in order
+    ok: bool
+
+
+@dataclass(frozen=True)
 class AppendReply:
     term: int
     success: bool
@@ -111,8 +138,11 @@ Send = Tuple[str, object]
 
 
 class RaftNode:
-    def __init__(self, node_id, peers, config, storage, rand, apply, restored=Restored()):
-        assert 0 <= restored.applied <= len(restored.log), "applied entries must be in the log"
+    def __init__(self, node_id, peers, config, storage, rand, apply, restored=Restored(), snapshots=None):
+        """``snapshots`` serves and installs snapshots (DS-03 6.4): ``latest()`` gives ``(index, term, data)`` of the newest one the node holds or
+        None, and ``install(index, term, data)`` verifies a snapshot received from the leader, replaces the state with it and returns whether it did.
+        Without it the node never compacts and cannot catch up past the log of its leader."""
+        assert restored.base <= restored.applied <= restored.base + len(restored.log), "applied entries must be in the log or in the snapshot"
         self.id = node_id
         self.peers = tuple(sorted(peers))
         self.cfg = config
@@ -120,7 +150,13 @@ class RaftNode:
         self.rand = rand
         self.apply = apply
         self.term, self.voted_for = restored.term, restored.voted_for
+        self.snapshots = snapshots
+        self.base = restored.base  # entries 1 to base are not in ``log``: a snapshot holds their effect
+        self.base_term = restored.base_term if restored.base else 0  # the term of entry ``base``, None if not known (then ``log`` is not empty)
+        assert restored.base == 0 or restored.log or restored.base_term is not None, "a log with nothing in it needs the term of its base"
         self.log: List[Entry] = list(restored.log)
+        self.snap_out: Dict[str, dict] = {}  # leader side: the snapshot being sent to each peer and how far it got
+        self.snap_in: Optional[dict] = None  # follower side: the snapshot being received
         self.quorum = (len(self.peers) + 1) // 2 + 1
 
         self.role = FOLLOWER
@@ -150,14 +186,32 @@ class RaftNode:
     # ------------------------------------------------------------------ helpers
 
     def _last_index(self):
-        return len(self.log)
+        return self.base + len(self.log)
 
     def last_index(self):
         """The index of the last entry in the log, for the status view."""
         return self._last_index()
 
+    def _entry(self, index):
+        return self.log[index - self.base - 1]
+
     def _term_at(self, index):
-        return self.log[index - 1].term if index > 0 else 0
+        """The term of an entry, 0 before the first. None for ``base`` when it is not known; the entries before ``base`` are not held."""
+        if index == 0:
+            return 0
+        if index == self.base:
+            return self.base_term
+        assert index > self.base, "entry %d was compacted" % index
+        return self.log[index - self.base - 1].term
+
+    def compact(self, upto):
+        """Drop the entries up to ``upto`` from memory, once a snapshot holds their effect. Only applied entries go (DS-03 6.4)."""
+        upto = min(upto, self.last_applied)
+        if upto <= self.base:
+            return
+        self.base_term = self._term_at(upto)
+        del self.log[:upto - self.base]
+        self.base = upto
 
     def _reset_election(self, now):
         self.election_deadline = now + self.rand(self.cfg.election_min_ms, self.cfg.election_max_ms)
@@ -183,7 +237,7 @@ class RaftNode:
     def _apply_committed(self):
         while self.last_applied < self.commit_index:
             self.last_applied += 1
-            self.apply(self.last_applied, self.log[self.last_applied - 1])
+            self.apply(self.last_applied, self._entry(self.last_applied))
 
     # ------------------------------------------------------------------ freshness
 
@@ -231,7 +285,7 @@ class RaftNode:
         if self.role != LEADER:
             return None, []
         index = self._append([Entry(self.term, command)])
-        out = [self._append_message(p, now) for p in self.peers]
+        out = [m for m in (self._append_message(p, now) for p in self.peers) if m is not None]
         self._advance_commit()
         return index, out
 
@@ -240,6 +294,10 @@ class RaftNode:
             return self._on_append(now, src, msg)
         if isinstance(msg, AppendReply):
             return self._on_append_reply(now, src, msg)
+        if isinstance(msg, InstallSnapshot):
+            return self._on_install_snapshot(now, src, msg)
+        if isinstance(msg, SnapshotReply):
+            return self._on_snapshot_reply(now, src, msg)
         if isinstance(msg, PreVote):
             return self._on_prevote(now, src, msg)
         if isinstance(msg, PreVoteReply):
@@ -336,15 +394,94 @@ class RaftNode:
         return self._last_index()
 
     def _append_message(self, peer, now):
+        """What to send a peer: the entries after its ``next_index``, or the snapshot if the leader no longer holds the entry it needs.
+        None if neither can be sent."""
         prev = self.next_index[peer] - 1
-        entries = tuple(self.log[prev:prev + self.cfg.max_batch])
+        if prev == self.base and self.base_term is None and self.snapshots is not None:
+            latest = self.snapshots.latest()
+            if latest is not None and latest[0] == self.base:
+                self.base_term = latest[1]  # the term of the entry the snapshot ends with: a node restarted from disk learns it here
+        if prev < self.base or (prev == self.base and self.base_term is None):
+            return self._snapshot_message(peer, now)
+        self.snap_out.pop(peer, None)
+        entries = tuple(self.log[prev - self.base:prev - self.base + self.cfg.max_batch])
         ready = self.commit_index >= self.term_start_index
         return peer, AppendEntries(self.term, self.id, prev, self._term_at(prev), entries,
                                    self.commit_index, ready, now)
 
     def _broadcast(self, now):
         self.next_heartbeat = now + self.cfg.heartbeat_ms
-        return [self._append_message(p, now) for p in self.peers]
+        return [m for m in (self._append_message(p, now) for p in self.peers) if m is not None]
+
+    # ------------------------------------------------------------------ snapshots (DS-03 6.4)
+
+    def _snapshot_message(self, peer, now):
+        latest = self.snapshots.latest() if self.snapshots is not None else None
+        if latest is None or latest[0] < self.base:
+            return None  # nothing to send: the peer waits (a leader compacts only after it holds a snapshot, so this does not happen)
+        index, term, data = latest
+        sending = self.snap_out.get(peer)
+        if sending is None or sending["index"] != index:
+            sending = self.snap_out[peer] = {"index": index, "term": term, "data": data, "offset": 0, "sha": hashlib.sha256(data).hexdigest()}
+        offset = sending["offset"]
+        chunk = data[offset:offset + self.cfg.snapshot_chunk]
+        return peer, InstallSnapshot(self.term, self.id, index, term, len(data), sending["sha"], offset, chunk, offset + len(chunk) >= len(data))
+
+    def _on_snapshot_reply(self, now, src, m):
+        if m.term > self.term:
+            self._become_follower(m.term)
+            return []
+        sending = self.snap_out.get(src)
+        if self.role != LEADER or m.term < self.term or sending is None or sending["index"] != m.index:
+            return []
+        if not m.ok:
+            sending["offset"] = 0  # the follower refused what it got: start again
+        else:
+            sending["offset"] = min(m.next_offset, len(sending["data"]))
+        if m.ok and sending["offset"] >= len(sending["data"]):  # all of it arrived and was installed
+            self.match_index[src] = max(self.match_index[src], m.index)
+            self.next_index[src] = max(self.next_index[src], m.index + 1)
+            del self.snap_out[src]
+        reply = self._append_message(src, now)
+        return [reply] if reply is not None else []
+
+    def _on_install_snapshot(self, now, src, m):
+        if m.term < self.term:
+            return [(src, SnapshotReply(self.term, m.index, 0, False))]
+        if m.term > self.term or self.role != FOLLOWER:
+            self._become_follower(m.term)
+        self.leader_id = m.leader
+        self.last_leader_contact = now
+        self._reset_election(now)
+        self.prevote_term = None
+        # A log that already holds the entry the snapshot ends with, in the same term, holds everything before it (log matching): the entries
+        # up to it are committed, and the node applies them from its own log. Nothing to install.
+        if m.index <= self.last_applied or (m.index > self.base and m.index <= self._last_index() and self._term_at(m.index) == m.snap_term):
+            self.snap_in = None
+            if m.index > self.commit_index:
+                self.commit_index = m.index
+                self._apply_committed()
+            return [(src, SnapshotReply(self.term, m.index, m.total, True))]
+        incoming = self.snap_in
+        if incoming is None or incoming["index"] != m.index or incoming["sha"] != m.sha256:
+            if m.offset != 0:
+                return [(src, SnapshotReply(self.term, m.index, 0, True))]  # a chunk of one I do not hold: from the start
+            incoming = self.snap_in = {"index": m.index, "sha": m.sha256, "total": m.total, "buffer": bytearray()}
+        if m.offset != len(incoming["buffer"]):
+            return [(src, SnapshotReply(self.term, m.index, len(incoming["buffer"]), True))]  # not the chunk I wait for: say where I am
+        incoming["buffer"] += m.data
+        if not m.done:
+            return [(src, SnapshotReply(self.term, m.index, len(incoming["buffer"]), True))]
+        data, self.snap_in = bytes(incoming["buffer"]), None
+        if len(data) != incoming["total"] or hashlib.sha256(data).hexdigest() != incoming["sha"]:
+            return [(src, SnapshotReply(self.term, m.index, 0, False))]
+        if self.snapshots is None or not self.snapshots.install(m.index, m.snap_term, data):
+            return [(src, SnapshotReply(self.term, m.index, 0, False))]
+        self.log = []  # the snapshot replaces the log: what the node had is behind it or does not agree with it
+        self.base, self.base_term = m.index, m.snap_term
+        self.commit_index = self.last_applied = m.index
+        self.announced_commit = max(self.announced_commit, m.index)
+        return [(src, SnapshotReply(self.term, m.index, m.total, True))]
 
     def _on_append(self, now, src, m):
         if m.term < self.term:
@@ -359,20 +496,24 @@ class RaftNode:
         last = self._last_index()
         if m.prev_index > last:
             return [(src, AppendReply(self.term, False, 0, m.sent_at, last + 1))]
-        if m.prev_index > 0 and self._term_at(m.prev_index) != m.prev_term:
+        # Below ``base`` the entries are committed and compacted: they agree with the leader's, so there is nothing to check (log matching).
+        known = self._term_at(m.prev_index) if m.prev_index >= self.base else None
+        if m.prev_index > 0 and known is not None and known != m.prev_term:
             first = m.prev_index
-            conflict = self._term_at(first)
-            while first > 1 and self._term_at(first - 1) == conflict:
+            conflict = known
+            while first > self.base + 1 and self._term_at(first - 1) == conflict:
                 first -= 1
             return [(src, AppendReply(self.term, False, 0, m.sent_at, first))]
 
         for k, entry in enumerate(m.entries):
             index = m.prev_index + 1 + k
+            if index <= self.base:
+                continue  # compacted, so committed and the same
             if index <= self._last_index():
                 if self._term_at(index) == entry.term:
                     continue
                 assert index > self.commit_index, "a committed entry would be overwritten"
-                del self.log[index - 1:]
+                del self.log[index - self.base - 1:]
             self._append(list(m.entries[k:]))
             break
 
@@ -398,14 +539,16 @@ class RaftNode:
             self.next_index[src] = max(self.next_index[src], self.match_index[src] + 1)
             self._advance_commit()
             if self.next_index[src] <= self._last_index():
-                return [self._append_message(src, now)]
+                more = self._append_message(src, now)
+                return [more] if more is not None else []
             return []
         self.next_index[src] = max(1, min(m.hint, self.next_index[src] - 1))
-        return [self._append_message(src, now)]
+        retry = self._append_message(src, now)
+        return [retry] if retry is not None else []
 
     def _advance_commit(self):
         for index in range(self._last_index(), self.commit_index, -1):
-            if self.log[index - 1].term != self.term:
+            if self._entry(index).term != self.term:
                 break  # only entries of the current term are counted (Raft, section 5.4.2)
             replicas = 1 + sum(1 for p in self.peers if self.match_index.get(p, 0) >= index)
             if replicas >= self.quorum:
