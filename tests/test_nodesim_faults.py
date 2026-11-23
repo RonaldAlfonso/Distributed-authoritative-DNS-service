@@ -241,3 +241,48 @@ class DamageDiskTest(unittest.TestCase):
             sim.damage_disk(leader, "damage_snapshot")  # nothing writes a snapshot yet
         with self.assertRaises(ValueError):
             sim.damage_disk(leader, "burn")
+
+
+class FailingDiskTest(unittest.TestCase):
+    """SC-13 in the node simulator: a write that fails stops the node, which says why and lets its data expire."""
+
+    def test_a_node_whose_disk_fails_stops_with_the_reason_and_goes_stale_then_expired(self):
+        sim, leader = stable(seed=4, config=raft.Config(stale_window_ms=3000))
+        victim = next(i for i in sim.ids if i != leader)
+        sim.fail_after(victim, 1)
+        for k in range(3):
+            put = ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(bytes([10, 3, 0, k]))]))))
+            req = sim.admin(leader, put, "f-%d" % k)
+            self.assertTrue(sim.run_until(lambda: bool(sim.outcomes(req)), 3000))
+        self.assertEqual([s["node"] for s in sim.stops], [victim])
+        self.assertIn("disk failure", sim.stops[0]["reason"])
+        self.assertIn("disk failure", sim.read(victim)["stopped"])  # the status view says why
+        sim.run_for(600)  # the lease it still held runs out
+        self.assertEqual(sim.regime_of(victim), "stale")
+        sim.run_for(3500)
+        self.assertEqual(sim.regime_of(victim), "expired")
+        self.assertEqual(sim.query(victim, "www.example.com.")["rcode"], 2)
+        self.assertEqual(sim.violations, [])  # the failure was asked for
+        self.assertEqual(sim.regime_of(leader), "fresh")  # the others go on
+
+    def test_a_node_that_stops_when_nobody_made_its_disk_fail_is_a_violation(self):
+        sim, leader = stable(seed=4)
+        victim = next(i for i in sim.ids if i != leader)
+        sim.files[victim].fail_after(0)  # behind the simulator's back
+        put = ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(b"\x0a\x03\x00\x01")]))))
+        req = sim.admin(leader, put, "g")
+        sim.run_until(lambda: bool(sim.outcomes(req)), 3000)
+        self.assertTrue(any("stopped" in v for v in sim.violations))
+        self.assertEqual(sim.stops, [])
+
+    def test_a_node_that_is_killed_and_started_again_is_whole(self):
+        sim, leader = stable(seed=4)
+        victim = next(i for i in sim.ids if i != leader)
+        sim.fail_after(victim, 0)
+        put = ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(b"\x0a\x03\x00\x02")]))))
+        req = sim.admin(leader, put, "h")
+        sim.run_until(lambda: bool(sim.outcomes(req)), 3000)
+        sim.crash(victim)
+        sim.restart(victim)
+        self.assertNotIn(victim, sim.stopped)
+        self.assertTrue(sim.run_until(lambda: sim.regime_of(victim) == "fresh", 15000))

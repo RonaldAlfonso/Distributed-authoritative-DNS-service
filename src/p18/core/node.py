@@ -50,6 +50,7 @@ from p18.ports.sink import NullSink
 from . import msg, ops, raft
 from .names import Name
 from .state import NOOP_COMMAND, OP, ReplicatedState, command_from_bytes, command_to_bytes, encode_entry, make_operation_command
+from .store import Hint, Snapshot, decode_snapshot
 from .view import Regime, View, regime
 
 INF = 2**62
@@ -66,6 +67,9 @@ class NodeConfig:
     admin_timeout_ms: int = 5000
     view_refresh_ms: int = 50
     max_entry_bytes: int = 1_000_000
+    snapshot_every: int = 1000  # entries applied since the last snapshot that make the node take one (DS-03 6.4); 0: never
+    log_keep: int = 1000  # entries before the newest snapshot that stay in the log, so that a node a little behind needs no snapshot
+    hint_every_ms: int = 1000  # tau: the longest between two writes of the hint while the node is fresh (DS-03 6.3)
 
 
 # --- events --------------------------------------------------------------------------------------
@@ -74,6 +78,7 @@ class NodeConfig:
 @dataclass(frozen=True, slots=True)
 class Tick:
     now_ms: float
+    wall_ms: float = 0.0  # the wall clock, for the hint file; 0 if the runtime does not give it, and then no hint is written
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,10 +161,13 @@ class _Waiter:
 
 
 class NodeCore:
-    def __init__(self, config: NodeConfig, storage, rand, sink=None, restored: raft.Restored | None = None, state: ReplicatedState | None = None) -> None:
+    def __init__(self, config: NodeConfig, storage, rand, sink=None, restored: raft.Restored | None = None, state: ReplicatedState | None = None,
+                 last_current_ms: int | None = None) -> None:
         """``restored`` is what the node read back from its disk (term, vote, log, and ``applied``, the index up to which
         its state already holds the entries); it defaults to a new node. ``state`` is that state, rebuilt from a
-        snapshot, and is required exactly when ``restored.applied`` is not zero."""
+        snapshot, and is required exactly when ``restored.applied`` is not zero. ``last_current_ms`` is the wall-clock time at which
+        the node was last fresh, from the hint (DS-03 6.5 step 6): a node that restarts with state starts Stale if that is within the stale
+        window and Expired if it is older or unknown, as DS-02 5.1 says; a node with nothing applied starts Starting."""
         self.cfg = config
         self.sink = sink or NullSink()
         restored = restored if restored is not None else raft.Restored()
@@ -168,13 +176,23 @@ class NodeCore:
             raise ValueError("the restored log says %d entries are applied, but the state holds %d" % (restored.applied, self.state.last_applied))
         self.sender = msg.Sender(config.cluster, config.node_id, config.boot_ms, config.key)
         self.tracker = msg.PeerTracker()
-        self.raft = raft.RaftNode(config.node_id, config.peers, config.raft, storage, rand, self._apply, restored)
+        self.storage = storage
+        self.on_state_replaced = None  # called with the new state after a snapshot from the leader replaced it (the simulator watches the state)
+        self._restored_last_current_ms = last_current_ms
+        self._latest_snapshot: tuple | None = None  # (index, term, bytes) of the newest snapshot file this node holds, read when first needed
+        self._last_snapshot = max(restored.applied if restored.base else 0, restored.base)  # the index of the newest snapshot this node holds, taken or installed
+        indexes = storage.snapshot_indexes() if hasattr(storage, "snapshot_indexes") else []
+        if indexes:
+            self._last_snapshot = indexes[-1]
+        self._hint_at: float | None = None
+        self._hint_fresh = False
+        self.raft = raft.RaftNode(config.node_id, config.peers, config.raft, storage, rand, self._apply, restored, snapshots=_Snapshots(self))
         self.counters: Counter = Counter()
         self.divergent: set = set()
         self._waiters: dict[int, _Waiter] = {}
         self._out: list = []
         self._stopped = False
-        self._starting = True
+        self._starting = restored.applied == 0  # with state loaded the node is Stale or Expired from the start (``start``), with none it knows nothing
         self._last_current = 0
         self._view: View | None = None
         self._signature = None
@@ -183,9 +201,16 @@ class NodeCore:
 
     # --- the interface -----------------------------------------------------------------------
 
-    def start(self, now_ms: float) -> list:
-        """The first view: Starting, so the node answers SERVFAIL until it has been fresh."""
+    def start(self, now_ms: float, wall_ms: float = 0.0) -> list:
+        """The first view. With nothing loaded it is Starting: the node answers SERVFAIL until it has been fresh once. With state loaded from a
+        snapshot and the hint it is Stale if the node was fresh within the stale window and Expired if longer ago or never known (DS-02 5.1)."""
         self._out = []
+        if not self._starting:
+            window = self.raft.cfg.stale_window_ms
+            known = self._restored_last_current_ms
+            age = wall_ms - known if known is not None and wall_ms >= known else None
+            self._last_current = now_ms - age if age is not None and age <= window else now_ms - window - 1
+            self.raft.last_current = self._last_current
         self._refresh(now_ms, force=True)
         return self._take()
 
@@ -210,6 +235,7 @@ class NodeCore:
             else:
                 self._count("unknown_event")
             self._refresh(getattr(event, "now_ms", 0))
+            self._maintain(event)
         except (AssertionError, ValueError, OSError) as failure:  # an invariant of the log or the state broke, or the disk failed: stop, do not guess
             self._stopped = True
             self._out.append(Stop("%s: %s" % (type(failure).__name__, failure)))
@@ -381,7 +407,11 @@ class NodeCore:
                 entries.append(raft.Entry(term, command_to_bytes(command) if command.kind == OP else None))
             return raft.AppendEntries(message.term, message.leader, message.prev_index, message.prev_term, tuple(entries),
                                       message.commit, message.ready, message.sent_us / 1000)
-        self._count("frame_dropped", reason="unsupported_type")  # snapshots arrive with layer L4
+        if isinstance(message, msg.InstallSnapshot):
+            return raft.InstallSnapshot(message.term, message.leader, message.index, message.snap_term, message.total, message.sha256, message.offset, message.data, message.done)
+        if isinstance(message, msg.SnapshotReply):
+            return raft.SnapshotReply(message.term, message.index, message.next_offset, message.ok)
+        self._count("frame_dropped", reason="unsupported_type")
         return None
 
     def _to_wire(self, message, shorten: int | None = None):
@@ -395,6 +425,10 @@ class NodeCore:
             return msg.VoteReply(message.term, message.granted)
         if isinstance(message, raft.AppendReply):
             return msg.AppendReply(message.term, message.success, message.match_index, round(message.sent_at * 1000), message.hint)
+        if isinstance(message, raft.InstallSnapshot):
+            return msg.InstallSnapshot(message.term, message.leader, message.index, message.snap_term, message.total, message.sha256, message.offset, message.data, message.done)
+        if isinstance(message, raft.SnapshotReply):
+            return msg.SnapshotReply(message.term, message.index, message.next_offset, message.ok)
         entries = message.entries if shorten is None else message.entries[:shorten]
         wire = tuple((message.prev_index + 1 + k, e.term, command_from_bytes(e.command)) for k, e in enumerate(entries))
         if any(command.malformed for _, _, command in wire):
@@ -473,6 +507,42 @@ class NodeCore:
             self.sink.metric("node_fresh", 1 if fresh else 0, {"node": self.cfg.node_id})
         self._was_fresh = fresh
 
+    # --- snapshots and the hint (DS-03 6.3, 6.4) ---------------------------------------------
+
+    def _maintain(self, event) -> None:
+        """After an event: take a snapshot when enough entries were applied since the last one, and on a tick write the hint."""
+        r = self.raft
+        if self.cfg.snapshot_every and r.last_applied - self._last_snapshot >= self.cfg.snapshot_every and hasattr(self.storage, "save_snapshot"):
+            self._take_snapshot()
+        if isinstance(event, Tick) and event.wall_ms and hasattr(self.storage, "save_hint"):
+            self._write_hint(event.now_ms, event.wall_ms)
+
+    def _take_snapshot(self) -> None:
+        """Write the applied state as a snapshot, then drop from memory and from the files the log that is far enough behind it. The
+        snapshot is durable before anything is dropped."""
+        r = self.raft
+        index = r.last_applied
+        term = r._term_at(index)
+        self.storage.save_snapshot(Snapshot(index, term, self.state.snapshot_body()))
+        self._last_snapshot, self._latest_snapshot = index, None
+        keep = max(0, index - self.cfg.log_keep)
+        r.compact(keep)
+        if hasattr(self.storage, "compact"):
+            self.storage.compact(keep + 1)
+        self._count("snapshot_taken")
+        self.sink.log({"event": "snapshot", "node": self.cfg.node_id, "index": index, "term": term, "log_from": r.base + 1})
+
+    def _write_hint(self, now: float, wall: float) -> None:
+        """Replace the hint at most every tau while fresh, and once when the node stops being fresh (DS-03 6.3). ``last_current_ms`` is the wall
+        time of the end of the last lease: now while fresh, earlier after."""
+        fresh = now < self._fresh_until(now)
+        due = self._hint_at is None or now - self._hint_at >= self.cfg.hint_every_ms
+        if (fresh and due) or (not fresh and self._hint_fresh):
+            last = self._last_current if not fresh else now
+            self.storage.save_hint(Hint(max(0, int(wall - (now - last))), self.raft.commit_index))
+            self._hint_at = now
+        self._hint_fresh = fresh
+
     # --- small helpers -----------------------------------------------------------------------
 
     def _reply(self, req_id, outcome: AdminOutcome) -> None:
@@ -488,6 +558,50 @@ class NodeCore:
         return out
 
 
+class _Snapshots:
+    """What the log needs of the snapshots (DS-03 6.4): the newest one, to send it, and the installation of one received."""
+
+    def __init__(self, core: "NodeCore") -> None:
+        self._core = core
+
+    def latest(self):
+        core = self._core
+        if not hasattr(core.storage, "snapshot_indexes"):
+            return None
+        indexes = core.storage.snapshot_indexes()
+        if not indexes:
+            return None
+        if core._latest_snapshot is None or core._latest_snapshot[0] != indexes[-1]:
+            data = core.storage.snapshot_file(indexes[-1])
+            snapshot, error = decode_snapshot(data or b"")
+            if snapshot is None:
+                return None  # not whole: nothing to send (a node does not compact on a snapshot it cannot read back)
+            core._latest_snapshot = (snapshot.index, snapshot.term, data)
+        return core._latest_snapshot
+
+    def install(self, index: int, term: int, data: bytes) -> bool:
+        """Verify a snapshot from the leader (DS-03 6.4): the envelope and its SHA-256, the zones against their hashes and the serials against
+        the versions, then write it, replace the log, and swap the state in one step. False, and nothing changed, if anything is wrong."""
+        core = self._core
+        snapshot, error = decode_snapshot(data)
+        if snapshot is None or snapshot.index != index or snapshot.term != term:
+            core._count("snapshot_refused", reason="envelope")
+            return False
+        state, problem = ReplicatedState.from_snapshot(snapshot.state)
+        if state is None or state.last_applied != index:
+            core._count("snapshot_refused", reason="state")
+            return False
+        core.storage.install_snapshot(snapshot)
+        core.state = state
+        core._last_snapshot, core._latest_snapshot = index, (index, term, data)
+        core.divergent.clear()
+        core._count("snapshot_installed")
+        core.sink.log({"event": "snapshot_installed", "node": core.cfg.node_id, "index": index, "term": term})
+        if core.on_state_replaced is not None:
+            core.on_state_replaced(state)
+        return True
+
+
 # --- a restart -----------------------------------------------------------------------------------
 
 
@@ -500,7 +614,7 @@ def rebuild_state(restored: raft.Restored, snapshot: tuple[int, bytes] | None = 
     ``restored.applied``: the entries the node knew were committed when it stopped (the commit hint). Raft is told
     that the state holds them, so they are not applied twice. With no snapshot and no hint nothing is applied, and
     the node waits for a leader to announce the commit. An error means that the snapshot does not fit the log, and
-    the node must not start. Until compaction (layer L4) the log starts at entry 1.
+    the node must not start. The log starts after ``restored.base`` (what compaction removed).
     """
     state = ReplicatedState()
     if snapshot is not None:
@@ -510,12 +624,14 @@ def rebuild_state(restored: raft.Restored, snapshot: tuple[int, bytes] | None = 
             return None, "the snapshot at %d cannot be restored: %s" % (at, error)
         if state.last_applied != at:
             return None, "the snapshot at %d holds the state at %d" % (at, state.last_applied)
-        if at > len(restored.log):
-            return None, "the snapshot is at %d, but the log ends at %d" % (at, len(restored.log))
+        if at > restored.base + len(restored.log):
+            return None, "the snapshot is at %d, but the log ends at %d" % (at, restored.base + len(restored.log))
+    if state.last_applied < restored.base:
+        return None, "the log starts after entry %d, but the state holds only %d" % (restored.base, state.last_applied)
     for index in range(state.last_applied + 1, restored.applied + 1):
-        entry = restored.log[index - 1]
+        entry = restored.log[index - restored.base - 1]
         state.apply(index, entry.term, command_from_bytes(entry.command))
-    return (raft.Restored(restored.term, restored.voted_for, restored.log, state.last_applied), state), None
+    return (raft.Restored(restored.term, restored.voted_for, restored.log, state.last_applied, restored.base, restored.base_term), state), None
 
 
 def _counter_name(key) -> str:
