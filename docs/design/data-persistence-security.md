@@ -377,6 +377,8 @@ Each node keeps the file on its own disk, next to the store (`p18.adapters.audit
 
 A node counts failed authentications per remote address. After 20 failures in one minute it answers `rate_limited` to that address for the next minute without checking signatures. This bounds the cost of guessing and of flooding with bad signatures.
 
+Built (`p18.core.auth.FailureLimit`, used by the endpoint with the node's wall clock): a failure is `unauthenticated` or `bad_time`. A `forbidden` refusal does not count, since its signature was right. A blocked address is refused before its body is read, and its request is still audited (8.5), so a flood from one address costs one audit record per request but no signature check. A good request does not wipe the count, and when the block ends the count starts again. At most 4096 addresses are watched: past that, the ones whose failures are older than the window are forgotten first, then the ones watched longest, so many addresses cannot make the table grow without end. The count is per node and lives in memory: a restart forgets it.
+
 ### 8.7 Messages between nodes (R4.5)
 
 In the first delivery the nodes are Ray actors and the messages travel on Ray's own channel, whose security we do not rely on [assumption: a trusted cluster network]. The transport port of AR-01 carries messages with the sender, a sequence number and an HMAC under one cluster key, so the second delivery can authenticate frames on real sockets. The mechanism is the one of 8.2.
