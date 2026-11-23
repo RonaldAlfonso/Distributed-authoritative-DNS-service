@@ -59,6 +59,9 @@ class SinkTest(unittest.TestCase):
         self.assertEqual(len(memory.records), 1)
 
 
+ZONE_ = "example.test."
+
+
 def history(**fields):
     base = dict(name="h", end=1000, stale_window_ms=5000, zone="example.test.", nodes=("n0", "n1"), aliases={"$leader": "n0"})
     base.update(fields)
@@ -180,6 +183,94 @@ class AssertionChecksTest(unittest.TestCase):
         self.assertTrue(self.check(spec, writes=writes).ok)
         self.assertFalse(self.check({**spec, "between": [0, 200]}, writes=writes).ok)
         self.assertTrue(self.check({**spec, "id": "never sent"}, writes=writes).ok)
+
+
+class SerialAfterARestartTest(unittest.TestCase):
+    """INV-8: the serial of a node never goes down while it runs; after a restart it may go back by what its commit hint lags (DS-03 6.3)."""
+
+    def run_inv8(self, answers, restart_at=None, versions=((0, 1), (1000, 5), (2000, 9))):
+        from p18.core.scenario_judge import invariants
+
+        # versions: (time, version) of what the group committed; the samples carry them as the highest commit seen and as the version of the zone
+        samples = [{"t": t, "nodes": {"n0": {"regime": "fresh", "role": "leader", "term": 1, "commit": v, "applied": v, "digests": ((ZONE_, v, "h"),)}}, "leaders": ["n0"]} for t, v in versions]
+        queries = [{"t": t, "node": "n1", "name": ZONE_, "qtype": 6, "regime": regime, "rcode": 0, "aa": True, "ede": None, "answers": (), "serial": serial} for t, serial, regime in answers]
+        faults = [{"t": restart_at, "do": "restart", "node": "n1"}] if restart_at is not None else []
+        return invariants(history(zone=ZONE_, samples=samples, queries=queries, faults=faults, end=5000)).get("INV-8", [])
+
+    def test_a_serial_that_goes_back_while_the_node_runs_is_a_violation(self):
+        self.assertTrue(self.run_inv8([(2500, 9, "fresh"), (2600, 5, "fresh")]))
+
+    def test_after_a_restart_it_may_go_back_to_what_was_committed_before_the_last_tau(self):
+        # it answered 9 at 3000; version 5 was committed at 1000, more than tau (1000) plus the slack before: going back to 5 is allowed, to 1 is not
+        self.assertEqual(self.run_inv8([(3000, 9, "fresh"), (3600, 5, "stale")], restart_at=3300), [])
+        broken = self.run_inv8([(3000, 9, "fresh"), (3600, 1, "stale")], restart_at=3300)
+        self.assertTrue(broken)
+        self.assertIn("after a restart", broken[0])
+
+    def test_a_restart_before_the_first_answer_does_not_excuse_a_fall_later(self):
+        self.assertTrue(self.run_inv8([(3000, 9, "fresh"), (3600, 5, "stale")], restart_at=2000))
+
+    def test_a_restart_changes_nothing_when_the_serial_does_not_go_back(self):
+        self.assertEqual(self.run_inv8([(3000, 5, "fresh"), (3600, 9, "fresh")], restart_at=3300), [])
+
+
+class PropagationCheckTest(unittest.TestCase):
+    def check(self, delays, limit=500, tolerance=0):
+        from p18.core.scenario_judge import evaluate
+
+        accepted = lambda version: AdminOutcome("accepted", "applied", version, version)
+        writes = {"w%d" % i: [(1000 + i * 100, "n0", accepted(5 + i))] for i in range(len(delays))}
+        queries = []
+        for i, delay in enumerate(delays):
+            at = 1000 + i * 100 + delay
+            queries += [{"t": at, "node": "n0", "name": "example.test.", "qtype": 6, "regime": "fresh", "rcode": 0, "aa": True, "ede": None, "answers": (), "serial": 5 + i}]
+        return evaluate(history(end=10000, writes=writes, queries=queries, nodes=("n0",), tolerance_ms=tolerance), {"check": "propagation", "p99_ms": limit}, {})
+
+    def test_the_p99_of_the_time_to_be_visible_must_be_within_the_limit(self):
+        self.assertTrue(self.check([20, 50, 100]).ok)
+        slow = self.check([20, 50, 900])
+        self.assertFalse(slow.ok)
+        self.assertIn("p99 900", slow.detail)
+        self.assertTrue(self.check([20, 50, 520], tolerance=200).ok)  # on Ray the limit grows by the tolerance
+
+    def test_a_change_that_is_never_seen_fails(self):
+        result = self.check([20, 50, 100])
+        from p18.core.scenario_judge import evaluate
+
+        h = history(end=10000, writes={"w": [(1000, "n0", AdminOutcome("accepted", "applied", 9, 9))]}, queries=[], nodes=("n0",))
+        self.assertFalse(evaluate(h, {"check": "propagation", "p99_ms": 500}, {}).ok)
+        self.assertTrue(result.ok)
+
+
+class StoppedCheckTest(unittest.TestCase):
+    def check(self, stops, **spec):
+        from p18.core.scenario_judge import evaluate
+
+        return evaluate(history(stops=stops), {"check": "stopped", "node": "n1", **spec}, {})
+
+    def test_the_node_must_have_stopped_and_for_the_reason_given(self):
+        stop = {"t": 5, "node": "n1", "reason": "OSError: injected disk failure"}
+        self.assertTrue(self.check([stop]).ok)
+        self.assertTrue(self.check([stop], reason="disk failure").ok)
+        self.assertFalse(self.check([stop], reason="invariant").ok)
+        self.assertIn("did not stop", self.check([]).detail)
+        self.assertIn("did not stop", self.check([{**stop, "node": "n2"}]).detail)
+
+
+class CounterCheckTest(unittest.TestCase):
+    def check(self, counters, **spec):
+        from p18.core.scenario_judge import evaluate
+
+        return evaluate(history(counters=counters), {"check": "counter", "node": "n1", "name": "snapshot_installed", **spec}, {})
+
+    def test_the_counter_must_be_within_the_bounds(self):
+        counters = {"n1": {"snapshot_installed": 2}}
+        self.assertTrue(self.check(counters, at_least=1).ok)
+        self.assertTrue(self.check(counters, at_most=2).ok)
+        self.assertFalse(self.check(counters, at_least=3).ok)
+        self.assertFalse(self.check(counters, at_most=1).ok)
+        self.assertTrue(self.check({"n1": {}}, at_most=0).ok)  # never counted is zero
+        self.assertIn("no counters", self.check({}, at_least=0).detail)
 
 
 class RefusedToStartCheckTest(unittest.TestCase):

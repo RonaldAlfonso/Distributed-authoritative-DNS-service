@@ -14,11 +14,12 @@
   ],
   "load": {
     "writes_per_s": 5,
-    "queries_per_s": 10,
+    "queries_per_s": 50,
     "names": [
       "www.example.test."
     ],
-    "pairs": true
+    "pairs": true,
+    "soa_only": true
   },
   "faults": [
     {
@@ -67,6 +68,10 @@
       "check": "converged",
       "within_ms": 5000,
       "after": 25000
+    },
+    {
+      "check": "propagation",
+      "p99_ms": 500
     }
   ]
 }

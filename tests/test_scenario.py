@@ -61,6 +61,21 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(scenario.levels, (3,))
         self.assertEqual(parse_scenario(GOOD)[0].levels, (2, 3))
 
+    def test_the_parameters_of_the_node_and_the_counter_check_are_accepted(self):
+        obj = bad(params={"stale_window_ms": 5000, "snapshot_every": 10, "log_keep": 12, "hint_every_ms": 500, "segment_size": 300, "snapshot_chunk": 64},
+                  faults=[{"at": 1, "do": "damage_disk", "node": "n0", "how": "damage_all_snapshots"}],
+                  expect=[{"check": "counter", "node": "n0", "name": "snapshot_installed", "at_least": 1, "at_most": 1}])
+        self.assertIsNone(parse_scenario(obj)[1])
+
+    def test_names_known_only_when_the_action_runs_and_the_propagation_check_are_accepted(self):
+        obj = bad(faults=[{"at": 1, "do": "kill", "node": "$now_leader"}, {"at": 2, "do": "restart", "node": "$last_killed"}], expect=[{"check": "propagation", "p99_ms": 500}])
+        self.assertIsNone(parse_scenario(obj)[1])
+
+    def test_a_failing_disk_a_slow_disk_and_a_stop_are_accepted(self):
+        obj = bad(levels=[3], faults=[{"at": 1, "do": "fail_after", "node": "n1", "writes": 5}, {"at": 2, "do": "slow", "node": "n2", "ms": 200}],
+                  load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "until_ms": 5000}, expect=[{"check": "stopped", "node": "n1", "reason": "disk failure"}, {"check": "stopped", "node": "n1"}])
+        self.assertIsNone(parse_scenario(obj)[1])
+
     def test_the_storage_faults_are_accepted(self):
         obj = bad(faults=[{"at": 1, "do": "crash_at", "node": "$leader", "point": "after_log_flush", "nth": 2}, {"at": 2, "do": "damage_disk", "node": "$follower", "how": "cut_last_record"}],
                   expect=[{"check": "refused_to_start", "node": "$follower", "code": "damaged_log"}])
@@ -140,6 +155,19 @@ class ParseTest(unittest.TestCase):
             "damage without a node": (bad(faults=[{"at": 1, "do": "damage_disk", "how": "flip_byte"}]), "missing field"),
             "a refusal without a reason": (bad(expect=[{"check": "refused_to_start", "node": "n0"}]), "missing field"),
             "a refusal with an empty reason": (bad(expect=[{"check": "refused_to_start", "node": "n0", "code": ""}]), "code"),
+            "a node parameter of zero": (bad(params={"snapshot_every": 0}), "params"),
+            "a counter without a bound": (bad(expect=[{"check": "counter", "node": "n0", "name": "snapshot_installed"}]), "at_least or at_most"),
+            "a counter without a name": (bad(expect=[{"check": "counter", "node": "n0", "name": "", "at_least": 1}]), "name"),
+            "a counter bound that is not a count": (bad(expect=[{"check": "counter", "node": "n0", "name": "x", "at_least": -1}]), "at_least or at_most"),
+            "a propagation without a time": (bad(expect=[{"check": "propagation"}]), "missing field"),
+            "a propagation time of zero": (bad(expect=[{"check": "propagation", "p99_ms": 0}]), "p99_ms"),
+            "writes that are not a count": (bad(faults=[{"at": 1, "do": "fail_after", "node": "n0", "writes": -1}]), "writes"),
+            "failing without a node": (bad(faults=[{"at": 1, "do": "fail_after", "writes": 1}]), "missing field"),
+            "a slow disk too slow": (bad(levels=[3], faults=[{"at": 1, "do": "slow", "node": "n0", "ms": 99999}]), "ms"),
+            "a slow disk on the simulator": (bad(faults=[{"at": 1, "do": "slow", "node": "n0", "ms": 100}]), "only on Ray"),
+            "a stop with an empty reason": (bad(expect=[{"check": "stopped", "node": "n0", "reason": ""}]), "reason"),
+            "a stop without a node": (bad(expect=[{"check": "stopped"}]), "missing field"),
+            "until_ms of zero": (bad(load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "until_ms": 0}), "until_ms"),
             "reply loss above one": (bad(faults=[{"at": 1, "do": "reply_loss", "node": "n0", "rate": 2}]), "rate"),
             "reply loss without a node": (bad(faults=[{"at": 1, "do": "reply_loss", "rate": 1}]), "missing field"),
             "an absent reply with a status": (bad(expect=[{"check": "outcome", "id": "x", "absent": True, "status": "accepted"}]), "absent"),

@@ -17,10 +17,17 @@ The points of SC-07 that are file writes:
 (The two points that are not writes, after the commit is known but before the entry is applied and after it is applied but before the
 reply, are in the node simulator.)
 
+Two more faults are about the disk and not about a point: ``fail_after(n)`` makes every write raise ``OSError`` after ``n`` of them (the node
+stops and says why), and ``slow(ms)`` makes every flush and replace take ``ms`` longer (a slow disk slows replication, never queries).
+
 What the trap does is ``on_trap``, called with the name of the point: the simulator raises ``PowerCut`` and drops the node's memory and its
 unflushed bytes; a Ray actor ends its process. It runs before the write for a ``before_`` point and after it for an ``after_`` point.
 """
 from __future__ import annotations
+
+import errno
+import threading
+import time
 
 POINTS = {
     "before_log_flush": ("flush", "before", "log/"),
@@ -49,6 +56,9 @@ class FaultyFileStore:
         self.inner = inner
         self.on_trap = on_trap
         self._armed: dict | None = None
+        self._failing: int | None = None  # writes left before the disk fails; None: it does not
+        self.failed = False
+        self.slow_ms = 0
         self.calls = {"append": 0, "flush": 0, "replace": 0, "truncate": 0, "remove": 0}
         self.trapped: list = []  # the points at which a trap went off
 
@@ -62,8 +72,32 @@ class FaultyFileStore:
             raise ValueError("nth is a positive number")
         self._armed = {"point": point, "left": nth}
 
+    def fail_after(self, writes: int) -> None:
+        """After ``writes`` more writes (an append, a flush, a replace, a truncate or a remove) every write raises ``OSError``: a disk that is
+        full or gone. A node whose write fails stops and says why."""
+        if not isinstance(writes, int) or isinstance(writes, bool) or writes < 0:
+            raise ValueError("writes is a number from 0")
+        self._failing, self.failed = writes, False
+
+    def slow(self, ms) -> None:
+        """Every flush and every replace takes ``ms`` more milliseconds, in real time: a slow disk. 0 puts it right."""
+        if not isinstance(ms, (int, float)) or isinstance(ms, bool) or not 0 <= ms <= 10_000:
+            raise ValueError("ms is from 0 to 10000")
+        self.slow_ms = ms
+
     def disarm(self) -> None:
         self._armed = None
+        self._failing, self.failed, self.slow_ms = None, False, 0
+
+    def _write(self, op: str) -> None:
+        """Count a write; raise if the disk has failed. Called before the write is made."""
+        if self._failing is not None:
+            if self._failing <= 0:
+                self.failed = True
+                raise OSError(errno.EIO, "injected disk failure: the %s did not happen" % op)
+            self._failing -= 1
+        if self.slow_ms and op in ("flush", "replace"):
+            time.sleep(self.slow_ms / 1000.0)
 
     @property
     def armed(self) -> str | None:
@@ -93,33 +127,38 @@ class FaultyFileStore:
 
     def append(self, path, data):
         self.calls["append"] += 1
+        self._write("append")
         self.inner.append(path, data)
 
     def flush(self, path):
         self.calls["flush"] += 1
+        self._write("flush")
         self._reached("flush", "before", path)
         self.inner.flush(path)
         self._reached("flush", "after", path)
 
     def replace(self, path, data):
         self.calls["replace"] += 1
+        self._write("replace")
         self._reached("replace", "before", path)
         self.inner.replace(path, data)
         self._reached("replace", "after", path)
 
     def remove(self, path):
         self.calls["remove"] += 1
+        self._write("remove")
         self.inner.remove(path)
 
     def truncate(self, path, size):
         self.calls["truncate"] += 1
+        self._write("truncate")
         self.inner.truncate(path, size)
 
     def __getattr__(self, name):  # crash(), and anything else the double offers
         return getattr(self.inner, name)
 
 
-DAMAGES = ("cut_last_record", "flip_byte", "delete_hardstate", "damage_snapshot")
+DAMAGES = ("cut_last_record", "flip_byte", "delete_hardstate", "damage_snapshot", "damage_all_snapshots")
 
 
 def damage(files, how: str) -> str:
@@ -150,4 +189,51 @@ def damage(files, how: str) -> str:
         data[len(data) // 2] ^= 0xFF
         files.replace(snapshots[-1], bytes(data))
         return "flipped a byte in %s" % snapshots[-1]
+    if how == "damage_all_snapshots":
+        snapshots = files.list("snapshots/")
+        if not snapshots:
+            raise ValueError("the node has no snapshot to damage")
+        for path in snapshots:
+            data = bytearray(files.read(path))
+            data[len(data) // 2] ^= 0xFF
+            files.replace(path, bytes(data))
+        return "flipped a byte in each of %d snapshots" % len(snapshots)
     raise ValueError("unknown way to damage a disk: %r" % how)
+
+
+class MeteredFileStore:
+    """A ``FileStore`` that times the calls that make data durable (the ``fsync`` of the log, of ``hardstate`` and of a snapshot), for the metrics of
+    TS-01 8.1. It passes every call on and keeps, for ``flush`` and ``replace``, how many there were and how long they took. Put it outermost, so that what
+    it measures is what the node waited for, a slow disk of the fault wrapper included."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self._lock = threading.Lock()
+        self._timing = {"flush": [0, 0.0, 0.0], "replace": [0, 0.0, 0.0]}  # count, total ms, longest ms
+
+    def _timed(self, op, call, *args):
+        started = time.monotonic()
+        try:
+            return call(*args)
+        finally:
+            ms = (time.monotonic() - started) * 1000.0
+            with self._lock:
+                timing = self._timing[op]
+                timing[0] += 1
+                timing[1] += ms
+                timing[2] = max(timing[2], ms)
+
+    def flush(self, path):
+        return self._timed("flush", self.inner.flush, path)
+
+    def replace(self, path, data):
+        return self._timed("replace", self.inner.replace, path, data)
+
+    def metrics(self) -> dict:
+        with self._lock:
+            flush, replace = self._timing["flush"], self._timing["replace"]
+            return {"flushes": flush[0], "flush_ms_total": round(flush[1], 3), "flush_ms_max": round(flush[2], 3),
+                    "replaces": replace[0], "replace_ms_total": round(replace[1], 3), "replace_ms_max": round(replace[2], 3)}
+
+    def __getattr__(self, name):  # read, append, list, remove, truncate, crash... go straight to the files
+        return getattr(self.inner, name)

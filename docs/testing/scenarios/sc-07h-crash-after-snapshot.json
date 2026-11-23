@@ -1,0 +1,63 @@
+{
+  "name": "SC-07h a follower loses power after it wrote a snapshot and before it dropped the log",
+  "nodes": 3,
+  "seed": 45,
+  "params": {
+    "stale_window_ms": 5000,
+    "snapshot_every": 10,
+    "log_keep": 12,
+    "segment_size": 300
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 5,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 6000,
+      "do": "crash_at",
+      "node": "$follower",
+      "point": "after_snapshot"
+    },
+    {
+      "at": 11000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 21000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 30
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        9000,
+        10800
+      ],
+      "is": "down"
+    },
+    {
+      "check": "converged",
+      "within_ms": 6000,
+      "after": "restart"
+    }
+  ]
+}

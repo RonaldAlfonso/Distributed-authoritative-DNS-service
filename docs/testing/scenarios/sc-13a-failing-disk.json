@@ -1,0 +1,77 @@
+{
+  "name": "SC-13a the disk of a follower fails: the node stops and says why, and its data expires",
+  "nodes": 3,
+  "seed": 50,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 3,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 3000,
+      "do": "fail_after",
+      "node": "$follower",
+      "writes": 5
+    }
+  ],
+  "end": 16000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 30
+    },
+    {
+      "check": "stopped",
+      "node": "$follower",
+      "reason": "disk failure"
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        4000,
+        15000
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        10500,
+        15000
+      ],
+      "is": "expired"
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 10500,
+      "to": 15000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "expired",
+      "rcode": "SERVFAIL",
+      "aa": false,
+      "ede": 24,
+      "min": 5
+    }
+  ]
+}

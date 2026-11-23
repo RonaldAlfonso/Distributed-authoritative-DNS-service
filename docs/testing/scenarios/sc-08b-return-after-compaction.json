@@ -1,0 +1,59 @@
+{
+  "name": "SC-08b a node is away while the log is compacted and catches up with a snapshot",
+  "nodes": 3,
+  "seed": 41,
+  "params": {
+    "stale_window_ms": 5000,
+    "snapshot_every": 10,
+    "log_keep": 12,
+    "segment_size": 300
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 5,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 14000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 26000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 40
+    },
+    {
+      "check": "converged",
+      "within_ms": 10000,
+      "after": "restart"
+    },
+    {
+      "check": "counter",
+      "node": "$follower",
+      "name": "snapshot_installed",
+      "at_least": 1
+    }
+  ]
+}

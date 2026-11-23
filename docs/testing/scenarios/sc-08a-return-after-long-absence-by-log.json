@@ -1,0 +1,87 @@
+{
+  "name": "SC-08a a node is away for longer than W and catches up from the log of the leader",
+  "nodes": 3,
+  "seed": 40,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 3,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 8900,
+      "do": "isolate",
+      "node": "$follower"
+    },
+    {
+      "at": 9000,
+      "do": "restart",
+      "node": "$follower"
+    },
+    {
+      "at": 13000,
+      "do": "heal"
+    }
+  ],
+  "end": 22000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 20
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        9800,
+        12800
+      ],
+      "is": "expired"
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 9800,
+      "to": 12800,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "expired",
+      "rcode": "SERVFAIL",
+      "aa": false,
+      "ede": 24,
+      "min": 3
+    },
+    {
+      "check": "converged",
+      "within_ms": 6000,
+      "after": "heal"
+    },
+    {
+      "check": "counter",
+      "node": "$follower",
+      "name": "snapshot_installed",
+      "at_most": 0
+    }
+  ]
+}

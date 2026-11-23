@@ -42,7 +42,7 @@
         "$follower",
         "$follower2"
       ],
-      "within_ms": 3500
+      "within_ms": 2500
     },
     {
       "check": "answers",

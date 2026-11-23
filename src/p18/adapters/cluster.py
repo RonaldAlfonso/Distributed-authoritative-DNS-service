@@ -48,7 +48,7 @@ def free_ports(count: int, host: str = "127.0.0.1") -> list:
 class RayCluster:
     def __init__(self, size: int = 3, cluster: str = "p18", raft_config: raft.Config | None = None, key: bytes | None = None,
                  dns_host: str = "127.0.0.1", dns_ports=None, num_cpus: int = 8, data_dir: str | None = None,
-                 admin: bool = False, admin_keys: str | None = None, faults: bool = False, fault_seed: int | None = None, events_dir: str | None = None) -> None:
+                 admin: bool = False, admin_keys: str | None = None, faults: bool = False, fault_seed: int | None = None, events_dir: str | None = None, node_options: dict | None = None) -> None:
         import ray
 
         self.ray = ray
@@ -62,6 +62,7 @@ class RayCluster:
         self.admin_ports = free_ports(size, dns_host) if admin else [None] * size  # an HTTP port per node, when asked for
         self.faults, self.fault_seed = faults, fault_seed  # nodes take ``fault`` commands (docs/testing/test-plan.md section 7)
         self.events_dir = events_dir  # nodes write events-<node>.jsonl there
+        self.node_options = node_options or {}  # snapshot_every, log_keep, hint_every_ms, segment_size
         self.specs: dict = {}
         self.actor_class = None
         self.actors: dict = {}
@@ -78,7 +79,7 @@ class RayCluster:
         for index, (node_id, port) in enumerate(zip(self.ids, self.ports)):
             peers = [i for i in self.ids if i != node_id]
             fault_seed = None if self.fault_seed is None else self.fault_seed * 100 + index
-            self.specs[node_id] = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key, self.data_dir, self.admin_ports[index], self.admin_keys, self.faults, fault_seed, self.events_dir)
+            self.specs[node_id] = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key, self.data_dir, self.admin_ports[index], self.admin_keys, self.faults, fault_seed, self.events_dir, self.node_options)
             self.actors[node_id] = self._create(node_id)
         ray.get([a.ping.remote() for a in self.actors.values()], timeout=timeout)
         self._started = True

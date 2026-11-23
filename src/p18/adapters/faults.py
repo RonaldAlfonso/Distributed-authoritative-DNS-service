@@ -15,6 +15,8 @@ faults are wrappers around what the node already uses.
 | ``pause`` / ``resume``           | the node loop and its DNS and administrative answers stop, and later go on. Frames that arrive meanwhile wait in the inbox, as in the socket buffer of a stopped process |
 | ``corrupt`` ``zone`` ``name`` ``value`` | one record changes without a new version (a bad disk, a bug): the divergence check must find it |
 | ``crash_at`` ``point`` ``nth``   | the process ends, as if killed, the nth time the node reaches that point of what it writes (``filefaults.POINTS``). On Ray the bytes the process had written stay in the page cache, so what a power cut would lose is not lost: this tests a node that dies at that point, not a disk that forgets |
+| ``fail_after`` ``writes``        | after that many writes every write of the node fails with an ``OSError``: the node stops and its status says why |
+| ``slow`` ``ms``                  | every flush and replace of the node takes that long more: a slow disk slows replication and never queries |
 | ``reset``                        | every fault above is removed (a corrupted record stays: only a snapshot repairs it)           |
 
 The pause is cooperative: the Ray worker stays alive and answers Ray's own calls, because a real ``SIGSTOP`` of a worker would make
@@ -34,7 +36,7 @@ from p18.core.names import parse_name
 from p18.core.zone import make_rrset
 
 MAX_DELAY_MS = 10_000
-COMMANDS = ("block", "heal", "loss", "duplicate", "delay", "drift", "pause", "resume", "corrupt", "crash_at", "reset")
+COMMANDS = ("block", "heal", "loss", "duplicate", "delay", "drift", "pause", "resume", "corrupt", "crash_at", "fail_after", "slow", "reset")
 
 
 class DriftClock:
@@ -235,6 +237,13 @@ class Faults:
             if self._files is None:
                 return {"ok": False, "error": "this node has no disk wrapper"}
             self._files.crash_at(command.get("point"), command.get("nth", 1))  # ValueError for a bad point: reported below
+        elif what in ("fail_after", "slow"):
+            if self._files is None:
+                return {"ok": False, "error": "this node has no disk wrapper"}
+            if what == "fail_after":
+                self._files.fail_after(command.get("writes"))
+            else:
+                self._files.slow(command.get("ms"))
         elif what == "reset":
             net.blocked, net.loss, net.duplicate, net.delay = frozenset(), 0.0, 0.0, (0, 0)
             if self._files is not None:
