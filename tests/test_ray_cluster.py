@@ -7,7 +7,9 @@ Needs Ray, which the system Python of this project does not have. Run it with th
 Without Ray every test here is skipped.
 """
 import importlib.util
+import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +18,8 @@ import unittest
 import urllib.error
 import urllib.request
 
+from p18.adapters import admin_keys
+from p18.adapters.admin_client import AdminClient, read_credentials
 from p18.core import ops, raft
 from p18.core.codec import A, SOA, TYPE_A
 from p18.core.names import parse_name
@@ -70,13 +74,15 @@ class RayCase(unittest.TestCase):
     key = None
     durable = False  # True: the nodes keep their term, vote and log in files, so a restart reads them back
     admin_http = False  # True: every node also serves the administrative HTTP endpoint
+    admin_keys_file = None  # a key file: the endpoint takes signed requests only
 
     @classmethod
     def setUpClass(cls):
         from p18.adapters.cluster import RayCluster
 
         cls.data_dir = tempfile.mkdtemp(prefix="p18-ray-") if cls.durable else None
-        cls.cluster = RayCluster(cls.size, raft_config=FAST, key=cls.key, data_dir=cls.data_dir, admin=cls.admin_http).start()
+        cls.cluster = RayCluster(cls.size, raft_config=FAST, key=cls.key, data_dir=cls.data_dir, admin=cls.admin_http,
+                                 admin_keys=cls.admin_keys_file).start()
         cls.leader = cls.cluster.wait_for_leader(40)
         assert cls.leader is not None, "no leader"
         assert cls.cluster.wait_until(cls.cluster.all_fresh, 20), "nodes did not become fresh"
@@ -231,6 +237,46 @@ class AdminApiTest(RayCase):
         self.assertEqual({r["name"]: r["rdata"] for r in zone["records"] if r["type"] == "A"}, {"www.example.com.": ["192.0.2.7"]})
         status, state = http(c.admin_port(follower), "GET", "/v1/ops/r1")
         self.assertEqual((status, state["status"]), (200, "accepted"))
+
+
+class SignedAdminApiTest(RayCase):
+    """The administrative endpoint with a key file made by the tool, on a real Ray group: signed requests only."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.keys_dir = tempfile.mkdtemp(prefix="p18-keys-")
+        cls.admin_keys_file = os.path.join(cls.keys_dir, "admin-keys.json")
+        credentials = os.path.join(cls.keys_dir, "root-1.json")
+        code = admin_keys.main(["add", "--file", cls.admin_keys_file, "--principal", "root", "--key-id", "root-1",
+                                "--grant", "*=read,write,zone_admin", "--credentials", credentials],
+                               io.StringIO(), io.StringIO())
+        assert code == 0, "the key tool failed"
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        shutil.rmtree(cls.keys_dir, ignore_errors=True)
+
+    def client(self, node_id):
+        with open(os.path.join(self.keys_dir, "root-1.json"), "rb") as handle:
+            (key_id, secret), _ = read_credentials(handle.read())
+        return AdminClient("127.0.0.1", self.cluster.admin_port(node_id), key_id, secret)
+
+    def test_a_signed_write_is_taken_and_an_unsigned_one_is_not(self):
+        c = self.cluster
+        soa = {"mname": "ns1", "rname": "hostmaster", "refresh": "1h", "retry": "10m", "expire": "1d", "minimum": 120}
+        answer, error = self.client(self.leader).submit("z1", {
+            "kind": "create_zone", "zone": "example.com.", "ttl": 300, "ns": ["ns1"], "soa": soa})
+        self.assertIsNone(error)
+        self.assertEqual((answer.status, answer.body["code"]), (200, "applied"))
+        put = {"kind": "put_rrset", "zone": "example.com.", "name": "www", "type": "A", "ttl": 60,
+               "rdata": ["192.0.2.7"]}
+        status, body = http(c.admin_port(self.leader), "POST", "/v1/ops", {"id": "r1", "op": put})
+        self.assertEqual((status, body["code"]), (401, "unauthenticated"))
+        follower = next(i for i in c.ids if i != self.leader)
+        self.assertTrue(c.wait_until(lambda: self.client(follower).operation("z1")[0].status == 200, 10))
+        self.assertEqual(self.client(follower).operation("z1")[0].body["principal"], "root")
 
 
 class AuthenticatedClusterTest(RayCase):

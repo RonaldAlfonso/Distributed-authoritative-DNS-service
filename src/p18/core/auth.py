@@ -128,7 +128,7 @@ def authenticate(keys: Keys, method: str, target: str, key_id: str | None, time_
     nothing about the keys. Only a request signed with a right key learns that its time is off (``bad_time``)."""
     if len(body) > max_body:
         return Verdict(TOO_LARGE, "the body has %d bytes, more than %d" % (len(body), max_body))
-    claimed = key_id if _is_id(key_id) else None
+    claimed = key_id if valid_id(key_id) else None
     for header, value in ((HEADER_KEY, key_id), (HEADER_TIME, time_text), (HEADER_SIGNATURE, signature)):
         if value is None:
             return Verdict(UNAUTHENTICATED, "no %s header" % header, claimed)
@@ -157,7 +157,7 @@ def _form_problem(method, target, time_text, key_id) -> str | None:
         return "the path is not printable ASCII that starts with /"
     if not isinstance(time_text, str) or _TIME.fullmatch(time_text) is None:
         return "the time is not whole seconds with no leading zero"
-    if not _is_id(key_id):
+    if not valid_id(key_id):
         return "the key ID is not 1 to 64 characters from A-Z a-z 0-9 - _"
     return None
 
@@ -246,17 +246,18 @@ def _identity(raw, where: str) -> tuple:
     if problem is not None:
         return None, None, problem
     principal = raw["principal"]
-    if not _is_id(principal):
+    if not valid_id(principal):
         return None, None, "%s.principal: 1 to 64 characters from A-Z a-z 0-9 - _" % where
     if not isinstance(raw["keys"], dict) or not raw["keys"]:
         return None, None, "%s.keys: an object with at least one key" % where
     keys = []
     for key_id, text in raw["keys"].items():
-        if not _is_id(key_id):
+        if not valid_id(key_id):
             return None, None, "%s.keys: the key ID %r is not 1 to 64 characters from A-Z a-z 0-9 - _" % (where, key_id)
-        if not isinstance(text, str) or _SECRET.fullmatch(text) is None:
+        secret = decode_secret(text)
+        if secret is None:
             return None, None, "%s.keys.%s: %d lowercase hexadecimal digits" % (where, key_id, 2 * SECRET_BYTES)
-        keys.append((key_id, bytes.fromhex(text)))
+        keys.append((key_id, secret))
     if not isinstance(raw["grants"], list):
         return None, None, "%s.grants: not a list" % where
     grants = []
@@ -290,8 +291,17 @@ def _grant(raw, where: str) -> tuple:
     return Grant(zone, frozenset(allow)), None
 
 
-def _is_id(text) -> bool:
+def valid_id(text) -> bool:
+    """Whether ``text`` may be a principal or a key ID: 1 to 64 characters from ``A-Z a-z 0-9 - _``."""
     return isinstance(text, str) and _ID.fullmatch(text) is not None
+
+
+def decode_secret(text) -> bytes | None:
+    """The 32 bytes of a secret written as 64 lowercase hexadecimal digits, or None if it is written otherwise."""
+    if not isinstance(text, str) or _SECRET.fullmatch(text) is None:
+        return None
+    return bytes.fromhex(text)
+
 
 
 def _exact(obj, fields: set, where: str) -> str | None:
