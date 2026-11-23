@@ -62,6 +62,7 @@ def metrics(h) -> dict:
         requests[finals[-1].status if finals else ("unanswered" if not replies else replies[-1][2].status)] += 1
 
     return {
+        **({"runtime_by_node": {node: h.runtime[node] for node in sorted(h.runtime)}} if getattr(h, "runtime", None) else {}),
         "answers_by_node": {node: dict(counts) for node, counts in sorted(answers.items())},
         "answers_total": dict(total),
         "aa_share_by_regime": {regime: round(aa / n, 4) for regime, (n, aa) in sorted(aa_by_regime.items())},
@@ -122,6 +123,20 @@ def leaderless_ms(h, fault: str = "kill"):
         if row["t"] >= first["t"] and any(n != victim and v.get("role") == raft.LEADER and v["regime"] == "fresh" for n, v in row["nodes"].items()):
             return row["t"] - first["t"]
     return None
+
+
+def leaderless_gaps(h) -> list:
+    """For every ``kill`` of the run: the time until a Fresh leader exists among the nodes other than its target, or None if it never did before the end.
+    A kill that did not happen (``skipped``) is not counted."""
+    gaps = []
+    for fault in h.faults:
+        if fault["do"] != "kill" or fault.get("skipped"):
+            continue
+        victim = h.node(fault["node"])
+        gap = next((row["t"] - fault["t"] for row in h.samples if row["t"] >= fault["t"]
+                    and any(n != victim and v.get("role") == raft.LEADER and v["regime"] == "fresh" for n, v in row["nodes"].items())), None)
+        gaps.append(gap)
+    return gaps
 
 
 def stale_ages(h) -> list:

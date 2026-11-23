@@ -1,0 +1,77 @@
+{
+  "name": "SC-09e every snapshot is damaged and the log starts late: the node refuses to start",
+  "nodes": 3,
+  "seed": 43,
+  "params": {
+    "stale_window_ms": 5000,
+    "snapshot_every": 10,
+    "log_keep": 12,
+    "segment_size": 300
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 5,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 9000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 9500,
+      "do": "damage_disk",
+      "node": "$follower",
+      "how": "damage_all_snapshots"
+    },
+    {
+      "at": 10000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 20000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 30
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        4000,
+        19000
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "refused_to_start",
+      "node": "$follower",
+      "code": "damaged_snapshot"
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        10500,
+        19000
+      ],
+      "is": "down"
+    }
+  ]
+}

@@ -141,6 +141,37 @@ class ThePauseScenariosCatchTheLateHeartbeat(unittest.TestCase):
                 self.assertTrue(any(v.startswith("INV-6") for v in report.violations), str(report))
 
 
+class NamesKnownOnlyWhenTheActionRunsTest(unittest.TestCase):
+    def scenario(self, faults, **fields):
+        obj = {"name": "dynamic", "nodes": 3, "seed": 3, "end": 14000, "params": {"stale_window_ms": 5000},
+               "setup": [{"at": 0, "do": "create_zone", "zone": "example.test."}], "load": {"writes_per_s": 2, "queries_per_s": 5, "names": ["www.example.test."]},
+               "faults": faults, "expect": [{"check": "invariants"}]}
+        obj.update(fields)
+        return parse_scenario(obj)[0]
+
+    def test_the_leader_is_killed_again_and_again_and_the_node_that_was_killed_is_the_one_restarted(self):
+        faults = []
+        for i in range(2):
+            faults += [{"at": 2000 + i * 6000, "do": "kill", "node": "$now_leader"}, {"at": 5000 + i * 6000, "do": "restart", "node": "$last_killed"}]
+        report = run_scenario(self.scenario(faults, end=16000))
+        self.assertTrue(report.passed, str(report))
+        kills = [f["node"] for f in report.history.faults if f["do"] == "kill"]
+        restarts = [f["node"] for f in report.history.faults if f["do"] == "restart"]
+        self.assertEqual(restarts, kills)  # and the log has the names that were found, not the words
+        self.assertTrue(all(name.startswith("n") for name in kills + restarts))
+
+    def test_with_nobody_to_resolve_to_the_fault_does_not_happen_and_the_log_says_so(self):
+        report = run_scenario(self.scenario([{"at": 2000, "do": "restart", "node": "$last_killed"}]))
+        self.assertTrue(report.passed, str(report))
+        self.assertEqual([(f["do"], bool(f.get("skipped"))) for f in report.history.faults if f["do"] == "restart"], [("restart", True)])
+
+    def test_the_simulation_of_the_names_is_the_same_run_after_run(self):
+        faults = [{"at": 2000, "do": "kill", "node": "$now_leader"}, {"at": 5000, "do": "restart", "node": "$last_killed"}]
+        a, b = (run_scenario(self.scenario(faults)) for _ in range(2))
+        self.assertEqual(str(a), str(b))
+        self.assertEqual(a.history.faults, b.history.faults)
+
+
 class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
     """Break the behaviour a scenario asserts and the scenario must fail, saying which check."""
 
@@ -156,6 +187,46 @@ class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
         with mock.patch.object(RaftNode, "_start_prevote", lambda self, now: self._start_election(now)):
             report = run_scenario(load("sc-05c-three-nodes-two-and-one.json"))
         self.assertIn("term_unchanged", self.failed_checks(report))
+
+    def test_without_the_hint_a_node_back_after_a_long_absence_is_not_expired(self):
+        from unittest import mock
+
+        from p18.core.node import NodeCore
+
+        self.assertTrue(run_scenario(load("sc-08a-return-after-long-absence-by-log.json")).passed)
+        with mock.patch.object(NodeCore, "_write_hint", lambda self, now, wall: None):
+            report = run_scenario(load("sc-08a-return-after-long-absence-by-log.json"))
+        self.assertIn("regime", self.failed_checks(report))  # nothing says how long it has been away: DS-03 6.5 step 6 makes it Expired, and here it is Starting
+
+    def test_a_node_that_is_never_sent_the_snapshot_never_catches_up(self):
+        from unittest import mock
+
+        from p18.core.raft import RaftNode
+
+        self.assertTrue(run_scenario(load("sc-08b-return-after-compaction.json")).passed)
+        with mock.patch.object(RaftNode, "_snapshot_message", lambda self, peer, now: None):
+            report = run_scenario(load("sc-08b-return-after-compaction.json"))
+        self.assertIn("converged", self.failed_checks(report))
+        self.assertIn("counter", self.failed_checks(report))
+
+    def test_dropping_the_log_before_the_snapshot_is_written_leaves_a_node_that_cannot_restart(self):
+        """The order of DS-03 6.4: the snapshot first, then the log. Compact first and a restart finds a log that starts late and nothing to start from."""
+        from unittest import mock
+
+        from p18.core import node as nodemod
+
+        def log_first(self):
+            keep = max(0, self.raft.last_applied - self.cfg.log_keep)
+            self.raft.compact(keep)
+            self.storage.compact(keep + 1)  # and the snapshot is never written
+
+        obj = json.loads((SCENARIOS / "sc-09c-damaged-snapshot.json").read_text())
+        obj["faults"] = [f for f in obj["faults"] if f["do"] != "damage_disk"]
+        obj["expect"] = [{"check": "invariants"}]
+        self.assertTrue(run_scenario(parse_scenario(obj)[0]).passed)
+        with mock.patch.object(nodemod.NodeCore, "_take_snapshot", log_first):
+            report = run_scenario(parse_scenario(obj)[0])
+        self.assertTrue(any("cannot start" in v and "damaged_snapshot" in v for v in report.violations), str(report))
 
     def test_a_lost_reply_scenario_fails_if_the_reply_is_not_lost(self):
         obj = json.loads((SCENARIOS / "sc-03b-lost-reply.json").read_text())
