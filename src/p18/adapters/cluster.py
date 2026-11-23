@@ -48,7 +48,7 @@ def free_ports(count: int, host: str = "127.0.0.1") -> list:
 class RayCluster:
     def __init__(self, size: int = 3, cluster: str = "p18", raft_config: raft.Config | None = None, key: bytes | None = None,
                  dns_host: str = "127.0.0.1", dns_ports=None, num_cpus: int = 8, data_dir: str | None = None,
-                 admin: bool = False, admin_keys: str | None = None) -> None:
+                 admin: bool = False, admin_keys: str | None = None, faults: bool = False, fault_seed: int | None = None, events_dir: str | None = None) -> None:
         import ray
 
         self.ray = ray
@@ -60,6 +60,10 @@ class RayCluster:
         self.admin_keys = os.path.abspath(admin_keys) if admin_keys else None  # the actors may run in another directory
         admin = admin or self.admin_keys is not None
         self.admin_ports = free_ports(size, dns_host) if admin else [None] * size  # an HTTP port per node, when asked for
+        self.faults, self.fault_seed = faults, fault_seed  # nodes take ``fault`` commands (docs/testing/test-plan.md section 7)
+        self.events_dir = events_dir  # nodes write events-<node>.jsonl there
+        self.specs: dict = {}
+        self.actor_class = None
         self.actors: dict = {}
         self._started = False
 
@@ -70,15 +74,18 @@ class RayCluster:
         src = str(pathlib.Path(__file__).resolve().parents[2])
         ray.init(num_cpus=self.num_cpus, include_dashboard=False, namespace=NAMESPACE, ignore_reinit_error=True, logging_level="WARNING",
                  _temp_dir=os.environ["RAY_TMPDIR"], runtime_env={"env_vars": {"PYTHONPATH": src}})
-        actor_class = make_actor_class(ray)
-        for node_id, port in zip(self.ids, self.ports):
+        self.actor_class = make_actor_class(ray)
+        for index, (node_id, port) in enumerate(zip(self.ids, self.ports)):
             peers = [i for i in self.ids if i != node_id]
-            spec = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key,
-                             self.data_dir, self.admin_ports[self.ids.index(node_id)], self.admin_keys)
-            self.actors[node_id] = actor_class.options(name=actor_name(self.cluster, node_id), namespace=NAMESPACE).remote(spec)
+            fault_seed = None if self.fault_seed is None else self.fault_seed * 100 + index
+            self.specs[node_id] = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key, self.data_dir, self.admin_ports[index], self.admin_keys, self.faults, fault_seed, self.events_dir)
+            self.actors[node_id] = self._create(node_id)
         ray.get([a.ping.remote() for a in self.actors.values()], timeout=timeout)
         self._started = True
         return self
+
+    def _create(self, node_id: str):
+        return self.actor_class.options(name=actor_name(self.cluster, node_id), namespace=NAMESPACE).remote(self.specs[node_id])
 
     def shutdown(self) -> None:
         if self._started:
@@ -131,5 +138,54 @@ class RayCluster:
         """Kill the actor's process. Ray starts it again, with an empty memory and the same name and DNS port."""
         self.ray.kill(self.actors[node_id], no_restart=False)
 
+    def stop_node(self, node_id: str) -> None:
+        """Kill the actor's process and do not start it again: the node is down until ``start_node``."""
+        self.ray.kill(self.actors[node_id], no_restart=True)
+
+    def start_node(self, node_id: str, timeout: float = 30.0) -> None:
+        """Start a node that ``stop_node`` stopped: a new process with the same name, spec and DNS port. With ``data_dir`` it reads its
+        term, vote and log back from its files. Returns when the actor answers."""
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                self.actors[node_id] = self._create(node_id)
+                self.ray.get(self.actors[node_id].ping.remote(), timeout=max(1.0, end - time.monotonic()))
+                return
+            except ValueError:  # Ray still holds the name of the dead actor
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.1)
+
     def stats(self, node_id: str):
         return self.ray.get(self.actors[node_id].stats.remote(), timeout=5)
+
+    # --- faults ------------------------------------------------------------------------------
+
+    def fault(self, node_id: str, command: dict, timeout: float = 10.0) -> dict:
+        """Send a fault command to one node; ``{"ok": False, ...}`` if it could not be applied. See ``faults``."""
+        try:
+            return self.ray.get(self.actors[node_id].fault.remote(command), timeout=timeout)
+        except Exception as failure:  # the actor is down: the command did not reach it
+            return {"ok": False, "error": "%s: %s" % (type(failure).__name__, failure)}
+
+    def fault_all(self, command: dict, nodes=None, timeout: float = 10.0) -> dict:
+        """Send one command to several nodes at once. Returns ``{node: answer}``."""
+        ids = list(nodes or self.ids)
+        refs = {i: self.actors[i].fault.remote(command) for i in ids}
+        answers = {}
+        for node_id, ref in refs.items():
+            try:
+                answers[node_id] = self.ray.get(ref, timeout=timeout)
+            except Exception as failure:
+                answers[node_id] = {"ok": False, "error": "%s: %s" % (type(failure).__name__, failure)}
+        return answers
+
+    def partition(self, groups) -> None:
+        """Nodes in different groups cannot talk: each node blocks the nodes outside its own group."""
+        for group in groups:
+            for node_id in group:
+                self.fault(node_id, {"do": "block", "peers": [i for i in self.ids if i not in group]})
+
+    def heal(self) -> None:
+        for node_id in self.ids:
+            self.fault(node_id, {"do": "heal"})

@@ -152,6 +152,10 @@ class RaftNode:
     def _last_index(self):
         return len(self.log)
 
+    def last_index(self):
+        """The index of the last entry in the log, for the status view."""
+        return self._last_index()
+
     def _term_at(self, index):
         return self.log[index - 1].term if index > 0 else 0
 

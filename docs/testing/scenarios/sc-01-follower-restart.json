@@ -1,0 +1,79 @@
+{
+  "name": "SC-01 a follower crashes and restarts",
+  "nodes": 3,
+  "seed": 1,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 2,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 4000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 9000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 6
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        2300,
+        3900
+      ],
+      "is": "down"
+    },
+    {
+      "check": "regime",
+      "node": "$follower",
+      "between": [
+        7000,
+        9000
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "answers",
+      "node": "$leader",
+      "from": 2000,
+      "to": 9000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "fresh",
+      "rcode": "NOERROR",
+      "aa": true
+    },
+    {
+      "check": "converged",
+      "within_ms": 5000,
+      "after": "restart"
+    }
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "name": "SC-03 the administrator retries the same operation",
+  "nodes": 3,
+  "seed": 3,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 0,
+    "queries_per_s": 5,
+    "names": [
+      "www.example.test."
+    ]
+  },
+  "faults": [
+    {
+      "at": 500,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.1",
+      "id": "change-1",
+      "tries": 3
+    },
+    {
+      "at": 1500,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.1",
+      "id": "change-1"
+    },
+    {
+      "at": 2500,
+      "do": "kill",
+      "node": "$leader"
+    },
+    {
+      "at": 7000,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.1",
+      "id": "change-1"
+    },
+    {
+      "at": 8000,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.99",
+      "id": "change-1"
+    }
+  ],
+  "end": 10000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "outcome",
+      "id": "change-1",
+      "between": [
+        500,
+        2000
+      ],
+      "status": "accepted",
+      "duplicate": true
+    },
+    {
+      "check": "outcome",
+      "id": "change-1",
+      "between": [
+        6900,
+        7900
+      ],
+      "status": "accepted",
+      "duplicate": true
+    },
+    {
+      "check": "outcome",
+      "id": "change-1",
+      "between": [
+        7900,
+        10000
+      ],
+      "code": "id_reused"
+    },
+    {
+      "check": "leader_elected",
+      "among": [
+        "$follower",
+        "$follower2"
+      ],
+      "within_ms": 3500
+    }
+  ]
+}

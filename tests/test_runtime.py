@@ -191,12 +191,34 @@ class QueueTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.1)
         self.assertEqual(runtime.stats()["inbox_dropped"], 3)
 
+    def test_a_frame_is_handled_with_the_time_it_arrived_not_the_time_it_was_taken(self):
+        """A heartbeat that waited seconds in the inbox (the process was paused) must not renew the lease as if it had just come."""
+        now = [100.0]
+        runtime = self.runtime(clock=lambda: now[0])
+        seen = []
+        runtime._core.handle = lambda event: seen.append(event) or []
+        runtime.deliver(b"old heartbeat")
+        now[0] = 9000.0  # the loop gets to it much later
+        runtime._handle_frame(runtime._inbox.get_nowait())
+        self.assertEqual([(type(e).__name__, e.now_ms) for e in seen], [("Frame", 100.0)])
+
+    def test_the_clock_of_the_core_never_goes_back(self):
+        now = [100.0]
+        runtime = self.runtime(clock=lambda: now[0])
+        seen = []
+        runtime._core.handle = lambda event: seen.append(event) or []
+        runtime._last_now = 500.0  # the core has already been given an event at 500
+        runtime.deliver(b"x")  # it arrived at 100
+        runtime._handle_frame(runtime._inbox.get_nowait())
+        self.assertEqual(seen[0].now_ms, 500.0)
+
     def test_a_full_admin_queue_answers_rate_limited_at_once(self):
         runtime = self.runtime()
         for i in range(256):
             runtime._admin_inbox.put_nowait(nodemod.AdminRead(0, i, "admin", "status"))
         started = time.monotonic()
         outcome = runtime.admin(create(), "z")
+        self.assertEqual(runtime.stats()["admin_rate_limited"], 1)
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual((outcome.status, outcome.code), ("refused", "rate_limited"))
 

@@ -36,11 +36,12 @@ from p18.adapters.storage_mem import MemFileStore
 from p18.core.store import Meta, recover
 
 TICK_MS = 10
+HELD_LIMIT = 1024  # the size of the inbox of the runtime
 
 
 class NodeSim:
     def __init__(self, n=3, seed=0, config: raft.Config = raft.Config(), loss=0.0, dup=0.0, delay=(1, 30), drift=0.01,
-                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", **node_options):
+                 lease_slack_ms=500, key: bytes | None = None, cluster="sim", sink_factory=None, arrival_stamps=True, **node_options):
         self.seed = seed
         self.rng = random.Random(seed)
         self.cfg = config
@@ -49,6 +50,7 @@ class NodeSim:
         self.lease_slack_ms = lease_slack_ms
         self.key, self.cluster = key, cluster
         self.node_options = node_options
+        self.sinks = {i: sink_factory(i, lambda: self.t) for i in self.ids} if sink_factory else {}  # what each node reports, kept across restarts
         self.t = 0.0
         self.queue: list = []
         self.counter = 0
@@ -60,6 +62,10 @@ class NodeSim:
         self.incarnation = {i: 0 for i in self.ids}
         self.groups: Optional[List[set]] = None
         self.violations: List[str] = []
+        self.reply_loss: Dict[str, float] = {}  # node -> share of its answers to the administrator that never arrive
+        self.paused: set = set()  # processes that are stopped but keep their memory (SIGSTOP)
+        self.held: Dict[str, list] = {i: [] for i in self.ids}  # frames that reached a paused node: (its clock on arrival, frame)
+        self.arrival_stamps = arrival_stamps  # True: a frame is handled with the time it arrived, as the runtime does. False: with the time it is taken from the queue
         self.views: Dict[str, object] = {}
         self.replies: Dict[object, tuple] = {}  # req_id -> (time, node, outcome)
         self.requests: Dict[object, tuple] = {}  # req_id -> (op_id, principal, digest)
@@ -111,7 +117,7 @@ class NodeSim:
             self._violate(f"recovery: {node_id} cannot start: {problem}")
             return
         restored, state = rebuilt
-        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), restored=restored, state=state)
+        core = nodemod.NodeCore(config, recovered.store, rand=lambda lo, hi: self.rng.randint(lo, hi), sink=self.sinks.get(node_id), restored=restored, state=state)
         self.nodes[node_id] = core
         self._do(node_id, core.start(0.0))
         self._schedule(self.rng.uniform(0, TICK_MS), "tick", node_id, self.incarnation[node_id])
@@ -135,6 +141,8 @@ class NodeSim:
         self.saved[node_id] = raft.Restored(core.raft.term, core.raft.voted_for, tuple(core.raft.log))
         self.nodes[node_id] = None
         self.views.pop(node_id, None)
+        self.held[node_id] = []
+        self.paused.discard(node_id)
         self.files[node_id].crash()
 
     def log_of(self, node_id):
@@ -150,6 +158,64 @@ class NodeSim:
         """``(applied index, snapshot body)`` of a running node: what the store would have written to disk."""
         state = self.nodes[node_id].state
         return state.last_applied, state.snapshot_body()
+
+    # ------------------------------------------------------------------ faults beyond crash and partition
+
+    def pause(self, node_id):
+        """Stop a process without losing its memory, as ``SIGSTOP`` does. Its clock keeps running."""
+        if self.is_up(node_id):
+            self.paused.add(node_id)
+
+    def resume(self, node_id):
+        """Let a paused process go on. It first takes the frames that arrived while it was stopped, in order, as it would from its socket."""
+        if node_id not in self.paused:
+            return
+        self.paused.discard(node_id)
+        held, self.held[node_id] = self.held[node_id], []
+        for arrived, frame in held:
+            core = self.nodes[node_id]
+            if core is None:
+                break
+            stamp = arrived if self.arrival_stamps else self.local(node_id)
+            self._do(node_id, core.handle(nodemod.Frame(stamp, frame)))
+            self._after_event(node_id)
+
+    def set_drift(self, node_id, rate):
+        """Make the clock of a node run at ``rate`` times real time, without a jump."""
+        now = self.local(node_id)
+        self.rate[node_id] = rate
+        self.boot[node_id] = self.t - now / rate
+
+    def corrupt(self, node_id, zone, name, address):
+        """Change a record on one node without a new version: what a bad disk or a bug could do (SC-10)."""
+        from .faults import corrupt_record
+
+        error = corrupt_record(self.nodes[node_id].state, zone, name, address)
+        assert error is None, error
+
+    def regime_of(self, node_id):
+        """The regime a node reports now, from its published view and its own clock. None if it is down or paused."""
+        view = self.views.get(node_id)
+        if view is None or not self.is_up(node_id) or node_id in self.paused:
+            return None
+        return regime(view, self.local(node_id)).value
+
+    def query(self, node_id, name, qtype=1, edns=True):
+        """Ask a node a DNS question the way a client would, and return what a harness records of the answer.
+
+        ``None`` if the node is down or paused (nobody answers). Otherwise a dict with the node, the time, the regime it
+        was in, the response code, AA, the extended error code, the records, and the serial if the SOA was asked.
+        """
+        from p18.core.resolver import resolve
+
+        from .observe import question_wire, read_answer
+
+        view = self.views.get(node_id)
+        if view is None or not self.is_up(node_id) or node_id in self.paused:
+            return None
+        local = self.local(node_id)
+        seen = read_answer(resolve(view, local, question_wire(name, qtype, edns), True))
+        return {"t": self.t, "node": node_id, "name": name, "qtype": qtype, "regime": regime(view, local).value, **seen}
 
     def connected(self, a, b):
         return self.groups is None or any(a in g and b in g for g in self.groups)
@@ -173,6 +239,9 @@ class NodeSim:
             if isinstance(action, nodemod.Send):
                 self._send(node_id, action.dst, action.frame)
             elif isinstance(action, nodemod.AdminReply):
+                rate = self.reply_loss.get(node_id)
+                if rate and self.rng.random() < rate:
+                    continue  # the work was done, the answer is lost on its way to the administrator
                 self.replies.setdefault(action.req_id, []).append((self.t, node_id, action.outcome))
                 self._check_reply(node_id, action)
             elif isinstance(action, nodemod.Publish):
@@ -189,8 +258,8 @@ class NodeSim:
             self._schedule(self.rng.uniform(*self.delay), "frame", dst, src, frame)
 
     def admin(self, node_id, op, op_id, principal="admin"):
-        """Send an administrative request to a node. Returns the request ID, or None if the node is down."""
-        if not self.is_up(node_id):
+        """Send an administrative request to a node. Returns the request ID, or None if the node is down or paused: nobody answers."""
+        if not self.is_up(node_id) or node_id in self.paused:
             return None
         self.next_req += 1
         req_id = self.next_req
@@ -203,8 +272,8 @@ class NodeSim:
         return req_id
 
     def read(self, node_id, what="status", zone=None):
-        """Read a node's status or zones now. Returns the data, or None if the node is down."""
-        if not self.is_up(node_id):
+        """Read a node's status or zones now. Returns the data, or None if the node is down or paused."""
+        if not self.is_up(node_id) or node_id in self.paused:
             return None
         request = nodemod.AdminRead(self.local(node_id), "read", "admin", what, zone)
         for action in self.nodes[node_id].handle(request):
@@ -322,13 +391,17 @@ class NodeSim:
                 node_id, incarnation = data
                 core = self.nodes[node_id]
                 if core is not None and self.incarnation[node_id] == incarnation:
-                    self._do(node_id, core.handle(nodemod.Tick(self.local(node_id))))
+                    if node_id not in self.paused:
+                        self._do(node_id, core.handle(nodemod.Tick(self.local(node_id))))
+                        self._after_event(node_id)
                     self._schedule(TICK_MS, "tick", node_id, incarnation)
-                    self._after_event(node_id)
             elif kind == "frame":
                 dst, src, frame = data
                 core = self.nodes[dst]
-                if core is not None:
+                if core is not None and dst in self.paused:  # a stopped process does not read: the frame waits in its socket buffer
+                    if len(self.held[dst]) < HELD_LIMIT:
+                        self.held[dst].append((self.local(dst), frame))
+                elif core is not None:
                     self._do(dst, core.handle(nodemod.Frame(self.local(dst), frame)))
                     self._after_event(dst)
             elif kind == "call":

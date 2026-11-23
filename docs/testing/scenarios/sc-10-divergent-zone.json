@@ -1,0 +1,114 @@
+{
+  "name": "SC-10 a record changes on one node without a new version",
+  "nodes": 3,
+  "seed": 9,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    },
+    {
+      "at": 0,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.1"
+    },
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "other.test."
+    },
+    {
+      "at": 0,
+      "do": "write",
+      "zone": "other.test.",
+      "name": "www.other.test.",
+      "value": "192.0.2.77"
+    }
+  ],
+  "load": {
+    "writes_per_s": 0,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "watch": [
+      "www.other.test."
+    ]
+  },
+  "faults": [
+    {
+      "at": 3000,
+      "do": "corrupt",
+      "node": "$follower",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.66"
+    }
+  ],
+  "end": 8000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 3000,
+      "to": 3050,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "min": 0
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 3500,
+      "to": 8000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "rcode": "SERVFAIL",
+      "aa": false,
+      "ede": 24,
+      "min": 10
+    },
+    {
+      "check": "answers",
+      "node": "$follower2",
+      "from": 3500,
+      "to": 8000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 10
+    },
+    {
+      "check": "answers",
+      "node": "$leader",
+      "from": 3500,
+      "to": 8000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 10
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 3500,
+      "to": 8000,
+      "name": "www.other.test.",
+      "qtype": 1,
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 10
+    }
+  ]
+}

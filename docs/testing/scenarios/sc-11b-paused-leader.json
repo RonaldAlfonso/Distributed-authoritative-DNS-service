@@ -1,0 +1,65 @@
+{
+  "name": "SC-11b the leader is paused for three seconds",
+  "nodes": 3,
+  "seed": 11,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 2,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "pause",
+      "node": "$leader"
+    },
+    {
+      "at": 5000,
+      "do": "resume",
+      "node": "$leader"
+    }
+  ],
+  "end": 12000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 8
+    },
+    {
+      "check": "leader_elected",
+      "among": [
+        "$follower",
+        "$follower2"
+      ],
+      "within_ms": 3500,
+      "after": 2000
+    },
+    {
+      "check": "stepped_down",
+      "node": "$leader",
+      "within_ms": 600,
+      "after": "resume"
+    },
+    {
+      "check": "converged",
+      "within_ms": 3000,
+      "after": "resume"
+    }
+  ]
+}

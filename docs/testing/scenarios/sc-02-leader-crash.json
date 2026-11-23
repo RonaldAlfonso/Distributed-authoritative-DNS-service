@@ -1,0 +1,81 @@
+{
+  "name": "SC-02 the leader crashes",
+  "nodes": 3,
+  "seed": 2,
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 4,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "kill",
+      "node": "$leader"
+    }
+  ],
+  "end": 9000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 6
+    },
+    {
+      "check": "leader_elected",
+      "among": [
+        "$follower",
+        "$follower2"
+      ],
+      "within_ms": 3500
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 2400,
+      "to": 3100,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "stale",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 2
+    },
+    {
+      "check": "answers",
+      "node": "$follower2",
+      "from": 2400,
+      "to": 3100,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "stale",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 2
+    },
+    {
+      "check": "replies",
+      "from": 2200,
+      "to": 3000,
+      "only": [
+        "refused",
+        "unknown"
+      ]
+    }
+  ]
+}

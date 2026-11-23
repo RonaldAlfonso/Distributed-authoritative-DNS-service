@@ -28,10 +28,13 @@ from concurrent.futures import Future
 
 from p18.core import node as nodemod, store as storemod
 from p18.core.names import Name
+from p18.core.resolver import resolve
+from p18.core.view import regime
 from p18.ports.sink import NullSink
 
 from .admin_http import AdminHttp
 from .dns_frontend import DnsFrontend
+from .faults import corrupt_record
 
 FRAME_APPEND_ENTRIES = 5
 _ADMIN_QUEUE = 256
@@ -114,18 +117,25 @@ class NodeRuntime:
         admin_host: str | None = None,
         admin_port: int = 0,
         admin_keys=None,
+        faults=None,
     ) -> None:
-        """``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
+        """``faults`` is a ``Faults`` object, for a node that takes part in failure tests: it puts the fault wrappers around the transport and the
+        clock, and lets the node loop be paused. Without it none of that exists. ``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
         store read back (see ``NodeCore``); without them the node starts as a new one. ``recover`` does both steps.
         ``admin_keys`` (the ``Keys`` of ``admin-keys.json``) makes the administrative endpoint take signed requests
         only; without it the endpoint is open, on the loopback address only."""
         self.config = config
+        self.faults = faults
+        if faults is not None:
+            transport = faults.wrap_transport(transport)
+            clock = faults.clock  # a clock that can drift, over the one given
         self._clock, self._wall = clock, wall
         self._sink = sink or NullSink()
         self._core = nodemod.NodeCore(config, storage, rand or (lambda lo, hi: random.randint(lo, hi)), self._sink, restored, state)
         self._inbox: queue.Queue = queue.Queue(maxsize=inbox_size)
         self._admin_inbox: queue.Queue = queue.Queue(maxsize=_ADMIN_QUEUE)
         self._tick_ms = tick_ms
+        self._last_now = 0.0  # the time of the last event the core was given
         self._futures: dict = {}
         self._next_req = 0
         self._lock = threading.Lock()  # guards _futures and _next_req, never held while the core runs
@@ -133,7 +143,7 @@ class NodeRuntime:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="p18-loop-" + config.node_id, daemon=True)
         self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop) for peer in config.peers}
-        self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view) if dns_host else None
+        self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view, clock=clock, paused=faults.is_paused if faults is not None else None) if dns_host else None
         self._admin_http = AdminHttp(self, admin_host, admin_port, keys=admin_keys,
                                      wall_s=lambda: self._wall() / 1000.0) if admin_host else None
         self.stopped_reason: str | None = None
@@ -205,14 +215,20 @@ class NodeRuntime:
         out["node"] = {nodemod._counter_name(k): v for k, v in self._core.counters.items()}
         if self._dns is not None:
             out["dns"] = self._dns.stats()
+        if self.faults is not None:
+            out["faults"] = self.faults.state()
         return out
 
     # --- what the transport and the administrative path call ------------------------------------
 
     def deliver(self, frame: bytes) -> None:
-        """A frame arrived from a peer. Never blocks: a full inbox drops the newest frame."""
+        """A frame arrived from a peer. Never blocks: a full inbox drops the newest frame.
+
+        The frame is stamped with the time it arrived. The loop may take it much later (the process was paused, or the inbox was full of
+        work) and a heartbeat that waited that long must not count as one that has just been heard: the lease of a follower runs from
+        the arrival (see ``_handle_frame``)."""
         try:
-            self._inbox.put_nowait(frame)
+            self._inbox.put_nowait((self._clock(), frame))
         except queue.Full:
             self._stats["inbox_dropped"] += 1
 
@@ -224,6 +240,7 @@ class NodeRuntime:
             self._admin_inbox.put_nowait(request)
         except queue.Full:
             self._drop_future(req_id)
+            self._stats["admin_rate_limited"] += 1  # the answer is explicit and the queue stays at its bound
             return nodemod.AdminOutcome("refused", "rate_limited")
         try:
             outcome = future.result(timeout=timeout)
@@ -245,37 +262,92 @@ class NodeRuntime:
             self._drop_future(req_id)
             return None
 
+    def observe(self, query: bytes):
+        """Answer a DNS query as the front end would and say in which regime the node was when it did: what a test needs to judge
+        the answer. ``None`` if the node has no view yet or is paused (a stopped process answers nothing)."""
+        view = self._view
+        if view is None or (self.faults is not None and self.faults.paused):
+            return None
+        now = self._clock()
+        reply = resolve(view, now, query, True)
+        if reply is None:
+            return None
+        return {"reply": reply, "regime": regime(view, now).value, "divergent": bool(view.divergent)}
+
+    def fault(self, command: dict, timeout: float = 5.0) -> dict:
+        """Apply a fault command (see ``faults``). Only a node started with ``faults`` takes them."""
+        if self.faults is None:
+            return {"ok": False, "error": "this node was not started for fault injection"}
+        return self.faults.apply(command, corrupt=lambda zone, name, value: self._in_loop(lambda: corrupt_record(self._core.state, zone, name, value), timeout))
+
+    def _in_loop(self, call, timeout: float):
+        """Run ``call`` on the loop thread, which owns the core, and return what it returns."""
+        future, req_id = self._new_future()
+        try:
+            self._admin_inbox.put_nowait(_Call(req_id, call))
+        except queue.Full:
+            self._drop_future(req_id)
+            return "the node is busy"
+        try:
+            return future.result(timeout=timeout)
+        except Exception:
+            self._drop_future(req_id)
+            return "the node did not answer in time"
+
     # --- the loop ----------------------------------------------------------------------------
 
     def _run(self) -> None:
         next_tick = self._clock()
         while not self._stop.is_set():
+            if self.faults is not None and self.faults.paused:
+                time.sleep(0.005)  # a stopped process: frames and requests wait in their queues
+                continue
             now = self._clock()
             wait = max(0.0, next_tick - now) / 1000.0
             try:
                 frame = self._inbox.get(timeout=min(wait, 0.05))
             except queue.Empty:
                 frame = None
-            now = self._clock()
             if frame is not None:
-                self._do(self._core.handle(nodemod.Frame(now, frame)))
+                self._handle_frame(frame)
                 for _ in range(63):  # a burst is taken together, but the tick must not starve
                     try:
                         frame = self._inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._do(self._core.handle(nodemod.Frame(self._clock(), frame)))
+                    self._handle_frame(frame)
             for _ in range(32):
                 try:
                     request = self._admin_inbox.get_nowait()
                 except queue.Empty:
                     break
                 now = self._clock()
+                if isinstance(request, _Call):
+                    self._answer_call(request)
+                    continue
+                self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(_with_time(request, now)))
             now = self._clock()
             if now >= next_tick:
+                self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(nodemod.Tick(now)))
                 next_tick = max(next_tick + self._tick_ms, now)
+
+    def _handle_frame(self, item) -> None:
+        """Hand a frame to the core with the time it arrived, but never earlier than the last event the core saw: its clock does not go back."""
+        arrived, frame = item
+        now = self._last_now = max(arrived, self._last_now)
+        self._do(self._core.handle(nodemod.Frame(now, frame)))
+
+    def _answer_call(self, call) -> None:
+        try:
+            result = call.fn()
+        except Exception as failure:
+            result = "%s: %s" % (type(failure).__name__, failure)
+        with self._lock:
+            future = self._futures.pop(call.req_id, None)
+        if future is not None and not future.done():
+            future.set_result(result)
 
     def _do(self, actions) -> None:
         for action in actions:
@@ -313,6 +385,13 @@ class NodeRuntime:
 
     def _count_out_drop(self) -> None:
         self._stats["outbound_dropped"] += 1
+
+
+class _Call:
+    """A function for the loop thread to run (a fault that changes the state the loop owns)."""
+
+    def __init__(self, req_id, fn) -> None:
+        self.req_id, self.fn = req_id, fn
 
 
 def _with_time(request, now: float):

@@ -1,0 +1,168 @@
+# Scenario files
+
+Each `*.json` file here is one failure scenario of `docs/testing/test-plan.md` section 5. The reader is
+`p18.core.scenario.parse_scenario`; it says where a file is wrong. `tests/test_scenarios.py` runs every file on the simulator
+(level 2) and fails if one does not pass. To run one by hand:
+
+```python
+import json
+from p18.core.scenario import parse_scenario
+from p18.adapters.scenario_sim import run_scenario
+
+scenario, error = parse_scenario(json.load(open("docs/testing/scenarios/sc-02-leader-crash.json")))
+print(run_scenario(scenario))
+```
+
+The same seed gives the same run, byte for byte. A failing seed is kept as a file.
+
+## Two levels
+
+The same file runs on the simulator (level 2, simulated time, exact) and on Ray (level 3, real actors and real time):
+
+```python
+from p18.adapters.scenario_ray import run_scenario_ray   # needs Ray: ~/.venvs/p18-ray/bin/python
+print(run_scenario_ray(scenario))
+```
+
+On Ray every node is an actor with its own files; faults are commands to the nodes; `kill` stops the actor and `restart` creates it
+again with the same files. Each DNS answer is asked of the node through the actor, which answers as the front end does and says in
+which regime it did. A run is not exact to the millisecond: timing checks allow one heartbeat plus the sampling period (200 ms with
+the defaults), a window in which something must hold shrinks by that at both ends, and a restart takes the time of starting a
+process. Write a file so that it holds at both levels: give windows room, and ask for `min` answers that fit the shrunk window.
+`tests/test_scenarios_ray.py` runs six scenarios by default; `P18_LEVEL3=all` runs all of them.
+
+## Running from the command line, and what a run leaves
+
+```
+PYTHONPATH=src python3 -m p18.adapters.scenario_cli docs/testing/scenarios/sc-02-leader-crash.json
+PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m p18.adapters.scenario_cli --level 3 --repeat 5 docs/testing/scenarios/sc-0*.json
+```
+
+`--repeat N` runs a scenario N times and it passes only if every run passes (5 of 5 for acceptance, test-plan section 9). On the
+simulator the runs use the seeds `seed` to `seed + N - 1`; on Ray they are the same scenario each time. The exit status is 0 if
+everything passed, 1 if a scenario failed (the report and the directory of the evidence are printed) and 2 if a file is unreadable.
+
+Every run writes a directory under `--runs` (default `runs/`, ignored by git):
+
+| File | Content |
+|------|---------|
+| `scenario.json` | The scenario as it ran; it can be run again |
+| `faults.jsonl` | Every command executed, with its time and, if it failed, the error |
+| `history.jsonl` | What an observer saw: `q` DNS answers, `w` replies to requests, `s` status samples |
+| `events-<node>.jsonl` | What each node reported through its sink (roles, divergence, stops). `t` is the node's clock: simulated ms on the simulator, wall ms on Ray; `verdict.json` gives the stable start on that clock (`t0_ms`, `t0_wall_ms`) |
+| `metrics.json` | Answers by class and node, share of AA by regime, leaders seen, time without a fresh leader, replication lag, time from `restart` to Fresh, requests by final status |
+| `verdict.json` | Each invariant and each check with pass or fail and the evidence, and the conditions: commit, Python, Ray, platform, load average |
+
+## Random faults (SC-90)
+
+`p18.adapters.chaos.generate(seed, nodes)` writes a scenario from a seed: partitions, isolation, crashes with restarts, pauses, loss,
+duplication, delay and drift under a steady load for 20 s, then every fault removed one after another and 20 s to settle. It checks
+the invariants, that the group is whole again and that some changes were accepted. The same seed gives the same file.
+
+```
+PYTHONPATH=src python3 -m p18.adapters.scenario_cli --chaos 0-499 --nodes 5 --keep docs/testing/scenarios
+```
+
+`--keep DIR` writes the scenario of every failing seed there as `sc-90-seed-<seed>-n<nodes>.json`, a fixed regression scenario.
+The directory of a chaos run that passed is deleted unless `--keep-passing`; the evidence of a failure stays. The test suite runs
+`P18_SEEDS` seeds (default 12); on Ray, a few seeds with `--level 3`.
+
+## Time and names
+
+- Times are milliseconds from the moment the group is **stable**: a leader exists and every node is Fresh. That is time 0.
+- Nodes are `n0` to `n8`, or a name that means whoever it is at time 0: `$leader`, and `$follower`, `$follower2`, ... for the
+  other nodes in the order of their names. `"kill" "$leader"` works with any seed.
+
+## Fields
+
+| Field | Meaning |
+|-------|---------|
+| `name` | Text shown in the report |
+| `nodes` | Group size, 1 to 9 |
+| `seed` | Fixes the whole run at level 2 (default 0) |
+| `levels` | Where it runs: `[2]`, `[3]` or `[2, 3]` (default both). A scenario with a `flood` is `[3]`: the simulator has no sockets or queues to overload. A runner given a file that is not for its level says so; the command line skips it |
+| `params` | Raft parameters in ms: `heartbeat_ms`, `election_min_ms`, `election_max_ms`, `lease_ms`, `stepdown_ms`, `stale_window_ms`, plus `max_batch`. The rest keep the defaults of DS-02 section 3 |
+| `setup` | Actions at the start: `create_zone`, `write`. Setup requests are sent again until the group takes them |
+| `load` | `writes_per_s`, `queries_per_s`, `names` (inside the zone `setup` creates), optional `zone`, `pairs`, `watch` (names, in other zones, that are asked about and never written: they show that a fault does not reach another zone) and `soa_only` (ask only for the SOA, which the experiments poll). Writes keep retrying with one ID each, to the leader. Every node is asked about `names` and about the SOA at `queries_per_s`. With `pairs`, every second write changes two record sets of one name in one batch and every node is asked about that name too: that is the evidence for INV-4 |
+| `faults` | Actions at a time `at` (below) |
+| `end` | When the run stops |
+| `expect` | The checks (below). INV-1 to INV-8 are judged on every run; `invariants` makes the result of that part visible |
+
+### Actions
+
+`{"at": ms, "do": ..., ...}`
+
+| `do` | Fields |
+|------|--------|
+| `create_zone` | `zone`, optional `ttl` |
+| `write` | `zone`, `name`, `value`; optional `id` (default `write-N`), `type` (`A` default, `CNAME`, `TXT`), `node` (default the leader), `if_version`, `ttl`, `tries` (send it that many times at once). Not retried: what the scenario writes is what happens |
+| `partition` | `groups`: lists of nodes, at least two. Nodes in different groups cannot talk |
+| `isolate` | `node`: it cannot talk to anyone |
+| `heal` | Every node can talk again |
+| `loss`, `duplicate` | `rate` from 0 to 1 for every frame |
+| `delay` | `min`, `max` ms for every frame |
+| `kill`, `restart` | `node`. A kill is a power cut: the disk keeps only what was flushed |
+| `pause`, `resume` | `node`: the process stops and keeps its memory (`SIGSTOP`, `SIGCONT`). It receives nothing and answers nothing |
+| `drift` | `node`, `rate` from 0.5 to 2: its clock runs at that speed |
+| `corrupt` | `node`, `zone`, `name`, `value` (an IPv4 address): changes a record without a new version |
+| `reply_loss` | `node`, `rate` from 0 to 1: that share of the answers of the node to the administrator never arrives. The change is made, the administrator does not hear (SC-03). 0 puts it right |
+| `flood` | Level 3 only. `node`, `kind` (`dns`: UDP queries to its DNS port; `admin`: HTTP writes to its administrative port), `rate` (requests per second, at most), `duration_ms`; optional `probe_after_ms`. A load generator in another process aims at the node while a probe, one request at a time, asks it the way an ordinary client would; the probe goes on for `probe_after_ms` after the flood to see the node recover |
+
+### Checks
+
+| `check` | Fields | It passes when |
+|---------|--------|----------------|
+| `invariants` | optional `ids` | none of the invariants listed (default all) was broken |
+| `regime` | `node`, `between` [from, to], `is` or `not` | in every 100 ms sample of the window the node was (or was not) in that regime: `fresh`, `stale`, `expired`, `starting`, `down` |
+| `leader_elected` | `within_ms`, optional `among`, `after` | a leader that is Fresh exists among those nodes within the time. Counts from `after`, or from the first fault |
+| `stepped_down` | `node`, `within_ms`, optional `after` | the node is not a leader within the time |
+| `answers` | `node`, `from`, `to`, optional `rcode`, `aa`, `ede` (a code or `null`), `regime`, `name`, `qtype`, `min` (default 1) | at least `min` queries of the window, and every one has the fields asked for |
+| `converged` | `within_ms`, optional `after` | one leader, every node Fresh and the same zones, within the time |
+| `outcome` | `id`, optional `status`, `code`, `duplicate`, `between`; or `absent: true` | the last reply to that ID (inside the window if given) has those fields. With `absent` there is no reply at all in the window (the reply was lost) |
+| `replies` | `from`, `to`, `only` (a list of `accepted`, `rejected`, `refused`, `unknown`), optional `min` (default 1) | at least `min` replies to requests in the window, and every one has one of those statuses. SC-02 uses it: a request made while there is no leader is refused or unknown, never accepted |
+| `term_unchanged` | `node`, `from`, `to` | the term of the node is the same in every sample of the window: Pre-Vote keeps a node that cannot reach the others from raising it (SC-05) |
+| `accepted_at_least` | `count` | that many different operation IDs were accepted |
+| `probes` | `node`, `kind` (`dns` or `admin`), `from`, `to`, and `answered_at_least` and/or `ok_at_least` (shares from 0 to 1) | of the probes of that node in the window, at least that share got an answer of any kind (`answered`) or a normal one (`ok`: NOERROR or NXDOMAIN, or an administrative request that was decided). Level 3 |
+| `flood` | `node`, `kind`, `refused_at_least` | the node refused at least that many requests of its flood explicitly: its DNS queue was full (REFUSED, counted by the node), or its administrative side answered `rate_limited` (429) or not ready or no leader (503). A 421, the node naming another leader, is not a refusal: under a flood of writes the leader can lose its leadership, and the flood entry in `faults.jsonl` keeps the count of answers by HTTP status. Level 3 |
+
+`after` is a time, or `heal`, `restart`, `resume`, `end`: the time of the first fault of that kind. If it is missing,
+the first fault counts. A check that points at a fault that did not run fails and says so.
+
+## Invariants
+
+The judge (`p18.core.scenario_judge`) reads a `History`: the replies a client got, every DNS answer with its regime and serial,
+and the status of every node sampled every 100 ms (role, term, commit index, applied index, last log index, and a hash of every
+zone). It has no access to anything else, so the simulator (level 2) and Ray (level 3) are judged by the same code. At level 2
+the simulator's own checks, which see the whole system, are added on top.
+
+| ID | How it is judged |
+|----|------------------|
+| INV-1 | No two operations were accepted at one index, and every accepted index was committed at the end (some node's commit index reached it) |
+| INV-2 | All final replies to one operation ID name one index, and at most one of them is not marked as a repeat |
+| INV-3 | Two nodes that applied the same index hold the same zones. A node the injector corrupted (`corrupt`) is not held to this after that |
+| INV-4 | The `pair` name shows both record sets or neither, and with the same counter |
+| INV-5 | Every answer fits the table of DS-02 section 6 for the regime the node had when it answered |
+| INV-6 | A Fresh node answers with a serial at least as new as the newest committed 500 ms earlier; a Stale one, W + 500 ms. "Committed" is read from the samples, so it is never later than it really was |
+| INV-7 | One leader per term; a node first seen as leader has a log that reaches every index committed before |
+| INV-8 | The SOA serial of a node never goes down |
+
+## The files
+
+| File | Case |
+|------|------|
+| `sc-01-follower-restart` | SC-01 |
+| `sc-02-leader-crash` | SC-02 |
+| `sc-03-retry-same-id` | SC-03: retries in parallel, later, after a leader change, and with another content |
+| `sc-03b-lost-reply` | SC-03: the answer to an accepted change is lost, the administrator asks again and gets the recorded outcome as a duplicate |
+| `sc-04-concurrent-writers` | SC-04: a CNAME and an A at one name; two writes with a stale `if_version` |
+| `sc-05a-minority-with-old-leader`, `sc-05b-minority-without-leader`, `sc-05c-three-nodes-two-and-one` | SC-05 |
+| `sc-06-lossy-network` | SC-06 |
+| `sc-10-divergent-zone` | SC-10, up to the point of marking the zone, and that another zone of the same node is not affected; the return to Current needs `InstallSnapshot` |
+| `sc-11a-paused-follower`, `sc-11b-paused-leader` | SC-11. They are also the regression test of a rule found by the first chaos run on Ray: a frame is handled with the time it arrived, not the time the loop takes it, so a heartbeat that queued up in a paused process has expired when it is read (a fault the simulator reproduces: `NodeSim(arrival_stamps=False)` makes both scenarios fail INV-6) |
+| `sc-12a-dns-flood`, `sc-12b-admin-flood` | SC-12, level 3 only: a follower flooded with DNS queries, the leader flooded with administrative requests |
+
+SC-07 (`crash_at`), SC-08 (snapshots and compaction) and SC-09 (damaged disk) are covered for the store alone by `tests/test_crash.py`. As scenarios with a node inside a group they need the node to write snapshots and hints, log compaction and `InstallSnapshot`, and file-store wrappers at node level, which are not built.
+
+## Experiments
+
+`python -m p18.adapters.experiments exp1|exp2|exp4|exp5` runs the experiments of the test plan on these scenarios and writes their numbers to `docs/testing/results.md` (see `results.md` for how to read them).

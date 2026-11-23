@@ -1,0 +1,297 @@
+"""The scenario file (docs/testing/test-plan.md section 5.1; fields fixed in docs/testing/scenarios/README.md).
+
+A scenario is a JSON object that says how many nodes to start, what load to apply, which faults to inject and when, and
+what must be true afterwards. A runner executes it on the simulator or on Ray. This module only reads and checks the
+file: it returns a ``Scenario`` or a message that says where the file is wrong, and it never raises.
+
+Times are milliseconds from the moment the group is stable (a leader exists and every node is fresh), which is time 0.
+
+Node names are ``n0`` to ``n8``, or a name that means "whoever it is at time 0": ``$leader``, and ``$follower``,
+``$follower2``, ``$follower3`` and so on for the nodes that are not the leader, in the order of their names. That lets one
+scenario say "kill the leader" without depending on which node a seed elects.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+RAFT_PARAMS = ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch")
+REGIMES = ("fresh", "stale", "expired", "starting", "down")
+INVARIANTS = tuple("INV-%d" % i for i in range(1, 9))
+MAX_NODES = 9
+AFTER_WORDS = ("heal", "restart", "resume", "end")  # a time a check can count from: the first fault of that kind
+
+# command -> (required fields, optional fields)
+COMMANDS = {
+    "create_zone": ({"zone"}, {"ttl"}),
+    "write": ({"zone", "name", "value"}, {"id", "type", "node", "if_version", "ttl", "tries"}),  # type: A (default), CNAME, TXT
+    "partition": ({"groups"}, set()),
+    "isolate": ({"node"}, set()),
+    "heal": (set(), set()),
+    "loss": ({"rate"}, set()),
+    "duplicate": ({"rate"}, set()),
+    "reply_loss": ({"node", "rate"}, set()),  # the answers of that node to the administrator are lost, not the work (SC-03)
+    "delay": ({"min", "max"}, set()),
+    "kill": ({"node"}, set()),
+    "restart": ({"node"}, set()),
+    "pause": ({"node"}, set()),
+    "resume": ({"node"}, set()),
+    "drift": ({"node", "rate"}, set()),
+    "corrupt": ({"node", "zone", "name", "value"}, set()),
+    "flood": ({"node", "kind", "rate", "duration_ms"}, {"probe_after_ms"}),  # level 3 only: a load generator in another process, aimed at one node
+}
+FLOOD_KINDS = ("dns", "admin")
+LEVELS = (2, 3)
+SETUP_COMMANDS = ("create_zone", "write")
+
+# check -> (required fields, optional fields)
+CHECKS = {
+    "invariants": (set(), {"ids"}),
+    "regime": ({"node", "between"}, {"is", "not"}),
+    "leader_elected": ({"within_ms"}, {"among", "after"}),
+    "stepped_down": ({"node", "within_ms"}, {"after"}),
+    "answers": ({"node", "from", "to"}, {"rcode", "aa", "ede", "regime", "min", "name", "qtype"}),
+    "converged": ({"within_ms"}, {"after"}),
+    "outcome": ({"id"}, {"status", "code", "duplicate", "between", "absent"}),
+    "term_unchanged": ({"node", "from", "to"}, set()),  # Pre-Vote: a node that cannot reach the others does not raise the term
+    "replies": ({"from", "to", "only"}, {"min"}),  # every reply to a request in the window has one of these statuses
+    "accepted_at_least": ({"count"}, set()),
+    "probes": ({"node", "kind", "from", "to"}, {"answered_at_least", "ok_at_least"}),  # level 3: what a client of the flooded node got meanwhile
+    "flood": ({"node", "kind", "refused_at_least"}, set()),  # level 3: the node itself refused that many requests of the flood
+}
+LOAD_FIELDS = ({"writes_per_s", "queries_per_s", "names"}, {"zone", "pairs", "node", "watch", "soa_only"})
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    nodes: int
+    seed: int
+    end: int
+    params: dict = field(default_factory=dict)
+    levels: tuple = LEVELS  # where it runs: 2 (the simulator) and 3 (Ray)
+    setup: tuple = ()
+    load: dict | None = None
+    faults: tuple = ()
+    expect: tuple = ()
+
+
+def _int(value, low=0, high=None) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= low and (high is None or value <= high)
+
+
+def _rate(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1
+
+
+def _node(value, nodes: int) -> bool:
+    if value == "$leader":
+        return True
+    if isinstance(value, str) and value.startswith("$follower"):
+        rest = value[len("$follower"):]
+        return rest == "" or (rest.isdigit() and rest[0] != "0" and 2 <= int(rest) <= nodes - 1)
+    return isinstance(value, str) and value.startswith("n") and value[1:].isdigit() and int(value[1:]) < nodes
+
+
+def _fields(obj: dict, required: set, optional: set, where: str) -> str | None:
+    missing = sorted(required - set(obj))
+    if missing:
+        return "%s: missing field %r" % (where, missing[0])
+    extra = sorted(set(obj) - required - optional - {"at", "do", "check"})
+    return "%s: unknown field %r" % (where, extra[0]) if extra else None
+
+
+def _action(obj, nodes: int, where: str, allowed=None):
+    if not isinstance(obj, dict):
+        return "%s: an action is an object" % where
+    if not _int(obj.get("at")):
+        return "%s: at is a time in milliseconds" % where
+    command = obj.get("do")
+    if not isinstance(command, str) or command not in COMMANDS or (allowed is not None and command not in allowed):
+        return "%s: unknown command %r" % (where, command)
+    error = _fields(obj, *COMMANDS[command], where)
+    if error:
+        return error
+    for key in ("node",):
+        if key in obj and not _node(obj[key], nodes):
+            return "%s: node %r is not n0..n%d or %s" % (where, obj[key], nodes - 1, "$leader/$follower...")
+    if command == "partition":
+        groups = obj["groups"]
+        if not (isinstance(groups, list) and len(groups) >= 2 and all(isinstance(g, list) and g and all(_node(n, nodes) for n in g) for g in groups)):
+            return "%s: groups is a list of at least two non-empty lists of nodes" % where
+    if command in ("loss", "duplicate", "reply_loss") and not _rate(obj["rate"]):
+        return "%s: rate is a number from 0 to 1" % where
+    if command == "delay" and not (_int(obj["min"]) and _int(obj["max"]) and obj["min"] <= obj["max"]):
+        return "%s: delay needs min <= max in milliseconds" % where
+    if command == "drift" and not (isinstance(obj["rate"], (int, float)) and not isinstance(obj["rate"], bool) and 0.5 <= obj["rate"] <= 2):
+        return "%s: drift rate is between 0.5 and 2" % where
+    for key in ("zone", "name", "value"):
+        if key in obj and not isinstance(obj[key], str):
+            return "%s: %s is a string" % (where, key)
+    if command == "flood":
+        if obj["kind"] not in FLOOD_KINDS:
+            return "%s: kind is %s" % (where, " or ".join(FLOOD_KINDS))
+        if not _int(obj["rate"], 1, 200_000):
+            return "%s: rate is a number of requests per second from 1 to 200000" % where
+        if not _int(obj["duration_ms"], 100, 60_000):
+            return "%s: duration_ms is from 100 to 60000" % where
+        if "probe_after_ms" in obj and not _int(obj["probe_after_ms"], 0, 60_000):
+            return "%s: probe_after_ms is from 0 to 60000" % where
+    if "id" in obj and not (isinstance(obj["id"], str) and obj["id"]):
+        return "%s: id is a non-empty string" % where
+    if "type" in obj and obj["type"] not in ("A", "CNAME", "TXT"):
+        return "%s: type is A, CNAME or TXT" % where
+    if "tries" in obj and not _int(obj["tries"], 1, 10):
+        return "%s: tries is a number from 1 to 10" % where
+    if "ttl" in obj and not _int(obj["ttl"], 0):
+        return "%s: ttl is a number of seconds" % where
+    return None
+
+
+def _check(obj, nodes: int, end: int, where: str):
+    if not isinstance(obj, dict):
+        return "%s: a check is an object" % where
+    kind = obj.get("check")
+    if not isinstance(kind, str) or kind not in CHECKS:
+        return "%s: unknown check %r" % (where, kind)
+    error = _fields(obj, *CHECKS[kind], where)
+    if error:
+        return error
+    if "node" in obj and not _node(obj["node"], nodes):
+        return "%s: node %r is not n0..n%d or %s" % (where, obj["node"], nodes - 1, "$leader/$follower...")
+    if kind == "invariants" and "ids" in obj and not (isinstance(obj["ids"], list) and all(i in INVARIANTS for i in obj["ids"])):
+        return "%s: ids is a list of %s" % (where, ", ".join(INVARIANTS))
+    if kind in ("regime", "answers", "probes", "term_unchanged", "replies"):
+        window = obj.get("between") if kind == "regime" else [obj.get("from"), obj.get("to")]
+        if not (isinstance(window, list) and len(window) == 2 and all(_int(x) for x in window) and window[0] <= window[1] <= end):
+            return "%s: the window is two times, in order, no later than the end" % where
+    if kind == "regime":
+        if ("is" in obj) == ("not" in obj):
+            return "%s: give exactly one of is and not" % where
+        value = obj.get("is", obj.get("not"))
+        if value not in REGIMES:
+            return "%s: the regime is one of %s" % (where, ", ".join(REGIMES))
+    if kind == "answers":
+        if "regime" in obj and obj["regime"] not in REGIMES:
+            return "%s: the regime is one of %s" % (where, ", ".join(REGIMES))
+        if "aa" in obj and not isinstance(obj["aa"], bool):
+            return "%s: aa is a boolean" % where
+        if "rcode" in obj and not (_int(obj["rcode"], 0, 15) or obj["rcode"] in ("NOERROR", "SERVFAIL", "NXDOMAIN", "REFUSED")):
+            return "%s: rcode is NOERROR, SERVFAIL, NXDOMAIN, REFUSED or a number" % where
+        if "ede" in obj and not (obj["ede"] is None or _int(obj["ede"], 0, 65535)):
+            return "%s: ede is a code or null" % where
+        if "min" in obj and not _int(obj["min"], 0):
+            return "%s: min is a count" % where
+    if kind in ("leader_elected", "stepped_down", "converged"):
+        if not _int(obj["within_ms"]):
+            return "%s: within_ms is a time in milliseconds" % where
+        if "after" in obj and not (_int(obj["after"]) or obj["after"] in AFTER_WORDS):
+            return "%s: after is a time, or %s" % (where, ", ".join(AFTER_WORDS))
+    if kind == "leader_elected" and "among" in obj and not (isinstance(obj["among"], list) and obj["among"] and all(_node(n, nodes) for n in obj["among"])):
+        return "%s: among is a non-empty list of nodes" % where
+    if kind == "outcome":
+        if "status" in obj and obj["status"] not in ("accepted", "rejected", "refused", "unknown"):
+            return "%s: status is accepted, rejected, refused or unknown" % where
+        if "duplicate" in obj and not isinstance(obj["duplicate"], bool):
+            return "%s: duplicate is a boolean" % where
+        window = obj.get("between")
+        if "between" in obj and not (isinstance(window, list) and len(window) == 2 and all(_int(x) for x in window) and window[0] <= window[1]):
+            return "%s: between is two times, in order" % where
+    if kind == "outcome" and "absent" in obj:
+        if obj["absent"] is not True:
+            return "%s: absent is true" % where
+        if any(k in obj for k in ("status", "code", "duplicate")):
+            return "%s: absent says there was no reply, so it takes no status, code or duplicate" % where
+    if kind == "replies":
+        if not (isinstance(obj["only"], list) and obj["only"] and all(x in ("accepted", "rejected", "refused", "unknown") for x in obj["only"])):
+            return "%s: only is a list of accepted, rejected, refused or unknown" % where
+        if "min" in obj and not _int(obj["min"], 0):
+            return "%s: min is a count" % where
+    if kind == "accepted_at_least" and not _int(obj["count"], 0):
+        return "%s: count is a number" % where
+    if kind in ("probes", "flood") and obj["kind"] not in FLOOD_KINDS:
+        return "%s: kind is %s" % (where, " or ".join(FLOOD_KINDS))
+    if kind == "probes":
+        shares = [k for k in ("answered_at_least", "ok_at_least") if k in obj]
+        if not shares:
+            return "%s: give answered_at_least or ok_at_least" % where
+        if not all(isinstance(obj[k], (int, float)) and not isinstance(obj[k], bool) and 0 <= obj[k] <= 1 for k in shares):
+            return "%s: a share is a number from 0 to 1" % where
+    if kind == "flood" and not _int(obj["refused_at_least"], 0):
+        return "%s: refused_at_least is a count" % where
+    return None
+
+
+def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
+    """Check a decoded JSON object and build the scenario, or say what is wrong."""
+    if not isinstance(obj, dict):
+        return None, "a scenario is an object"
+    required, optional = {"name", "nodes", "end", "expect"}, {"params", "seed", "setup", "load", "faults", "levels"}
+    missing = sorted(required - set(obj))
+    if missing:
+        return None, "missing field %r" % missing[0]
+    extra = sorted(set(obj) - required - optional)
+    if extra:
+        return None, "unknown field %r" % extra[0]
+    if not (isinstance(obj["name"], str) and obj["name"]):
+        return None, "name is a non-empty string"
+    if not _int(obj["nodes"], 1, MAX_NODES):
+        return None, "nodes is a number from 1 to %d" % MAX_NODES
+    nodes, seed = obj["nodes"], obj.get("seed", 0)
+    if not _int(seed, 0):
+        return None, "seed is a non-negative integer"
+    if not _int(obj["end"], 1):
+        return None, "end is a time in milliseconds"
+    params = obj.get("params", {})
+    if not isinstance(params, dict) or any(k not in RAFT_PARAMS or not _int(v, 1) for k, v in params.items()):
+        return None, "params holds only %s, as positive integers" % ", ".join(RAFT_PARAMS)
+    levels = obj.get("levels", list(LEVELS))
+    if not (isinstance(levels, list) and levels and len(set(levels)) == len(levels) and all(isinstance(x, int) and not isinstance(x, bool) and x in LEVELS for x in levels)):
+        return None, "levels is a list of 2 and 3, each at most once"
+    setup = obj.get("setup", [])
+    if not isinstance(setup, list):
+        return None, "setup is a list"
+    for i, action in enumerate(setup):
+        error = _action(action, nodes, "setup[%d]" % i, SETUP_COMMANDS)
+        if error:
+            return None, error
+    faults = obj.get("faults", [])
+    if not isinstance(faults, list):
+        return None, "faults is a list"
+    for i, action in enumerate(faults):
+        error = _action(action, nodes, "faults[%d]" % i)
+        if error:
+            return None, error
+        if action["at"] > obj["end"]:
+            return None, "faults[%d]: at is after the end of the scenario" % i
+        if action["do"] == "flood":
+            if 2 in levels:
+                return None, "faults[%d]: a flood runs only on Ray: set levels to [3]" % i
+            if action["at"] + action["duration_ms"] + action.get("probe_after_ms", 0) > obj["end"]:
+                return None, "faults[%d]: the flood and its probes go on after the end of the scenario" % i
+    load = obj.get("load")
+    if load is not None:
+        if not isinstance(load, dict):
+            return None, "load is an object"
+        error = _fields(load, *LOAD_FIELDS, "load")
+        if error:
+            return None, error
+        if not (isinstance(load["writes_per_s"], (int, float)) and 0 <= load["writes_per_s"] <= 100 and isinstance(load["queries_per_s"], (int, float)) and 0 <= load["queries_per_s"] <= 1000):
+            return None, "load: writes_per_s is 0 to 100 and queries_per_s 0 to 1000"
+        if not (isinstance(load["names"], list) and load["names"] and all(isinstance(x, str) for x in load["names"])):
+            return None, "load: names is a non-empty list of names"
+        if "node" in load and not _node(load["node"], nodes):
+            return None, "load: node is not a node of the scenario"
+        if "watch" in load and not (isinstance(load["watch"], list) and all(isinstance(x, str) for x in load["watch"])):
+            return None, "load: watch is a list of names that are only asked about"
+        if "soa_only" in load and not isinstance(load["soa_only"], bool):
+            return None, "load: soa_only is a boolean"
+    expect = obj["expect"]
+    if not isinstance(expect, list) or not expect:
+        return None, "expect is a non-empty list of checks"
+    for i, check in enumerate(expect):
+        error = _check(check, nodes, obj["end"], "expect[%d]" % i)
+        if error:
+            return None, error
+        if isinstance(check, dict) and check.get("check") in ("probes", "flood") and 2 in levels:
+            return None, "expect[%d]: %s needs a flood, which runs only on Ray: set levels to [3]" % (i, check["check"])
+    return Scenario(obj["name"], nodes, seed, obj["end"], dict(params), tuple(levels), tuple(setup), load, tuple(sorted(faults, key=lambda a: a["at"])), tuple(expect)), None

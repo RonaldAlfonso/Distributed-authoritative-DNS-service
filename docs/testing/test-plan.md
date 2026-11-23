@@ -111,15 +111,15 @@ A scenario is a JSON file. A runner executes it on the simulator or on Ray. JSON
   "expect": [
     {"check": "invariants"},
     {"check": "regime", "node": "n0", "between": [3300, 3900], "not": "fresh"},
-    {"check": "leader_elected_among", "nodes": ["n2","n3","n4"], "within_ms": 3000},
-    {"check": "answers", "node": "n1", "from": 3900, "to": 8000, "rcode": "NOERROR", "aa": true, "stale": true},
+    {"check": "leader_elected", "among": ["n2","n3","n4"], "within_ms": 3000},
+    {"check": "answers", "node": "n1", "from": 3900, "to": 8000, "rcode": "NOERROR", "aa": true, "regime": "stale"},
     {"check": "answers", "node": "n1", "from": 8500, "to": 12000, "rcode": "SERVFAIL", "ede": 24},
     {"check": "converged", "within_ms": 4000, "after": "heal"}
   ]
 }
 ```
 
-The fields are fixed in `docs/testing/scenarios/README.md` when the runner is built. Times are milliseconds from the start, in simulated time at level 2 and in real time at level 3. At level 3 each timing check has a tolerance of one heartbeat (100 ms) plus the observation period [proposal].
+The fields are fixed in `docs/testing/scenarios/README.md`. Times are milliseconds from the start, in simulated time at level 2 and in real time at level 3. At level 3 each timing check has a tolerance of one heartbeat (100 ms) plus the observation period [proposal].
 
 ### 5.2 Scenarios
 
