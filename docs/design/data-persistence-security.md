@@ -205,7 +205,7 @@ The CRC covers the length so a damaged length is detected. A length above the li
 | Appending entries | Write, `fsync`, then acknowledge or count toward the majority. Several entries may share one `fsync` | A committed entry must not be lost [ADR 4.3] |
 | Term and vote | Replace `hardstate` and `fsync` the file and its directory before replying to any message | A node that forgets a vote can vote twice in a term [S5 Figure 2] |
 | Snapshot | Write to a `.tmp` name, `fsync`, rename, `fsync` the directory. Delete older files only after that | A crash leaves either the old or the new snapshot, never half of one |
-| `hint` | Replace and `fsync` at most once per τ | A crash can lose at most the last τ. An older `last_current_ms` makes the node believe it has been away longer, which errs toward not answering [DS-02 4.4]. An older `commit` makes it replay a little less, and its data is at most τ behind what it had [inferred] |
+| `hint` | Replace and `fsync` at most once per τ | A crash can lose at most the last τ. An older `last_current_ms` makes the node believe it has been away longer, which errs toward not answering [DS-02 4.4]. An older `commit` makes it replay a little less, and its data is at most τ behind what it had [inferred]. A consequence for what a client sees: after a restart a node can answer, as Stale data, a serial older than the last one it answered before it stopped, by what was committed in the last τ. While a node runs its serial never goes down, and after a restart it never goes back further than that (INV-8 of TS-01 checks both) |
 
 **The `hint` file goes beyond Raft.** In Raft the commit index can restart from zero and the state machine is rebuilt only when a leader announces what is committed [S6 §3.8]. That would leave a restarted node with nothing to answer from, even in the stale window of DS-02. The `commit` hint lets it replay the entries that it already knew were committed, and serve them stale. Entries after the hint are never applied until a leader announces them.
 
@@ -215,8 +215,8 @@ The CRC covers the length so a damaged length is detected. A length above the li
 |------|------------------|
 | A node takes a snapshot of its applied state when | 1000 entries have been applied since the last one, or the log since then exceeds 8 MiB |
 | Snapshots kept | The latest two |
-| Log kept | Whole segments that contain any entry from `latest snapshot index − 1000` onward |
-| A follower whose next needed entry is no longer in the leader's log | The leader sends its latest snapshot in chunks, then the following entries (R8.4) |
+| Log kept | Whole segments that contain any entry from `latest snapshot index − 1000` onward. In memory the log is dropped exactly to that point (`log_keep`, `snapshot_every` and `segment_size` are the parameters of the node) |
+| A follower whose next needed entry is no longer in the leader's log | The leader sends its latest snapshot in chunks of at most 256 KiB, each answered with where the follower is, then the following entries (R8.4). A follower whose log already holds the last entry of the snapshot, in the same term, applies the entries from its own log and installs nothing. After an installation the follower's log starts after the snapshot |
 | Installing a snapshot | Verify its SHA-256, recompute each zone hash and compare with the snapshot, build the whole state, then swap it in one step [D3 E1; D4 E1] |
 
 Zones are small, so the leader sends a snapshot as a whole. Each node takes snapshots on its own, at its own applied index. Two snapshots of the same index are identical because the state and the canonical encoding are deterministic.
@@ -228,11 +228,11 @@ On start, in order. The repairs (deleting `.tmp` files in step 1, cutting a torn
 1. Delete `*.tmp` files.
 2. Read `meta`. If it is missing while other files exist, or damaged, **stop** (`damaged_meta`). An unknown format version stops the start (`unknown_format`), and so does a node or group ID that differs from the configuration (`wrong_node`): the files of another node hold its votes, and a node that inherited them could vote twice in a term. A new node, with no files, writes `meta`.
 3. Read `hardstate`. If it is missing and there is no log or snapshot, the node is new (term 0, no vote). If it is missing or damaged while a log or snapshot exists, **stop** (`damaged_hardstate`): a node that cannot prove its vote must not vote [S6 §3.8].
-4. Pick the newest snapshot whose SHA-256 matches and that agrees with the log: its index is in the log and the entry there has the snapshot's term. Any other is skipped and the previous one is used, or the log is replayed from entry 1 if the log starts there.
-5. Read the segments after the snapshot index. Check that the indexes are consecutive.
+4. Pick the newest snapshot whose SHA-256 matches and that agrees with the log: its index is in the log and the entry there has the snapshot's term, or it is at the entry just before the log starts, or it is ahead of the end of the whole log (an installation from the leader that was interrupted: the snapshot is written first, so what is left of the old log is behind it and is dropped). A snapshot that ends before the log starts leaves a gap and is skipped. Any other is skipped and the previous one is used, or the log is replayed from entry 1 if the log starts there.
+5. Read the segments. The first one may start after entry 1 (the entries before it were compacted); check that the indexes are consecutive from there. The log starts after `base`, and a node whose log does not start at entry 1 needs a whole snapshot to start from.
 6. Read `hint`. If missing or damaged, `last_current_ms` is unknown and the node is Expired, and the commit hint is zero. A commit hint beyond the end of the log counts as the end of the log.
 7. Load the snapshot and apply every entry up to the commit hint, in order. Build each zone as one value.
-8. Enter the Starting regime of DS-02, and leave it as DS-02 5.1 says.
+8. Enter the Starting regime of DS-02, and leave it as DS-02 5.1 says: with state loaded (a snapshot or a commit hint) the node is Stale if `last_current_ms` is within W of the wall clock and Expired if older or unknown; a node with nothing loaded stays Starting until it has been fresh once.
 
 | Situation on disk | Treatment |
 |-------------------|-----------|
