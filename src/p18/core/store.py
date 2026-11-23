@@ -386,14 +386,16 @@ class Store:
     `recover` reads all the files back and builds it.
     """
 
-    def __init__(self, files: FileStore, segments: List[_Segment], segment_size: int):
-        """Use `recover`, which reads the segments first."""
+    def __init__(self, files: FileStore, segments: List[_Segment], segment_size: int, base: int = 0):
+        """Use `recover`, which reads the segments first. ``base`` is the index of the last entry that is not in the log any more
+        because a snapshot holds it (DS-03 6.4): the first entry the log holds is ``base + 1``."""
         self._files = files
         self._segments = segments
         self._segment_size = segment_size
+        self._base = base
 
     def last_index(self) -> int:
-        return self._segments[-1].last if self._segments else 0
+        return self._segments[-1].last if self._segments else self._base
 
     def save_hard_state(self, term: int, voted_for: Optional[str]) -> None:
         payload, error = encode_json({"term": term, "voted_for": voted_for})
@@ -401,8 +403,8 @@ class Store:
 
     def replace_log_suffix(self, from_index: int, entries: Sequence[Entry]) -> None:
         last = self.last_index()
-        if not 1 <= from_index <= last + 1:
-            raise ValueError("cannot write from entry %d: the log ends at %d" % (from_index, last))
+        if not self._base + 1 <= from_index <= last + 1:
+            raise ValueError("cannot write from entry %d: the log holds entries %d to %d" % (from_index, self._base + 1, last))
         # Encode everything before touching a file, so that a bad entry changes nothing.
         records = [_framed(*encode_entry(from_index + k, entry)) for k, entry in enumerate(entries)]
         pending = self._cut(from_index) if from_index <= last else None  # the segment not yet flushed
@@ -436,6 +438,35 @@ class Store:
         for index in existing:
             if index not in kept:
                 self._files.remove(snapshot_path(index))
+
+    def snapshot_file(self, index: int) -> Optional[bytes]:
+        """The bytes of the snapshot file at ``index`` as they are on disk (what the leader sends in chunks), or None."""
+        return self._files.read(snapshot_path(index))
+
+    def snapshot_indexes(self) -> List[int]:
+        """The indexes of the snapshot files, oldest first (whole or not: the node that wrote them knows they are whole)."""
+        return snapshot_indexes(self._files)
+
+    def compact(self, keep_from: int) -> int:
+        """Remove the whole segments that hold only entries before ``keep_from`` (DS-03 6.4), oldest first so that what remains has no gap.
+        The segment that holds ``keep_from``, and every later one, stays. Returns how many segments were removed. The caller has written
+        a snapshot at or after ``keep_from`` first, because recovery without one stops (`damaged_snapshot`)."""
+        removed = 0
+        while len(self._segments) > 1 and self._segments[0].last < keep_from:
+            self._files.remove(self._segments.pop(0).path)
+            removed += 1
+        if removed:
+            self._base = self._segments[0].first - 1
+        return removed
+
+    def install_snapshot(self, snapshot: Snapshot) -> None:
+        """Take a snapshot received from the leader as the whole state of the node: write it, then remove the log, which is behind it or does
+        not agree with it. The snapshot is durable before anything is removed, so a crash in between leaves a snapshot ahead of a log that
+        `recover` knows to drop."""
+        self.save_snapshot(snapshot)
+        while self._segments:
+            self._files.remove(self._segments.pop(0).path)
+        self._base = snapshot.index
 
     def save_hint(self, hint: Hint) -> None:
         """Replace the hint. The node calls it at most once per second (tau) while it is fresh,
@@ -503,33 +534,45 @@ def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
     if error is not None:
         return None, error
     (term, voted_for), (segments, entries, torn) = hard, log
+    base = segments[0].first - 1 if segments else 0  # the log starts after the entries a snapshot holds
 
-    # The newest snapshot that is whole and matches the log. Until compaction exists (layer
-    # L4) the log starts at entry 1, so without one the log is replayed from there, and
-    # `damaged_snapshot` cannot happen yet.
+    # The newest snapshot that is whole and matches the log. A log that does not start at entry 1 needs one (the entries before it were
+    # compacted), and without one the node stops: `damaged_snapshot`.
     notes: List[str] = []
     snapshot = None
     for index in reversed(snapshots):
         found, error = decode_snapshot(files.read(snapshot_path(index)) or b"")
-        problem = str(error) if found is None else _mismatch(found, index, entries)
+        problem = str(error) if found is None else _mismatch(found, index, entries, base)
         if problem is None:
             snapshot = found
             break
         notes.append("skipped %s: %s" % (snapshot_path(index), problem))
+    if base > 0 and snapshot is None:
+        return None, StoreError("damaged_snapshot", "the log starts at entry %d and no snapshot is whole and agrees with it" % (base + 1))
+    behind = snapshot is not None and bool(segments) and snapshot.index > base + len(entries)  # the snapshot is ahead of the whole log
+    if behind:
+        notes.append("dropped the log, which ends at entry %d, behind the snapshot at %d" % (base + len(entries), snapshot.index))
+    if snapshot is not None and (behind or not segments):
+        entries, base = [], snapshot.index  # the snapshot is all the node has: the log starts after it
+    base_term = snapshot.term if snapshot is not None and snapshot.index == base else None
 
     hint_data = files.read(HINT)
     hint = decode_hint(hint_data)
     if hint is None and hint_data is not None:
         notes.append("ignored a damaged hint: the node starts Expired")
     commit = hint.commit if hint is not None else 0
-    if commit > len(entries):
-        notes.append("the hint says entry %d is committed, but the log ends at %d" % (commit, len(entries)))
-    applied = max(snapshot.index if snapshot is not None else 0, min(commit, len(entries)))
+    last = base + len(entries)
+    if commit > last:
+        notes.append("the hint says entry %d is committed, but the log ends at %d" % (commit, last))
+    applied = max(snapshot.index if snapshot is not None else 0, min(commit, last))
 
     for path in leftovers:
         files.remove(path)
         notes.append("deleted %s, left by a crash in the middle of a replace" % path)
-    if segments and not segments[-1].starts:
+    if behind:
+        while segments:  # removed oldest first, as ``install_snapshot`` does
+            files.remove(segments.pop(0).path)
+    elif segments and not segments[-1].starts:
         files.remove(segments[-1].path)
         notes.append("deleted %s: no whole entry reached it" % segments.pop().path)
     elif torn:
@@ -540,8 +583,8 @@ def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
         files.replace(META, meta_data)
 
     return Recovered(
-        store=Store(files, segments, segment_size),
-        restored=Restored(term, voted_for, tuple(entries), applied),
+        store=Store(files, segments, segment_size, base),
+        restored=Restored(term, voted_for, tuple(entries), applied, base, base_term),
         snapshot=snapshot,
         last_current_ms=hint.last_current_ms if hint is not None else None,
         notes=tuple(notes),
@@ -561,14 +604,15 @@ def _check_meta(data: Optional[bytes], meta: Meta) -> Optional[StoreError]:
     return None
 
 
-def _mismatch(snapshot: Snapshot, index: int, entries: List[Entry]) -> Optional[str]:
-    """Why a whole snapshot cannot be used with this log, or None."""
+def _mismatch(snapshot: Snapshot, index: int, entries: List[Entry], base: int = 0) -> Optional[str]:
+    """Why a whole snapshot cannot be used with this log, or None. The log holds entries ``base + 1`` on. A snapshot ahead of the end of the log
+    is fine (the log is behind it), one that ends before the log starts leaves a gap, and one inside the log must agree with the entry there."""
     if snapshot.index != index:
         return "it holds the state at entry %d" % snapshot.index
-    if snapshot.index > len(entries):
-        return "the log ends at entry %d" % len(entries)
-    if entries[snapshot.index - 1].term != snapshot.term:
-        return "entry %d has term %d in the log, not %d" % (index, entries[index - 1].term, snapshot.term)
+    if snapshot.index < base:
+        return "the log starts at entry %d, after it" % (base + 1)
+    if base < snapshot.index <= base + len(entries) and entries[snapshot.index - base - 1].term != snapshot.term:
+        return "entry %d has term %d in the log, not %d" % (index, entries[index - base - 1].term, snapshot.term)
     return None
 
 
@@ -603,12 +647,17 @@ def _read_log(files: FileStore, paths: List[str]
     """The segments, the entries, and whether the last segment has a torn tail."""
     segments: List[_Segment] = []
     entries: List[Entry] = []
+    first_index = 1
     torn = False
     for position, path in enumerate(paths):
         match = _SEGMENT_NAME.fullmatch(path)
         if match is None:
             return None, StoreError("damaged_log", "unexpected file %s" % path)
-        expected = len(entries) + 1
+        if position == 0:
+            first_index = int(match.group(1))  # a log that was compacted starts after entry 1
+            if first_index < 1:
+                return None, StoreError("damaged_log", "%s names an entry before 1" % path)
+        expected = first_index + len(entries)
         if int(match.group(1)) != expected:
             return None, StoreError("damaged_log", "%s where the segment of entry %d was expected" % (path, expected))
         data = files.read(path) or b""  # it was listed just before
@@ -623,9 +672,9 @@ def _read_log(files: FileStore, paths: List[str]
             if error is not None:
                 return None, StoreError("damaged_log", "%s at offset %d: %s" % (path, record.offset, error.detail))
             index, entry = decoded
-            if index != len(entries) + 1:
+            if index != first_index + len(entries):
                 return None, StoreError("damaged_log", "%s at offset %d: entry %d where %d was expected"
-                                        % (path, record.offset, index, len(entries) + 1))
+                                        % (path, record.offset, index, first_index + len(entries)))
             entries.append(entry)
         segments.append(_Segment(expected, path, [record.offset for record in scan.records], scan.end))
         torn = scan.tail is Tail.TORN
