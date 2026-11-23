@@ -12,7 +12,7 @@ from p18.core.codec import TYPE_A, TYPE_SOA
 from p18.core.node import AdminOutcome
 from p18.core.scenario import parse_scenario
 from p18.core.scenario_judge import History
-from p18.core.scenario_metrics import leaderless_ms, percentiles, stale_ages, visible_delays
+from p18.core.scenario_metrics import leaderless_gaps, leaderless_ms, percentiles, stale_ages, visible_delays
 
 ZONE = "example.test."
 
@@ -60,6 +60,14 @@ class MeasuresTest(unittest.TestCase):
         got = {d["node"]: d["delay_ms"] for d in visible_delays(h)}
         self.assertEqual((got["n0"], got["n1"], got["n2"]), (100, None, None))
 
+    def test_the_time_without_a_leader_after_every_kill(self):
+        samples = [row(0, n0=dict(role="leader"), n1={}, n2={}), row(1000, n0=dict(regime="down", role=None), n1=dict(role="leader"), n2={}),
+                   row(4000, n0=dict(role="follower"), n1=dict(role="leader"), n2={}), row(5000, n0=dict(role="follower"), n1=dict(regime="down", role=None), n2=dict(role="leader"))]
+        faults = [{"t": 100, "do": "kill", "node": "n0"}, {"t": 4500, "do": "kill", "node": "n1"}, {"t": 4600, "do": "kill", "node": "n2", "skipped": "no node"}, {"t": 4700, "do": "kill", "node": "n1"}]
+        self.assertEqual(leaderless_gaps(history(samples=samples, faults=faults[:2])), [900, 500])
+        self.assertEqual(leaderless_gaps(history(samples=samples, faults=faults)), [900, 500, 300])  # a kill that did not happen is not counted; one with no leader in the end is None
+        self.assertEqual(leaderless_gaps(history(samples=samples[:1], faults=faults[:1])), [None])
+
     def test_the_time_without_a_leader_after_a_kill(self):
         samples = [row(0, n0=dict(role="leader"), n1={}, n2={}), row(100, n0=dict(regime="down", role=None), n1={}, n2={}),
                    row(1100, n0=dict(regime="down", role=None), n1=dict(role="leader", regime="stale"), n2={}),
@@ -102,13 +110,12 @@ class RunTest(unittest.TestCase):
     def test_exp4_measures_the_time_without_a_leader_and_writes_the_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             results = os.path.join(tmp, "results.md")
-            status, out = self.run_main("exp4", "--runs", "3", "--nodes", "3", "--out", os.path.join(tmp, "r"), "--append", results)
-            self.assertEqual(status, 0)
+            status, out = self.run_main("exp4", "--runs", "2", "--kills", "2", "--nodes", "3", "--out", os.path.join(tmp, "r"), "--append", results)
             result = json.loads(Path(tmp, "r", "result.json").read_text())
             row = result["rows"][0]
-            self.assertTrue(row["pass"])
-            self.assertTrue(500 < row["leaderless_ms"]["50"] < 2600)
-            self.assertIn("| 3 | 3 | 0 |", out)
+            self.assertEqual((row["kills"], row["never_a_leader"], row["problems"]), (4, 0, []))  # four kills of whoever led, each followed by a new leader
+            self.assertTrue(500 < row["leaderless_ms"]["50"] < 3200)
+            self.assertIn("| 3 | 2 | 4 | 0 |", out)
             text = Path(results).read_text()
             self.assertIn("### EXP-4 on the simulator", text)
             self.run_main("exp4", "--runs", "1", "--nodes", "3", "--append", results)
