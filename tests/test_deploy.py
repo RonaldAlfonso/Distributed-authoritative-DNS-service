@@ -254,6 +254,26 @@ class ControlTest(Case):
         self.assertEqual(code, 1)
         self.assertIn("no answer", self.out.getvalue())
 
+    def test_status_shows_a_node_that_stopped_itself_with_its_reason_and_is_exit_status_1(self):
+        from p18.adapters.admin_client import Answer
+
+        class Fake:
+            def __init__(self, body):
+                self.body = body
+
+            def status(self):
+                return Answer(200, self.body), None
+
+        bodies = {"n1": {"role": "leader", "regime": "fresh", "term": 1, "leader": "n1", "last_applied": 3},
+                  "n2": {"role": None, "regime": "stale", "stopped": "OSError: [Errno 5] injected disk failure"},
+                  "n3": {"role": "follower", "regime": "fresh", "term": 1, "leader": "n1", "last_applied": 3}}
+        with mock.patch.object(deploy, "client", lambda directory, node, timeout=4.0: Fake(bodies[node["id"]])):
+            code, _, _ = self.command("status")
+        text = self.out.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("STOPPED, stale: OSError: [Errno 5] injected disk failure", text)
+        self.assertEqual(text.count("fresh"), 2)
+
     def test_logs_prints_what_docker_printed(self):
         docker = FakeDocker()
         docker.__class__ = type("Logs", (FakeDocker,), {"__call__": lambda self, argv: (self.calls.append(argv[1:]) or (0, "line one\n", "")) if argv[1] == "logs" else FakeDocker.__call__(self, argv)})

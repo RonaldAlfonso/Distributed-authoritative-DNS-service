@@ -219,7 +219,7 @@ def node_rows(docker: Docker, directory: str, state: dict) -> list:
             except DeployError as failure:
                 answer, error = None, str(failure)
             if answer is not None and answer.status == 200:
-                row.update({k: answer.body.get(k) for k in ("role", "regime", "term", "leader", "last_applied")})
+                row.update({k: answer.body.get(k) for k in ("role", "regime", "term", "leader", "last_applied", "stopped")})
             else:
                 row["error"] = error or "status %d" % answer.status
         rows.append(row)
@@ -233,9 +233,11 @@ def status(docker: Docker, directory: str, args, out) -> int:
     for row in rows:
         if "error" in row:
             print("%-6s %-10s %s" % (row["id"], row["docker"], row["error"]), file=out)
+        elif row.get("stopped"):  # the node stopped itself (DS-03 6.5) and the process is up: its data expire, and the reason is here
+            print("%-6s %-10s STOPPED, %s: %s" % (row["id"], row["docker"], row.get("regime") or "-", row["stopped"]), file=out)
         else:
             print("%-6s %-10s %-9s %-9s %-6s %-7s %s" % (row["id"], row["docker"], row.get("role") or "-", row.get("regime") or "-", row.get("term", "-"), row.get("leader") or "-", row.get("last_applied", "-")), file=out)
-    return 0 if all(r.get("regime") == "fresh" for r in rows) else 1
+    return 0 if all(r.get("regime") == "fresh" and not r.get("stopped") for r in rows) else 1
 
 
 def down(docker: Docker, directory: str, args, out) -> int:
