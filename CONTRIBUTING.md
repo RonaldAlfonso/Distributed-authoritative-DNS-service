@@ -67,6 +67,15 @@ Examples: `docs/SA-03-bind-survey`, `feat/dns-message-parser`, `fix/replication-
 - At least one teammate reviews before merging into `main`.
 - Prefer squash merge, so `main` keeps one conventional commit per change.
 
+## Checks
+
+Every pull request runs `.github/workflows/ci.yml`: the whole suite on Python 3.10, and the test that starts three real Docker containers. Both must pass before a merge. The same commands run on your machine:
+
+    PYTHONPATH=src python3 -m unittest discover -s tests
+    P18_DOCKER=1 PYTHONPATH=src python3 -m unittest tests.test_deploy.DockerDeploymentTest      # needs Docker
+
+The workflow uses no third-party action and installs nothing with `pip`, as the service itself does not (docs/operations.md). The scenarios of level 3 need Ray and are run by hand (`P18_LEVEL3=all`), not in CI.
+
 ## Issues
 
 - Titles keep the plan ID: `[SA-03] Survey: authoritative servers`.
