@@ -1,0 +1,9 @@
+.git
+.github
+docs
+tests
+runs
+**/__pycache__
+**/*.pyc
+*.md
+create_issues.py
