@@ -60,12 +60,7 @@ def conditions(level: int) -> dict:
         commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True, timeout=5).stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         commit = None
-    try:
-        import ray
-
-        ray_version = ray.__version__
-    except ImportError:
-        ray_version = None
+    ray_version = getattr(sys.modules.get("ray"), "__version__", None)  # the version of Ray if this run used it; the record never imports it
     return {"level": level, "commit": commit, "python": sys.version.split()[0], "ray": ray_version, "platform": platform.platform(),
             "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None, "when": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
 

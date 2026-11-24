@@ -17,29 +17,33 @@ The same seed gives the same run, byte for byte. A failing seed is kept as a fil
 
 ## Two levels
 
-The same file runs on the simulator (level 2, simulated time, exact) and on Ray (level 3, real actors and real time):
+The same file runs on the simulator (level 2, simulated time, exact) and on real nodes (level 3, real processes and real time):
 
 ```python
-from p18.adapters.scenario_ray import run_scenario_ray   # needs Ray: ~/.venvs/p18-ray/bin/python
-print(run_scenario_ray(scenario))
+from p18.adapters.scenario_process import run_scenario_process   # the processes of the service: the standard library only
+print(run_scenario_process(scenario))
 ```
 
-On Ray every node is an actor with its own files; faults are commands to the nodes; `kill` stops the actor and `restart` creates it
-again with the same files. Each DNS answer is asked of the node through the actor, which answers as the front end does and says in
-which regime it did. A run is not exact to the millisecond: timing checks allow one heartbeat plus the sampling period (200 ms with
+At level 3 every node is a process of `python -m p18.adapters.server`, the same program that runs in each container, with its own files and
+its own ports. They talk over TCP. Writes are signed requests to the administrative endpoint, as an administrator's would be. Faults are
+commands on the control channel (`adapters/control.py`), which a node has only when it is started for tests with `--faults`; `kill` is
+SIGKILL and `restart` starts a new process on the same files. Each DNS answer is asked of the node on its control channel, which answers as
+the front end does and says in which regime it did. The older harness on Ray actors runs the same files with `--backend ray` (it needs Ray, which
+is not part of the service). A run is not exact to the millisecond: timing checks allow one heartbeat plus the sampling period (200 ms with
 the defaults), a window in which something must hold shrinks by that at both ends, and a restart takes the time of starting a
 process. Write a file so that it holds at both levels: give windows room, and ask for `min` answers that fit the shrunk window.
-`tests/test_scenarios_ray.py` runs six scenarios by default; `P18_LEVEL3=all` runs all of them.
+`tests/test_scenarios_live.py` runs six scenarios on the processes by default; `P18_LEVEL3=all` runs all of them. `tests/test_scenarios_ray.py` does the same on Ray when Ray is installed.
 
 ## Running from the command line, and what a run leaves
 
 ```
 PYTHONPATH=src python3 -m p18.adapters.scenario_cli docs/testing/scenarios/sc-02-leader-crash.json
-PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m p18.adapters.scenario_cli --level 3 --repeat 5 docs/testing/scenarios/sc-0*.json
+PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --repeat 5 docs/testing/scenarios/sc-0*.json                      # real processes
+PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m p18.adapters.scenario_cli --level 3 --backend ray docs/testing/scenarios/sc-0*.json   # Ray, if installed
 ```
 
 `--repeat N` runs a scenario N times and it passes only if every run passes (5 of 5 for acceptance, test-plan section 9). On the
-simulator the runs use the seeds `seed` to `seed + N - 1`; on Ray they are the same scenario each time. The exit status is 0 if
+simulator the runs use the seeds `seed` to `seed + N - 1`; at level 3 they are the same scenario each time. The exit status is 0 if
 everything passed, 1 if a scenario failed (the report and the directory of the evidence are printed) and 2 if a file is unreadable.
 
 Every run writes a directory under `--runs` (default `runs/`, ignored by git):

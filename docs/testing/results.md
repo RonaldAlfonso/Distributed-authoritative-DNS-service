@@ -215,3 +215,76 @@ These runs came after the node learned to write snapshots and hints and to catch
 - **EXP-7.** One node answers 16 000 queries per second over UDP with p99 0.7 ms, all answered, no REFUSED and no malformed answer. At 24 000 per second the queue fills and the node sheds: 66% are answered, the rest are REFUSED, and the p99 of the ones answered is 140 ms. The generator and the node share the cores of one laptop, so the knee between 16 000 and 24 000 per second depends on both. **The first section of 24 000 and more counted the shed answers as malformed**: a REFUSED that sheds load has no question section by design (R3.12), and the generator took it for a bad answer. It was fixed (`rate_probe` counts it as REFUSED) and the three rates were run again, in the section after it. Both are kept.
 - **Acceptance on Ray.** Every scenario file that runs on Ray passed 5 of 5 runs (27 files; the two points of SC-07 that exist only in the simulator are not on Ray): SC-01 to 06, SC-07a, b, e to h, SC-08a and b, SC-09a to e, SC-10, SC-11a and b, SC-12a and b, SC-13a and b, and SC-03b.
 - **Differences from the plan.** EXP-3 on Ray has the sizes 100 and 1000 only, and three runs of each. EXP-7 runs 10 s at each rate and not 30 s, one run.
+
+### EXP-4 on the processes of the service, 2026-11-24
+
+| Nodes | Runs | Kills of the leader | No leader again | Time without a Fresh leader p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|
+| 3 | 6 | 30 | 0 | 1812 / 3312 / 3793 / 3793 | 2500 ms | NO |
+
+Question: How long is there no leader? Commit `48b6b21d0c`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.7, 1.4, 1.2.
+
+### EXP-1 on the processes of the service, 2026-11-24
+
+| Nodes | Load | Runs | Changes seen | Never visible | Per node p50 / p95 / p99 / max (ms) | Visible on every node p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|---|---|
+| 3 | idle | 3 | 1053 | 0 | 40 / 116 / 120 / 124 | 65 / 117 / 121 / 124 | 500 ms | yes |
+| 3 | burst | 3 | 180 | 0 | 7 / 20 / 84 / 84 | 11 / 47 / 84 / 84 | 2000 ms | yes |
+
+Question: How long from Accepted to visible? Commit `48b6b21d0c`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 2.2, 1.8, 1.4. Each run lasts 60 s.
+
+### EXP-3 on the processes of the service, 2026-11-24
+
+| Entries | Away | Reads | Runs | Never fresh | Restart to Fresh p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|---|
+| 100 | 2 s | the whole log | 3 | 0 | 441 / 443 / 443 / 443 | 4000 ms | yes |
+| 100 | 2 s | a snapshot and the log after it | 3 | 0 | 430 / 433 / 433 / 433 | 4000 ms | yes |
+| 100 | 10 s | the whole log | 3 | 0 | 362 / 437 / 437 / 437 | 4000 ms | yes |
+| 100 | 10 s | a snapshot and the log after it | 3 | 0 | 337 / 340 / 340 / 340 | 4000 ms | yes |
+| 1000 | 2 s | the whole log | 3 | 0 | 447 / 454 / 454 / 454 | 4000 ms | yes |
+| 1000 | 2 s | a snapshot and the log after it | 3 | 0 | 447 / 2297 / 2297 / 2297 | 4000 ms | yes |
+| 1000 | 10 s | the whole log | 3 | 0 | 375 / 465 / 465 / 465 | 4000 ms | yes |
+| 1000 | 10 s | a snapshot and the log after it | 3 | 0 | 362 / 364 / 364 / 364 | 4000 ms | yes |
+
+Question: How long does recovery take? Commit `48b6b21d0c`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.6, 1.7, 1.5.
+
+### EXP-6 on the processes of the service, 2026-11-24
+
+| In flight | Writes | Runs | Accepted in each run | Writes per second (median / best of the runs) | Latency of a write, p50 of the runs (median / max, ms) | Latency p99 of the runs (median / max, ms) |
+|---|---|---|---|---|---|---|
+| 1 | 1000 | 3 | 1000, 1000, 1000 | 54 / 57 | 19.2 / 19.4 | 28.3 / 28.6 |
+| 4 | 1000 | 3 | 1000, 1000, 1000 | 72 / 73 | 53.3 / 54.2 | 99.1 / 102.0 |
+| 16 | 1000 | 3 | 193, 33, 32 | 15 / 38 | 311.0 / 321.5 | 1025.9 / 1337.2 |
+
+Question: What does administration cost? Commit `48b6b21d0c`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 3.1, 2.1, 1.7.
+
+### EXP-7 on the processes of the service, 2026-11-24
+
+| Rate asked | Achieved | Answered | REFUSED | SERVFAIL | Malformed | p50 (ms) | p99 (ms) | Max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 500 /s | 500 /s | 100.0% | 0 | 0 | 0 | 0.47 | 0.89 | 4.34 |
+| 1000 /s | 1000 /s | 100.0% | 0 | 0 | 0 | 0.49 | 0.73 | 1.68 |
+| 2000 /s | 2000 /s | 100.0% | 0 | 0 | 0 | 0.29 | 0.70 | 6.85 |
+| 4000 /s | 4000 /s | 100.0% | 0 | 0 | 0 | 0.22 | 0.60 | 2.32 |
+| 8000 /s | 8000 /s | 100.0% | 0 | 0 | 0 | 0.23 | 0.81 | 4.88 |
+| 16000 /s | 15999 /s | 100.0% | 0 | 0 | 0 | 0.34 | 7.26 | 12.83 |
+
+Question: What does one node serve? Commit `48b6b21d0c`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 2.3, 2.1, 1.7.
+
+### EXP-4 on the processes of the service, 2026-11-24
+
+| Nodes | Runs | Kills of the leader | No leader again | Time without a Fresh leader p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|
+| 3 | 6 | 30 | 0 | 1290 / 1803 / 1848 / 1848 | 2500 ms | yes |
+
+Question: How long is there no leader? Commit `48b6b21d0c`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.3, 1.2, 1.0.
+
+## Notes on the runs of 2026-11-24
+
+These runs are the first on **the processes of the service** (`python -m p18.adapters.server`, one process per node, talking over TCP), with the scenario runner of level 3 and the standard library only. Before, level 3 was Ray actors. Commit `48b6b21d0c` plus the changes of this branch.
+
+- **EXP-4 found a bug, and the first run is kept because it shows it.** The first run of EXP-4 on the processes (the first of the two sections above) gives p99 3.8 s, over the 2.5 s of the plan, with one election per kill. The elections were not failing: the reply of the voter was lost. `TcpTransport` kept a connection to a peer that had been killed and started again by the scenario, wrote the next frame on it, and the frame was lost (the first write to a connection the peer closed is accepted by the kernel); an election reply is such a frame, and the candidate waited for its next election timeout, 1 to 2 s more. In 4 of 6 kills a second round was needed (counted with the `PreVote` frames of the nodes). The Ray harness could not show it, because Ray's transport does not hold a connection. The fix finds a closed connection before the write and sends the frame again on a new one, with a test that fails without it. **The second EXP-4 section, with the fix, gives p50 1.29 s, p99 1.85 s and a worst case of 1.85 s for 30 kills: it passes the 2.5 s.** The decision of 2026-11-22 (the timers stay) holds on the real transport.
+- **EXP-6 at sixteen requests in flight is not a throughput: the leader steps down.** One request at a time gives 54 writes per second (19 ms per write) and four in flight 72 per second (53 ms). With sixteen in flight, 193, 33 and 32 of 1000 writes were accepted. The reason is not the endpoint: after about 2500 records in the zone the leader's loop spends 31 ms (measured in `ReplicatedState`) recomputing the hash of the whole zone after each change, to send it with the next frame; with sixteen writers the loop falls behind, does not hear a majority in 300 ms (`stepdown_ms`) and steps down (`role` events: leader, follower, candidate with term 2, leader again 1.3 s later). The requests then get `no_leader` at once, and the generator does not retry, so most of the 1000 are refused. It happens with the same load on a zone of 300 records only after it has grown. It is a defect of the replication spine and not of the harness: the hash of a zone should be incremental (docs/design/data-persistence-security.md, the incremental hash of the digests), so that a change costs the size of the change. Open.
+- **EXP-1, EXP-3 and EXP-7** on the processes agree with Ray: a change is visible on every node with p99 121 ms when idle and 84 ms under a burst; recovery of a node is 0.34 to 0.47 s with one outlier of 2.3 s (1000 entries, a snapshot, 2 s away; one run in three); one node answers 16 000 queries per second with p99 7 ms and nothing malformed, no REFUSED.
+- **Acceptance on the processes.** Every scenario file that runs at level 3 (29 of the 31; the two points of SC-07 that exist only in the simulator are not at level 3) passed 5 of 5 runs, after SC-04 was changed to check that exactly one of the two writers gets the name (`exclusive`): which one wins is a race, and the first run on real processes lost it the other way.
+- **Differences from the plan.** EXP-1 runs 60 s, 3 nodes, 3 runs; EXP-3 has the sizes 100 and 1000 only; EXP-4 only 3 nodes; EXP-7 10 s at each rate, one run. Of the two EXP-4 sections on the processes, the first (2026-11-24, p99 3.8 s) was made before the fix of the transport and the last, just above these notes, after it. Neither is removed.
