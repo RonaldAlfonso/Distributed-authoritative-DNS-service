@@ -63,6 +63,7 @@ CHECKS = {
     "answers": ({"node", "from", "to"}, {"rcode", "aa", "ede", "regime", "min", "name", "qtype"}),
     "converged": ({"within_ms"}, {"after"}),
     "outcome": ({"id"}, {"status", "code", "duplicate", "between", "absent"}),
+    "exclusive": ({"ids", "winner", "loser"}, set()),  # of these requests exactly one gets the winner outcome and each of the others the loser outcome: which one wins is a race
     "term_unchanged": ({"node", "from", "to"}, set()),  # Pre-Vote: a node that cannot reach the others does not raise the term
     "replies": ({"from", "to", "only"}, {"min"}),  # every reply to a request in the window has one of these statuses
     "accepted_at_least": ({"count"}, set()),
@@ -225,6 +226,15 @@ def _check(obj, nodes: int, end: int, where: str):
         window = obj.get("between")
         if "between" in obj and not (isinstance(window, list) and len(window) == 2 and all(_int(x) for x in window) and window[0] <= window[1]):
             return "%s: between is two times, in order" % where
+    if kind == "exclusive":
+        if not (isinstance(obj["ids"], list) and len(obj["ids"]) >= 2 and all(isinstance(i, str) for i in obj["ids"]) and len(set(obj["ids"])) == len(obj["ids"])):
+            return "%s: ids is a list of two or more different request ids" % where
+        for role in ("winner", "loser"):
+            spec = obj[role]
+            if not (isinstance(spec, dict) and spec and set(spec) <= {"status", "code"}):
+                return "%s: %s is an object with status and code" % (where, role)
+            if "status" in spec and spec["status"] not in ("accepted", "rejected", "refused", "unknown"):
+                return "%s: %s status is accepted, rejected, refused or unknown" % (where, role)
     if kind == "outcome" and "absent" in obj:
         if obj["absent"] is not True:
             return "%s: absent is true" % where
