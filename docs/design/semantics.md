@@ -124,6 +124,8 @@ For each node and zone, the status view reports one of four states, a reason, an
 | **Unreachable** | The node is Expired | Same reasons as Stale, for a time longer than W |
 | **Divergent** | The content of the zone on the node differs from that of the group at the same version | Content mismatch |
 
+**As built** (`core/zonestate.py`). A node that is Starting reports Stale with the reason "restarted": it has nothing it can vouch for yet. The reason is chosen in this order by what the node knows: it is the leader and has no majority ("leader without a majority"); it knows no leader ("no leader known"); it knows a commit it has not applied ("catching up"); it has not been Fresh since it started ("restarted"); else ("leader unreachable"). The state began when the lease ended (Stale), W after that (Unreachable), when the current run of being Fresh began (Current), or when the hash check failed (Divergent). The lag of a Current zone is `commit_index − last_applied` and the time the proof lasts is `lease_left_ms`.
+
 **Divergent.** The leader sends, with its messages, the zone version and a hash of the zone content at a committed index. A node that computes a different hash for the same version marks the zone divergent. This is a safety net: the replication is designed so it does not happen, and the check finds bugs and damaged disks [D3 E1: incremental hash; D4 E5: root hash as a fingerprint]. A divergent zone is answered as expired (section 6). The node asks for a snapshot, installs it as a whole, and returns to Current if the hashes then agree.
 
 A log with entries the leader does not have is **not** divergent. That is the normal result of a leader change. Uncommitted entries are removed and never applied [D4 E1].

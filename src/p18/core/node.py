@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 
 from p18.ports.sink import NullSink
 
-from . import msg, ops, raft
+from . import msg, ops, raft, zonestate
 from .names import Name
 from .state import NOOP_COMMAND, OP, ReplicatedState, command_from_bytes, command_to_bytes, encode_entry, make_operation_command
 from .store import Hint, Snapshot, decode_snapshot
@@ -198,6 +198,10 @@ class NodeCore:
         self._signature = None
         self._seen_role = (raft.FOLLOWER, None, 0)
         self._was_fresh = False
+        self._started_at = 0.0  # for the state of a zone (zonestate): when the node started, when the current run of being fresh began,
+        self._fresh_since: float | None = None  # when each divergence was found, and the wall clock minus the monotonic one
+        self._divergent_since: dict = {}
+        self._wall_offset: float | None = None
 
     # --- the interface -----------------------------------------------------------------------
 
@@ -205,6 +209,9 @@ class NodeCore:
         """The first view. With nothing loaded it is Starting: the node answers SERVFAIL until it has been fresh once. With state loaded from a
         snapshot and the hint it is Stale if the node was fresh within the stale window and Expired if longer ago or never known (DS-02 5.1)."""
         self._out = []
+        self._started_at = now_ms
+        if wall_ms:
+            self._wall_offset = wall_ms - now_ms
         if not self._starting:
             window = self.raft.cfg.stale_window_ms
             known = self._restored_last_current_ms
@@ -225,6 +232,8 @@ class NodeCore:
             self._refresh(getattr(event, "now_ms", 0), force=True)
         try:
             if isinstance(event, Tick):
+                if event.wall_ms:
+                    self._wall_offset = event.wall_ms - event.now_ms
                 self._on_tick(event.now_ms)
             elif isinstance(event, Frame):
                 self._on_frame(event.now_ms, event.data)
@@ -274,7 +283,7 @@ class NodeCore:
             self.raft.lease_until = lease_before  # a repeated or late heartbeat is no sign of life
             self._count("heartbeat_not_newer")
         if isinstance(message, msg.AppendEntries) and message.term == self.raft.term and self.raft.leader_id == envelope.sender:
-            self._check_digests(message.digests)
+            self._check_digests(message.digests, now)
         self._send_all(sends, now)
 
     def _on_admin(self, request: AdminRequest) -> None:
@@ -338,9 +347,17 @@ class NodeCore:
                 "fresh_until": view.fresh_until,
                 "divergent": sorted(z.to_text() for z in self.divergent),
                 "zones": self.state.digests(),
+                "zone_states": {text: z.as_dict() for text, z in self._zone_states(now, view).items()},
                 "counters": {_counter_name(k): v for k, v in self.counters.items()},
             }
         self._out.append(ReadReply(request.req_id, data))
+
+    def _zone_states(self, now: float, view: View) -> dict:
+        """The state of each zone (R7.1): see ``zonestate``. A node with no zones reports none."""
+        r = self.raft
+        facts = zonestate.Facts(regime(view, now), now, r.role, r.leader_id is not None, r.commit_index, r.last_applied, view.fresh_until,
+                                view.last_current, view.stale_window_ms, self._started_at, self._fresh_since, self._wall_offset)
+        return zonestate.describe(facts, [(text, version) for text, version, _ in self.state.digests()], self._divergent_since)
 
     # --- the state machine -------------------------------------------------------------------
 
@@ -370,7 +387,7 @@ class NodeCore:
             if command.kind == OP and command.op is not None:
                 yield command.op_id, command.principal, ops.digest(command.op)
 
-    def _check_digests(self, digests) -> None:
+    def _check_digests(self, digests, now: float = 0.0) -> None:
         """Compare the leader's zone hashes with ours, for the zones where we hold the same version."""
         mine = {text: (version, digest) for text, version, digest in self.state.digests()}
         by_text = {zone.to_text(): zone for zone in self.state.zones()}
@@ -381,10 +398,12 @@ class NodeCore:
             apex = by_text[text]
             if have[1] != theirs and apex not in self.divergent:
                 self.divergent.add(apex)
+                self._divergent_since[text] = now
                 self._count("divergence_detected")
                 self.sink.log({"event": "divergence", "node": self.cfg.node_id, "zone": text, "version": version})
             elif have[1] == theirs and apex in self.divergent:
                 self.divergent.discard(apex)
+                self._divergent_since.pop(text, None)
                 self.sink.log({"event": "divergence_cleared", "node": self.cfg.node_id, "zone": text, "version": version})
 
     # --- frames ------------------------------------------------------------------------------
@@ -492,10 +511,15 @@ class NodeCore:
                 self._count("term_changed")
             self._seen_role = seen
         self.divergent &= set(self.state.zones())  # a zone that was deleted is no longer divergent
+        if self._divergent_since:
+            still = {z.to_text() for z in self.divergent}
+            self._divergent_since = {t: since for t, since in self._divergent_since.items() if t in still}
         fresh_until = self._fresh_until(now)
         fresh = now < fresh_until
         if fresh:
             self._starting = False
+            if not self._was_fresh:
+                self._fresh_since = now
         previous = self._view
         signature = (self.state.generation, frozenset(self.divergent), self._starting, fresh_until, fresh)
         due = previous is not None and fresh and now - previous.last_current >= self.cfg.view_refresh_ms
