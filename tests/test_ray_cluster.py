@@ -245,6 +245,19 @@ class AdminApiTest(RayCase):
         self.assertEqual((status, state["status"]), (200, "accepted"))
 
 
+    def test_the_metrics_of_each_node_come_over_http_with_the_lag_of_the_followers_on_the_leader(self):
+        c = self.cluster
+        for node_id in c.ids:
+            status, m = http(c.admin_port(node_id), "GET", "/v1/metrics")
+            self.assertEqual(status, 200, node_id)
+            self.assertEqual((m["schema"], m["node"], m["regime"]), (1, node_id, "fresh"))
+            self.assertEqual(m["role"] == "leader", node_id == self.leader)
+            self.assertIsNotNone(m["recovery_ms"])
+            self.assertEqual(sorted(m["replication"]) if m["role"] == "leader" else m["replication"],
+                             sorted(i for i in c.ids if i != node_id) if m["role"] == "leader" else {})
+            self.assertIn("queues", m["runtime"])
+
+
 class SignedAdminApiTest(RayCase):
     """The administrative endpoint with a key file made by the tool, on a real Ray group: signed requests only."""
 

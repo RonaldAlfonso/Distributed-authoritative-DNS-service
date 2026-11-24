@@ -161,7 +161,7 @@ class DnsFrontend:
         return self._queue.qsize()
 
     def stats(self) -> dict:
-        """Counters since start. ``rcodes`` counts answers by the low four bits of RCODE."""
+        """Counters since start. ``rcodes`` counts answers by the low four bits of RCODE; ``aa_answers`` the answers that had the AA flag."""
         with self._lock:
             counts = dict(self._counts)
         rcodes = {key[1]: value for key, value in counts.items() if isinstance(key, tuple)}
@@ -191,6 +191,8 @@ class DnsFrontend:
             return None
         if reply is not None:
             self._count(("rcode", reply[3] & 0xF))
+            if len(reply) > 2 and reply[2] & 0x04:
+                self._count("aa_answers")  # the share answered with authority (R10.1) is this over the sum of ``rcodes``
         return reply
 
     # --- UDP -----------------------------------------------------------------------------------

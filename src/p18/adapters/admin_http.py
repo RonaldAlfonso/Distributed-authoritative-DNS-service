@@ -9,6 +9,7 @@ HTTP/1.1 with JSON bodies, on its own port, so that DNS keeps answering when adm
 | ``GET /v1/zones``         | The zones, with version and hash, and the regime of the node | read on some zone       |
 | ``GET /v1/zones/{zone}``  | The content and version of one zone                          | read on that zone       |
 | ``GET /v1/status``        | Role, regime, applied index, zones, divergent zones, counters | read on some zone       |
+| ``GET /v1/metrics``       | The metrics of the node (``p18.adapters.observability``)     | read on some zone       |
 
 **Signed requests** (DS-03 8.2 to 8.4). Given the identities of ``admin-keys.json`` (``keys``), the server takes only
 signed requests, and may listen on any address. Each request goes through, in order: the size of the body (413, before
@@ -40,6 +41,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from p18.core import admin, auth
 from p18.core.names import parse_name
 from p18.core.state import valid_op_id
+
+from . import observability
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
@@ -217,6 +220,12 @@ class AdminHttp:
                 return denied
             status = self._runtime.read("status")
             return (200, status) if status is not None else (503, {"error": "the node did not answer"})
+        if parts == ["v1", "metrics"]:
+            denied = self._forbidden(caller, auth.READ)
+            if denied:
+                return denied
+            metrics = observability.collect(self._runtime, int(self._wall_s() * 1000))
+            return (200, metrics) if metrics is not None else (503, {"error": "the node did not answer"})
         if parts == ["v1", "zones"]:
             denied = self._forbidden(caller, auth.READ)
             if denied:
