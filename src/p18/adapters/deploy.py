@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import hashlib
 import ipaddress
 import json
 import os
@@ -110,7 +111,7 @@ def make_state(name: str, image: str, count: int, listen: str, dns_port: int, ad
 
 
 def assign_addresses(state: dict, subnet: str) -> None:
-    """Give each node a fixed address of ``subnet`` (the network Docker made): the nodes are reached by address, never by name, so nothing
+    """Give each node a fixed address of ``subnet`` (the network of the group): the nodes are reached by address, never by name, so nothing
     but our own configuration says where a peer is. Raises ``DeployError`` for a network with no room."""
     try:
         network = ipaddress.ip_network(subnet, strict=False)
@@ -124,7 +125,7 @@ def assign_addresses(state: dict, subnet: str) -> None:
 
 
 def network_subnet(docker: "Docker", network: str) -> str:
-    """The IPv4 range of a Docker network, as Docker allocated it (or as ``--subnet`` asked)."""
+    """The IPv4 range of a Docker network, read back from Docker."""
     text = docker.must("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", network)
     for word in text.split():
         try:
@@ -133,6 +134,63 @@ def network_subnet(docker: "Docker", network: str) -> str:
         except ValueError:
             continue
     raise DeployError("the network %s has no IPv4 subnet" % network)
+
+
+CANDIDATE_SUBNETS = 24
+_BLOCKS = (("172.16.0.0/12", 4096), ("192.168.0.0/16", 256))  # the private ranges tried, and how many /24 each holds
+
+
+def candidate_subnets(name: str, used=()) -> list:
+    """The /24 ranges tried, in order, for the network of a group that was not given one: those of 172.16.0.0/12 and then of 192.168.0.0/16 that do not overlap
+    any range in ``used`` (the ranges of the networks Docker already has), starting from a place that depends on the name of the group, so two groups
+    on one machine do not start at the same one. At most ``CANDIDATE_SUBNETS`` are returned."""
+    start = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:4], "big")
+    taken = [ipaddress.ip_network(u, strict=False) for u in used]
+    out = []
+    for block, count in _BLOCKS:
+        base = ipaddress.ip_network(block)
+        for i in range(count):
+            candidate = ipaddress.ip_network((int(base.network_address) + 256 * ((start + 37 * i) % count), 24))
+            if not any(candidate.overlaps(t) for t in taken) and str(candidate) not in out:
+                out.append(str(candidate))
+            if len(out) == CANDIDATE_SUBNETS:
+                return out
+    return out
+
+
+def used_subnets(docker: "Docker") -> list:
+    """The IPv4 ranges of the networks Docker has now (best effort: an answer that cannot be read is no ranges, and creating the network says if one collides)."""
+    status, ids, _ = docker.call("network", "ls", "-q")
+    names = ids.split() if status == 0 else []
+    if not names:
+        return []
+    status, text, _ = docker.call("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", *names)
+    found = []
+    for word in (text.split() if status == 0 else []):
+        try:
+            if ipaddress.ip_network(word, strict=False).version == 4:
+                found.append(word)
+        except ValueError:
+            continue
+    return found
+
+
+def create_network(docker: "Docker", name: str, subnet: str | None, group: str) -> None:
+    """Make the network of the group with a range of our own: Docker takes ``--ip`` only on a network with a user-configured subnet. With ``subnet`` that
+    range, or an error; without it the first of ``candidate_subnets`` that Docker accepts (a range that collides with something Docker does not list, such
+    as a route of the machine, is refused, and the next is tried)."""
+    if subnet:
+        docker.must("network", "create", "--subnet", subnet, name)
+        return
+    last = ""
+    for candidate in candidate_subnets(group, used_subnets(docker)):
+        status, _, err = docker.call("network", "create", "--subnet", candidate, name)
+        if status == 0:
+            return
+        last = err.strip()
+        if "overlap" not in last.lower() and "pool" not in last.lower():
+            break  # not a collision of ranges: another try would fail the same way
+    raise DeployError("docker network create failed for every range tried (%s); pass --subnet with a free IPv4 range" % (last or "no free range"))
 
 
 def run_command(state: dict, node: dict, directory: str, uid: int, gid: int) -> list:
@@ -222,7 +280,7 @@ def up(docker: Docker, directory: str, args, out) -> int:
         print("building %s ..." % state["image"], file=out, flush=True)
         docker.must("build", "-t", state["image"], "-f", str(repo_root() / "Dockerfile"), str(repo_root()))
     if docker.call("network", "inspect", state["network"])[0] != 0:
-        docker.must("network", "create", *(["--subnet", args.subnet] if args.subnet else []), state["network"])
+        create_network(docker, state["network"], args.subnet, state["name"])
     started = []
     try:
         assign_addresses(state, network_subnet(docker, state["network"]))
@@ -390,7 +448,7 @@ def parser() -> argparse.ArgumentParser:
     u.add_argument("--listen", default="127.0.0.1", help="the host address the ports are published on (default %(default)s)")
     u.add_argument("--dns-port", type=int, default=5301, help="the host port of the first node's DNS, and the next ones after it (default %(default)s)")
     u.add_argument("--admin-port", type=int, default=8801, help="the host port of the first node's administration (default %(default)s)")
-    u.add_argument("--subnet", help="the IPv4 range of the network of the group, for example 172.30.0.0/24 (default: the one Docker allocates)")
+    u.add_argument("--subnet", help="the IPv4 range of the network of the group, for example 172.30.0.0/24 (default: a free /24 of 172.16.0.0/12, found by trying)")
     commands.add_parser("status", help="the state of each node; exit status 1 unless every node is fresh")
     d = commands.add_parser("down", help="remove the containers and the network")
     d.add_argument("--purge", action="store_true", help="also delete the data and the keys")

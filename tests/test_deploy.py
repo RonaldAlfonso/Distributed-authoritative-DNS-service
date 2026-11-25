@@ -27,8 +27,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 class FakeDocker:
     """Records every ``docker`` command line and answers as a Docker would, from a few switches."""
 
-    def __init__(self, image=False, network=False, fail_on=None, states=None, subnet="172.18.0.0/16 "):
-        self.calls, self.image, self.network, self.fail_on, self.states, self.subnet = [], image, network, fail_on, states or {}, subnet
+    def __init__(self, image=False, network=False, fail_on=None, states=None, subnet=None, overlaps=(), used=()):
+        self.calls, self.image, self.network, self.fail_on, self.states = [], image, network, fail_on, states or {}
+        self.subnet, self.overlaps, self.created = subnet, set(overlaps), None  # ``overlaps``: ranges Docker refuses at create
+        self.used = list(used)  # the ranges of the networks Docker already has, as ``network ls`` and ``network inspect`` show them
 
     def __call__(self, argv):
         self.calls.append(argv[1:])
@@ -37,9 +39,20 @@ class FakeDocker:
             return 1, "", "boom"
         if verb == ["image", "inspect"]:
             return (0 if self.image else 1), "", ""
+        if verb == ["network", "ls"]:
+            return 0, "".join("net%d\n" % i for i in range(len(self.used))), ""
+        if verb == ["network", "inspect"] and "-f" in argv and argv[-1].startswith("net"):
+            return 0, "".join(u + " \n" for u in self.used), ""
+        if verb == ["network", "create"]:
+            if "--subnet" in argv:
+                wanted = argv[argv.index("--subnet") + 1]
+                if wanted in self.overlaps:
+                    return 1, "", "Error response from daemon: invalid pool request: Pool overlaps with other one on this address space"
+                self.created = wanted
+            return 0, "", ""
         if verb == ["network", "inspect"]:
-            if "-f" in argv:  # the subnet of the network, as Docker allocated it
-                return 0, self.subnet, ""
+            if "-f" in argv:  # the subnet of the network
+                return 0, (self.subnet if self.subnet is not None else (self.created or "172.18.0.0/16") + " "), ""
             return (0 if self.network else 1), "", ""
         if argv[1] == "inspect":
             name = argv[-1]
@@ -124,6 +137,56 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(any(p.endswith(":7000") or "7000" in p.split(":")[1:2] for p in published))
 
 
+class CandidateRangesTest(unittest.TestCase):
+    def test_the_candidates_are_distinct_24s_of_172_16_0_0_12_and_depend_on_the_name_of_the_group(self):
+        a, b = deploy.candidate_subnets("alpha"), deploy.candidate_subnets("beta")
+        self.assertEqual(len(a), deploy.CANDIDATE_SUBNETS)
+        self.assertEqual(len(set(a)), len(a))
+        self.assertNotEqual(a[0], b[0])
+        import ipaddress
+
+        block = ipaddress.ip_network("172.16.0.0/12")
+        for subnet in a + b:
+            network = ipaddress.ip_network(subnet)
+            self.assertEqual(network.prefixlen, 24)
+            self.assertTrue(network.subnet_of(block), subnet)
+        self.assertEqual(deploy.candidate_subnets("alpha"), a, "the same name gives the same candidates")
+
+
+class UsedRangesTest(unittest.TestCase):
+    def test_the_ranges_docker_already_uses_are_read_and_ipv6_and_junk_are_left_out(self):
+        docker = Docker(FakeDocker(used=["172.17.0.0/16", "fd00::/64", "172.20.0.0/16"]))
+        self.assertEqual(deploy.used_subnets(docker), ["172.17.0.0/16", "172.20.0.0/16"])
+
+    def test_no_networks_or_an_answer_that_cannot_be_read_is_no_ranges(self):
+        self.assertEqual(deploy.used_subnets(Docker(FakeDocker())), [])
+        self.assertEqual(deploy.used_subnets(Docker(FakeDocker(used=["172.17.0.0/16"], fail_on=("network", lambda argv: argv[2] == "ls")))), [])
+
+    def test_a_candidate_never_overlaps_a_range_in_use(self):
+        import ipaddress
+
+        used = ["172.17.0.0/16", "172.18.0.0/16", "172.19.0.0/16", "172.20.0.0/14", "172.24.0.0/13"]
+        taken = [ipaddress.ip_network(u) for u in used]
+        for name in ("p18", "alpha", "beta"):
+            for candidate in deploy.candidate_subnets(name, used):
+                self.assertFalse(any(ipaddress.ip_network(candidate).overlaps(t) for t in taken), (name, candidate))
+
+    def test_when_the_whole_172_16_block_is_in_use_the_candidates_come_from_192_168(self):
+        candidates = deploy.candidate_subnets("p18", ["172.16.0.0/12"])
+        self.assertTrue(candidates and all(c.startswith("192.168.") for c in candidates))
+        self.assertEqual(deploy.candidate_subnets("p18", ["172.16.0.0/12", "192.168.0.0/16"]), [])
+
+    def test_up_chooses_a_range_that_docker_does_not_already_use(self):
+        first = deploy.candidate_subnets("p18")[0]
+        used = [first.rsplit(".", 1)[0] + ".0/24"]
+        docker = FakeDocker(used=used)
+        tmp = tempfile.mkdtemp(prefix="p18-deploy-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        deploy.up(Docker(docker), tmp, args(), io.StringIO())
+        created = next(c[3] for c in docker.calls if c[:2] == ["network", "create"])
+        self.assertNotEqual(created, first)
+
+
 class AddressesTest(unittest.TestCase):
     def state(self, count=3):
         return deploy.make_state("p18", "img", count, "127.0.0.1", 5301, 8801)
@@ -166,7 +229,7 @@ class UpTest(Case):
     def test_up_makes_the_keys_the_data_directories_and_the_state_and_starts_one_container_per_node(self):
         docker = FakeDocker()
         self.assertEqual(self.up(docker), 0)
-        self.assertEqual(docker.verbs(), ["info", "build", "network inspect", "network create", "network inspect", "run", "run", "run"])
+        self.assertEqual(docker.verbs(), ["info", "build", "network inspect", "network ls", "network create", "network inspect", "run", "run", "run"])
         for name in ("cluster.key", "admin-keys.json", "root.json"):
             mode = stat.S_IMODE(os.stat(os.path.join(self.dir, "keys", name)).st_mode)
             self.assertEqual(mode, 0o600, name)
@@ -189,16 +252,48 @@ class UpTest(Case):
         self.assertEqual((state["subnet"], [n["ip"] for n in state["nodes"]]), ("10.77.0.0/24", ["10.77.0.10", "10.77.0.11", "10.77.0.12"]))
         self.assertFalse(any("restart" in part or "health" in part for call in docker.calls for part in call if part.startswith("--")), "no restart policy and no health check")
 
-    def test_a_subnet_asked_for_goes_to_the_network_create_and_no_other_command(self):
+    def test_the_network_is_always_made_with_a_range_of_our_own_because_docker_takes_ip_only_on_such_a_network(self):
         docker = FakeDocker()
         self.up(docker, subnet="172.30.0.0/24")
-        create = next(c for c in docker.calls if c[:2] == ["network", "create"])
-        self.assertEqual(create, ["network", "create", "--subnet", "172.30.0.0/24", "p18-net"])
+        creates = [c for c in docker.calls if c[:2] == ["network", "create"]]
+        self.assertEqual(creates, [["network", "create", "--subnet", "172.30.0.0/24", "p18-net"]])
+        self.assertEqual(deploy.load_state(self.dir)["nodes"][0]["ip"], "172.30.0.10")
         shutil.rmtree(self.dir)
         os.makedirs(self.dir)
         docker = FakeDocker()
         self.up(docker)
-        self.assertEqual(next(c for c in docker.calls if c[:2] == ["network", "create"]), ["network", "create", "p18-net"])
+        create = next(c for c in docker.calls if c[:2] == ["network", "create"])
+        self.assertEqual((create[:3], create[4]), (["network", "create", "--subnet"], "p18-net"))
+        self.assertIn(create[3], deploy.candidate_subnets("p18"), "a range of our own even when none was asked for")
+        self.assertEqual(deploy.load_state(self.dir)["subnet"], create[3])
+
+    def test_a_range_that_overlaps_another_network_is_skipped_for_the_next_one(self):
+        first, second = deploy.candidate_subnets("p18")[:2]
+        docker = FakeDocker(overlaps={first})
+        self.up(docker)
+        creates = [c[3] for c in docker.calls if c[:2] == ["network", "create"]]
+        self.assertEqual(creates, [first, second])
+        self.assertEqual(deploy.load_state(self.dir)["subnet"], second)
+
+    def test_when_every_range_overlaps_up_stops_and_says_to_pass_a_subnet(self):
+        docker = FakeDocker(overlaps=set(deploy.candidate_subnets("p18")))
+        with self.assertRaises(DeployError) as caught:
+            self.up(docker)
+        self.assertIn("pass --subnet", str(caught.exception))
+        self.assertEqual(len([c for c in docker.calls if c[:2] == ["network", "create"]]), deploy.CANDIDATE_SUBNETS)
+        self.assertEqual([c for c in docker.calls if c[0] == "run"], [])
+
+    def test_an_error_that_is_not_a_collision_of_ranges_is_not_tried_again_with_another_range(self):
+        docker = FakeDocker(fail_on=("network", lambda argv: argv[2] == "create"))
+        with self.assertRaises(DeployError):
+            self.up(docker)
+        self.assertEqual(len([c for c in docker.calls if c[:2] == ["network", "create"]]), 1)
+
+    def test_a_range_asked_for_that_docker_refuses_is_an_error_and_not_replaced_by_another(self):
+        docker = FakeDocker(overlaps={"172.30.0.0/24"})
+        with self.assertRaises(DeployError):
+            self.up(docker, subnet="172.30.0.0/24")
+        self.assertEqual(len([c for c in docker.calls if c[:2] == ["network", "create"]]), 1)
 
     def test_the_image_is_built_every_time_so_that_it_is_never_older_than_the_source_unless_no_build_is_asked(self):
         docker = FakeDocker(image=True, network=True)
