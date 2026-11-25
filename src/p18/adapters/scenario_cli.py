@@ -27,10 +27,13 @@ from p18.adapters import chaos
 from p18.core.scenario import parse_scenario
 
 
-def run_many(scenario, level: int, repeat: int, runs_root: str, stem: str) -> list:
-    """Run a scenario ``repeat`` times. Returns ``[(passed, run_dir, report), ...]``."""
-    if level == 3:
+def run_many(scenario, level: int, repeat: int, runs_root: str, stem: str, backend: str = "process") -> list:
+    """Run a scenario ``repeat`` times. Returns ``[(passed, run_dir, report), ...]``. At level 3 ``backend`` is ``process`` (the processes of the
+    service, standard library only) or ``ray`` (the older harness)."""
+    if level == 3 and backend == "ray":
         from .scenario_ray import run_scenario_ray as runner
+    elif level == 3:
+        from .scenario_process import run_scenario_process as runner
     else:
         from .scenario_sim import run_scenario as runner
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -52,6 +55,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("files", nargs="*", help="scenario files")
     parser.add_argument("--level", type=int, choices=(2, 3), default=2)
+    parser.add_argument("--backend", choices=("process", "ray"), default="process", help="what level 3 runs on: the processes of the service (default) or Ray actors")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--runs", default="runs")
     parser.add_argument("--chaos", metavar="A-B", help="run the random scenarios of these seeds")
@@ -92,7 +96,7 @@ def main(argv=None) -> int:
         if args.level not in scenario.levels:
             print("SKIP %s: it runs only at level %s" % (scenario.name, ", ".join(str(l) for l in scenario.levels)), flush=True)
             continue
-        results = run_many(scenario, args.level, args.repeat, args.runs, stem)
+        results = run_many(scenario, args.level, args.repeat, args.runs, stem, args.backend)
         passed = sum(1 for ok, _, _ in results if ok)
         print("%s %s: %d of %d runs passed" % ("PASS" if passed == len(results) else "FAIL", scenario.name, passed, len(results)), flush=True)
         if obj is not None and not args.keep_passing:

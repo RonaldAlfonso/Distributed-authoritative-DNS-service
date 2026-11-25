@@ -20,8 +20,8 @@ This plan decides how the system will be shown to meet what it claims. It lists 
 ## 2. Principles
 
 1. **Black box first** (ADR 0002, rule P10). A test talks to a node only through DNS (`dig` and byte-level golden vectors), the administrative interface and the status view. It does not call functions of the core. The same test must run against the Python version and the Go version.
-2. **One scenario, three levels** [AR 7]. The same scenario file runs on the simulator (level 2) and on the local Ray cluster (level 3). Level 1 holds the pure tests.
-3. **Every failure has a seed or a script.** A run is described by a scenario file and a seed. The simulator gives the same result every time. On Ray, the script and the log of every injected fault are saved, and a failure is repeated by running the file again.
+2. **One scenario, three levels** [AR 7]. The same scenario file runs on the simulator (level 2) and on real nodes (level 3): the processes of the service, `python -m p18.adapters.server`, on this machine, with the standard library only. Ray actors are an older level-3 harness (`--backend ray`) and are not part of the service. Level 1 holds the pure tests.
+3. **Every failure has a seed or a script.** A run is described by a scenario file and a seed. The simulator gives the same result every time. At level 3, the script and the log of every injected fault are saved, and a failure is repeated by running the file again.
 4. **Safety is checked on every run.** The invariants of section 6 are evaluated over the recorded history of each run, not only at the end.
 5. **Measure and report, do not promise.** The catalog gives no performance target. Experiments report percentiles and the conditions, and the thresholds of section 8 are acceptance limits for our own design.
 
@@ -233,7 +233,7 @@ Each experiment writes a `result.json` and a short section in `docs/testing/resu
 
 | Item | Rule |
 |------|------|
-| Tools | Python 3.10 standard library, `dig` 9.18 (BIND tools), Ray for level 3, Docker only for section 4.3 |
+| Tools | Python 3.10 standard library, `dig` 9.18 (BIND tools), Docker for the deployment test and section 4.3. Ray only for the older level-3 harness |
 | Ray | The temporary directory must be short (`RAY_TMPDIR=/tmp/rt`) [measured: prototype results] |
 | Run directory | `runs/<id>/` holds `scenario.json`, `faults.jsonl`, `events-<node>.jsonl`, `history.jsonl`, `metrics.json`, `verdict.json`. It is ignored by git. The verdict file lists each invariant and each `expect` with pass or fail and the evidence |
 | Always on | Levels 1 and 2 run with the normal test command. The simulator sweep uses `P18_SEEDS` as in the spike |

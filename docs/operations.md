@@ -86,7 +86,7 @@ More identities, with fewer rights, are made with `python -m p18.adapters.admin_
     python3 -m p18.adapters.deploy logs n2            # the last 100 lines
     $C status                                         # role, regime, term, indexes, the state of each zone
 
-`GET /v1/status` says the regime of the node: **fresh** (it proves its data is current), **stale** (it cannot prove it, for less than 30 s: it still answers, with AA), **expired** (SERVFAIL with the extended error 24) or **starting** (recovering). A node that cannot trust its disk stops and says why (exit status 1; `docker logs` has the reason). It is never restarted by itself on that: pass `--restart on-failure:5` to `up` only if you want Docker to retry a crash.
+`GET /v1/status` says the regime of the node: **fresh** (it proves its data is current), **stale** (it cannot prove it, for less than 30 s: it still answers, with AA), **expired** (SERVFAIL with the extended error 24) or **starting** (recovering). A node whose files cannot be trusted at start does not start: exit status 1 and the reason in `docker logs`. Docker never restarts it on that unless you pass `--restart on-failure:5` to `up`. A node whose disk fails while it runs stops itself but **the process stays up**: `deploy status` shows `STOPPED` with the reason, it answers DNS from the last data it proved current until the window ends and then SERVFAIL with the extended error 24, and it exits with status 1 when it is stopped (DS-03 6.5).
 
 ## 5. Break it
 
@@ -114,9 +114,20 @@ All of these are Docker commands; the group has to survive each of them, which i
 - **Static membership.** The group is fixed when it is made (ADR 0001); adding a node is not supported.
 - **No encryption.** Frames between nodes are authenticated, not encrypted, and the administrative HTTP is signed, not encrypted (DS-03 8 lists what that does and does not protect).
 
-## 8. Check that it works
+## 8. Failure tests on the same processes
+
+The scenarios of the [test plan](testing/test-plan.md) run on real nodes: each node is `python -m p18.adapters.server`, the program of the container, started by the harness on this machine.
+
+    PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --repeat 5 docs/testing/scenarios/sc-0*.json
+
+A run starts a group, drives it with the load and the faults of the scenario file (kill, restart, partition, pause, loss, delay, clock drift, a power cut at a named point of a write, a damaged, failing or slow disk, a flood), records what an outside observer could see, and judges it with the same code as the simulator. What the run leaves is described in `docs/testing/scenarios/README.md`.
+
+What goes through the real interfaces: writes are signed requests to the administrative endpoint, DNS is asked on the real port, and the nodes talk over TCP. What does not: a fault is a command on a **control channel** (`adapters/control.py`) that a node opens only when started with `--faults --control HOST:PORT --control-token-file FILE`. That channel is for tests. `deploy up` never starts a node with it, a request needs the token of the file (mode 0600), and a test checks that the command line of a deployed node has none of those flags.
+
+## 9. Check that it works
 
     PYTHONPATH=src python3 -m unittest tests.test_tcptransport tests.test_server tests.test_deploy     # no Docker needed
+    PYTHONPATH=src python3 -m unittest tests.test_control tests.test_livecluster tests.test_scenarios_live   # failure tests on real processes
     P18_DOCKER=1 PYTHONPATH=src python3 -m unittest tests.test_deploy.DockerDeploymentTest              # three real containers
 
 The first line starts real processes on the loopback address: three nodes elect a leader, take a change and answer `dig`; one is killed with SIGKILL and comes back with its data; a node away while the others compact their logs catches up by snapshot over TCP. The second starts three containers, runs the demo, kills and starts a node, and removes everything.

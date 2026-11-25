@@ -286,7 +286,8 @@ class ControlTest(Case):
 class NoThirdPartyTest(unittest.TestCase):
     """The service uses the Python standard library and nothing else: no pip, no Compose, no library of anyone else."""
 
-    ENTRY = ("p18.adapters.server", "p18.adapters.deploy", "p18.adapters.admin_keys", "p18.adapters.admin_client", "p18.adapters.observability")
+    ENTRY = ("p18.adapters.server", "p18.adapters.deploy", "p18.adapters.admin_keys", "p18.adapters.admin_client", "p18.adapters.observability",
+             "p18.adapters.control", "p18.adapters.livecluster", "p18.adapters.scenario_process")
 
     def module_file(self, name):
         parts = name.split(".")
@@ -336,10 +337,12 @@ class NoThirdPartyTest(unittest.TestCase):
                     outside.setdefault(root, []).append(name)
         self.assertEqual(outside, {})
 
-    def test_the_service_does_not_load_ray(self):
+    def test_the_service_and_the_failure_tests_on_its_processes_do_not_load_ray(self):
         modules = self.closure()
+        self.assertIn("p18.adapters.scenario_live", modules, "the runner of the scenarios is in what is checked")
         self.assertNotIn("p18.adapters.ray_node", modules)
         self.assertNotIn("p18.adapters.cluster", modules)
+        self.assertNotIn("p18.adapters.scenario_ray", modules)
 
     def test_the_package_declares_no_dependency_for_the_service(self):
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
