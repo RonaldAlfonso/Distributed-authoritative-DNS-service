@@ -2,6 +2,9 @@
   "name": "SC-12a one node is flooded with DNS queries",
   "nodes": 3,
   "seed": 12,
+  "fault_ids": [
+    "F16"
+  ],
   "levels": [
     3
   ],

@@ -2,6 +2,9 @@
   "name": "SC-07h a follower loses power after it wrote a snapshot and before it dropped the log",
   "nodes": 3,
   "seed": 45,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000,
     "snapshot_every": 10,

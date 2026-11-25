@@ -42,6 +42,37 @@ def bad(**changes):
     return obj
 
 
+class FaultIdsTest(unittest.TestCase):
+    def parse(self, **changes):
+        obj = copy.deepcopy(GOOD)
+        obj.update(changes)
+        return parse_scenario(obj)
+
+    def test_a_scenario_with_no_ids_has_none_and_one_with_ids_keeps_them_in_order(self):
+        self.assertEqual(parse_scenario(GOOD)[0].fault_ids, ())
+        scenario, error = self.parse(fault_ids=["F5", "F7"])
+        self.assertIsNone(error)
+        self.assertEqual(scenario.fault_ids, ("F5", "F7"))
+
+    def test_an_id_that_is_not_in_the_library_a_repeat_and_what_is_not_a_list_of_text_are_refused(self):
+        for bad in (["F22"], ["F-1"], ["f1"], ["F1", "F1"], "F1", [1], [None], {"F1": 1}, ["F1", ["F2"]], [""]):
+            scenario, error = self.parse(fault_ids=bad)
+            self.assertIsNone(scenario, bad)
+            self.assertIn("fault_ids", error, bad)
+
+    def test_every_id_from_f0_to_f21_is_known_and_named(self):
+        from p18.core.scenario import FAULT_IDS
+
+        self.assertEqual(set(FAULT_IDS), {"F%d" % k for k in range(22)})
+        self.assertTrue(all(FAULT_IDS.values()))
+
+    def test_the_ids_are_in_the_scenario_a_run_writes(self):
+        import dataclasses
+
+        scenario, _ = self.parse(fault_ids=["F2"])
+        self.assertEqual(dataclasses.asdict(scenario)["fault_ids"], ("F2",))
+
+
 class ParseTest(unittest.TestCase):
     def test_the_example_of_the_test_plan_is_a_scenario(self):
         scenario, error = parse_scenario(GOOD)

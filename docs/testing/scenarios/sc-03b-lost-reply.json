@@ -2,6 +2,10 @@
   "name": "SC-03b the answer to an accepted change is lost and the administrator asks again",
   "nodes": 3,
   "seed": 14,
+  "fault_ids": [
+    "F8",
+    "F9"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

@@ -2,6 +2,11 @@
   "name": "SC-07d the leader loses power after it applies a change and before it answers",
   "nodes": 3,
   "seed": 23,
+  "fault_ids": [
+    "F1",
+    "F2",
+    "F15"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

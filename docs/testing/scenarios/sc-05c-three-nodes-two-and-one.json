@@ -2,6 +2,11 @@
   "name": "SC-05c partition: three nodes split two and one",
   "nodes": 3,
   "seed": 7,
+  "fault_ids": [
+    "F6",
+    "F7",
+    "F11"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

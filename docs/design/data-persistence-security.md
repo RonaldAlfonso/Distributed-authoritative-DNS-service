@@ -364,14 +364,21 @@ Each node writes one record for every request it handles, including the ones it 
 | `node`, `remote` | The node and the address of the sender |
 | `key`, `principal` | The key ID that was claimed and the identity, if it authenticated |
 | `request` | Method, path, operation ID, kind and zone |
-| `outcome`, `code`, `version`, `index` | As in section 4.2 |
+| `status` | The HTTP status of the answer |
+| `outcome`, `code`, `version`, `index` | As in section 4.2: `accepted`, `rejected` or `unknown` for a write the node took, `refused` for any refusal, and `read` for a read that was answered |
 | `prev` | SHA-256 of the previous record |
 
-The `prev` field **chains** the records, so removing or editing one is detected by checking the chain. The chain is not signed, so someone who controls the node can rebuild it, and it only shows a casual change. Beyond that, every operation that was accepted or rejected carries its principal in the log entry, so any node can say who did it, until log compaction removes the entry. The deduplication table keeps the principal for 24 hours. The audit file is the lasting record.
+The file, `audit.log`, holds one record per line in canonical JSON (5.1), which escapes every line feed inside a text, so a line is always one record. `prev` is the SHA-256, in lowercase hexadecimal, of the previous line without its line feed, and null for the first record; `seq` counts from 1. A path longer than 256 characters is cut, so a request cannot make the file grow by its own size. A last line with no line feed is a write that a crash interrupted: the request was never answered, so the node cuts the line off when it starts. `p18.core.audit` implements the format and the chain check.
+
+The `prev` field **chains** the records, so removing or editing one is detected by checking the chain: the break shows at the next line, whose `prev` or `seq` no longer fits. Two changes are not detected: removing whole records from the end, and changing the last record, which has no next line to witness it. The chain is not signed, so someone who controls the node can rebuild it, and it only shows a casual change. Beyond that, every operation that was accepted or rejected carries its principal in the log entry, so any node can say who did it, until log compaction removes the entry. The deduplication table keeps the principal for 24 hours. The audit file is the lasting record.
+
+Each node keeps the file on its own disk, next to the store (`p18.adapters.audit_log`). One lock orders the records of requests answered in parallel, and each record is flushed before its answer goes out; if it cannot be written, the answer is 500. Every method goes through the same checks, so a `PUT` is audited too. When the node starts it goes on from the last whole record and does not judge the rest: a broken chain does not stop a node, since otherwise editing the file would be a way to stop it. `python -m p18.adapters.audit_check FILE...` checks the files and reports, for each, where the chain first breaks (SEC-10), with the exit status 0 when every chain is whole, 1 when one is broken and 2 when a file cannot be read. A torn last line is reported apart, not as a break.
 
 ### 8.6 Limits on failed requests [Could]
 
 A node counts failed authentications per remote address. After 20 failures in one minute it answers `rate_limited` to that address for the next minute without checking signatures. This bounds the cost of guessing and of flooding with bad signatures.
+
+Built (`p18.core.auth.FailureLimit`, used by the endpoint with the node's wall clock): a failure is `unauthenticated` or `bad_time`. A `forbidden` refusal does not count, since its signature was right. A blocked address is refused before its body is read, and its request is still audited (8.5), so a flood from one address costs one audit record per request but no signature check. A good request does not wipe the count, and when the block ends the count starts again. At most 4096 addresses are watched: past that, the ones whose failures are older than the window are forgotten first, then the ones watched longest, so many addresses cannot make the table grow without end. The count is per node and lives in memory: a restart forgets it.
 
 ### 8.7 Messages between nodes (R4.5)
 

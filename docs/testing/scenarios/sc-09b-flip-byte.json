@@ -2,6 +2,9 @@
   "name": "SC-09b a byte in the middle of the log is changed and the node refuses to start",
   "nodes": 3,
   "seed": 31,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

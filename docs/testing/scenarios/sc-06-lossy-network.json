@@ -2,6 +2,10 @@
   "name": "SC-06 messages lost, duplicated and delayed",
   "nodes": 3,
   "seed": 8,
+  "fault_ids": [
+    "F4",
+    "F9"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

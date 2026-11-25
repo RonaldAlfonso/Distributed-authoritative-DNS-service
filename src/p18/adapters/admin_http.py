@@ -11,13 +11,19 @@ HTTP/1.1 with JSON bodies, on its own port, so that DNS keeps answering when adm
 | ``GET /v1/status``        | Role, regime, applied index, zones, divergent zones, counters | read on some zone       |
 | ``GET /v1/metrics``       | The metrics of the node (``p18.adapters.observability``)     | read on some zone       |
 
-**Signed requests** (DS-03 8.2 to 8.4). Given the identities of ``admin-keys.json`` (``keys``), the server takes only
-signed requests, and may listen on any address. Each request goes through, in order: the size of the body (413, before
-it is read), ``p18.core.auth.authenticate`` with the node's wall clock (401 ``unauthenticated`` or ``bad_time``), the
-route and the JSON, then the grant of the identity for the zone and the kind of request (403 ``forbidden``). The
-identity is the principal written into the entry. The answer to every correctly signed request carries
-``X-P18-Response-Signature``. The grant is checked on the node that receives the request, before it reaches the core:
-on the leader that is before the entry is appended (DS-03 8.3), and any other node refuses a write anyway.
+**Signed requests** (DS-03 8.2 to 8.6). Given the identities of ``admin-keys.json`` (``keys``), the server takes only
+signed requests, and may listen on any address. Each request goes through, in order: the address (429
+``rate_limited`` for one minute after 20 failed authentications from it in a minute, with nothing read or checked),
+the size of the body (413, before it is read), ``p18.core.auth.authenticate`` with the node's wall clock (401
+``unauthenticated`` or ``bad_time``), the route and the JSON, then the grant of the identity for the zone and the
+kind of request (403 ``forbidden``). The identity is the principal written into the entry. The answer to every
+correctly signed request carries ``X-P18-Response-Signature``. The grant is checked on the node that receives the
+request, before it reaches the core: on the leader that is before the entry is appended (DS-03 8.3), and any other
+node refuses a write anyway.
+
+**Audit** (DS-03 8.5). With an ``AuditLog`` every request gets one record, refused and unauthenticated ones included,
+written and flushed before the answer goes out; if it cannot be written the answer is 500. Every method goes through
+the same path, so a PUT is audited too.
 
 Without ``keys`` there is no authentication: everyone who can reach the port is the administrator ``principal``. This is
 for development and tests only, so the server then listens on the loopback address only. ``curl`` works in that mode:
@@ -38,7 +44,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from p18.core import admin, auth
+from p18.core import admin, audit, auth
 from p18.core.names import parse_name
 from p18.core.state import valid_op_id
 
@@ -70,6 +76,23 @@ def load_keys(path: str) -> tuple[auth.Keys | None, str | None]:
     return keys, None
 
 
+def _audit_outcome(method: str, status: int, body) -> tuple[str, str | None]:
+    """``(outcome, code)`` of an answer, for its audit record (DS-03 8.5). A write the node took keeps the outcome
+    of DS-03 4.2; any refusal is ``refused``; an answer with no outcome is ``read`` if it was answered and
+    ``unknown`` if the node failed to answer (5xx)."""
+    found = body.get("status") if isinstance(body, dict) else None
+    code = body.get("code") if isinstance(body, dict) else None
+    if found == "refused":
+        return "refused", code
+    if method == "POST" and found in ("accepted", "rejected", "unknown"):
+        return found, code
+    if status >= 500:
+        return "unknown", code
+    if method == "GET":
+        return "read", None
+    return "refused", code  # a POST to no route, or another method
+
+
 def _reject_float(text):
     raise ValueError("numbers must be integers")
 
@@ -89,13 +112,17 @@ def _pairs(pairs):
 
 class AdminHttp:
     def __init__(self, runtime, host: str = "127.0.0.1", port: int = 0, principal: str = "admin", write_timeout: float = 10.0,
-                 max_body: int = admin.MAX_REQUEST_BYTES, keys: auth.Keys | None = None, wall_s=time.time) -> None:
+                 max_body: int = admin.MAX_REQUEST_BYTES, keys: auth.Keys | None = None, wall_s=time.time,
+                 audit=None) -> None:
         """``keys`` turns on signed requests. ``principal`` is the identity of every request when there are none.
-        ``wall_s`` is the node's wall clock in seconds, against which the time of a request is checked."""
+        ``wall_s`` is the node's wall clock in seconds, against which the time of a request is checked. ``audit`` (an
+        ``AuditLog``) gets one record for every request, written before the answer (DS-03 8.5)."""
         if keys is None and host not in LOOPBACK:
             raise ValueError("without a key file the administrative interface listens on the loopback address only")
         self._runtime, self._principal, self._write_timeout, self._max_body = runtime, principal, write_timeout, max_body
-        self._keys, self._wall_s = keys, wall_s
+        self._keys, self._wall_s, self._audit = keys, wall_s, audit
+        self._failures = auth.FailureLimit()  # failed authentications per address (DS-03 8.6)
+        self._failures_lock = threading.Lock()  # requests are answered on several threads
         self._server = ThreadingHTTPServer((host, port), self._handler())
         self._server.daemon_threads = True
         self._server.timeout = 0.1  # how long ``handle_request`` waits, so the loop below sees the stop signal
@@ -140,16 +167,22 @@ class AdminHttp:
                 self._serve(owner._post)
 
             def do_PUT(self):
-                self._reply(405, {"error": "method not allowed"})
+                self._serve(owner._not_allowed)  # through the same checks and the audit as any other request
 
             do_DELETE = do_PATCH = do_PUT
 
             def _serve(self, route):
+                self.audit_info = {}  # what the checks and the route learn about the request, for its audit record
                 signer = None
                 try:
                     status, body, signer = owner._answer(self, route)
                 except Exception as failure:  # a bug in a handler must answer 500, not kill the thread silently
                     status, body = 500, {"error": "internal error", "detail": type(failure).__name__}
+                try:
+                    owner._record(self, status, body)
+                except Exception as failure:  # no answer goes out without its record (DS-03 8.5)
+                    status, body, signer = 500, {"error": "the audit record could not be written",
+                                                 "detail": type(failure).__name__}, None
                 self._reply(status, body, signer)
 
             def _reply(self, status, body, signer=None):
@@ -168,16 +201,30 @@ class AdminHttp:
 
     def _answer(self, request, route):
         """``(status, body, signer)`` for one request. ``signer(status, data)`` signs the answer, and is None unless
-        the request was correctly signed: a node never signs for a client that could not prove it holds a key."""
+        the request was correctly signed: a node never signs for a client that could not prove it holds a key.
+
+        With keys, an address that failed too often is refused first, before anything is read or checked."""
+        now, address = self._wall_s(), request.client_address[0]
+        if self._keys is not None:
+            with self._failures_lock:
+                blocked = self._failures.blocked(address, now)
+            if blocked:
+                return admin.refusal_response(auth.RATE_LIMITED) + (None,)
         body, refused = self._read_body(request)
         if refused is not None:
             return refused + (None,)
         if self._keys is None:
+            request.audit_info["principal"] = self._principal
             return route(request, body, None) + (None,)
         headers = request.headers
         verdict = auth.authenticate(self._keys, request.command, request.path, headers.get(auth.HEADER_KEY),
                                     headers.get(auth.HEADER_TIME), headers.get(auth.HEADER_SIGNATURE), body,
-                                    self._wall_s(), self._max_body)
+                                    now, self._max_body)
+        if verdict.code in (auth.UNAUTHENTICATED, auth.BAD_TIME):
+            with self._failures_lock:
+                self._failures.failed(address, now)
+        request.audit_info["key"] = verdict.key_id  # the key ID claimed, when well formed
+        request.audit_info["principal"] = verdict.identity.principal if verdict.identity is not None else None
         signer = None
         if verdict.signature is not None:
             secret = self._keys.lookup(verdict.key_id)[0]
@@ -196,6 +243,23 @@ class AdminHttp:
         if int(length) > self._max_body:
             return None, admin.refusal_response("too_large", "a request is at most %d bytes" % self._max_body)
         return request.rfile.read(int(length)), None
+
+    def _record(self, request, status: int, body) -> None:
+        """Write the audit record of a request and its answer, if the node keeps an audit file."""
+        if self._audit is None:
+            return
+        info = request.audit_info
+        outcome, code = _audit_outcome(request.command, status, body)
+        op_id, kind, zone = info.get("op", (None, None, None))
+        written = outcome in ("accepted", "rejected")
+        self._audit.write(audit.Entry(
+            time_ms=int(self._wall_s() * 1000), node=self._audit.node, remote=request.client_address[0],
+            method=request.command, path=request.path, status=status, outcome=outcome, code=code,
+            key=info.get("key"), principal=info.get("principal"), op_id=op_id, kind=kind, zone=zone,
+            version=body.get("version") if written else None, index=body.get("index") if written else None))
+
+    def _not_allowed(self, request, body, caller):
+        return 405, {"error": "method not allowed"}
 
     def _forbidden(self, caller, permission: str, zone=None):
         """The 403 answer when ``caller`` has no grant for ``permission`` on ``zone`` (or on any zone), else None.
@@ -266,6 +330,7 @@ class AdminHttp:
         parsed, error = admin.parse_request(body)
         if error is not None:
             return admin.refusal_response("malformed", error)
+        request.audit_info["op"] = (parsed.op_id, parsed.op.kind, parsed.op.zone.to_text())
         denied = self._forbidden(caller, *auth.required(parsed.op))
         if denied:
             return denied

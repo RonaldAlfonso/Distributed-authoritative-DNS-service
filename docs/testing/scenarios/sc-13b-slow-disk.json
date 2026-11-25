@@ -2,6 +2,9 @@
   "name": "SC-13b the disk of a follower is slow: replication slows and its queries do not",
   "nodes": 3,
   "seed": 51,
+  "fault_ids": [
+    "F3"
+  ],
   "levels": [
     3
   ],

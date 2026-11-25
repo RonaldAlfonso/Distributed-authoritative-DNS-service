@@ -2,6 +2,10 @@
   "name": "SC-02 the leader crashes",
   "nodes": 3,
   "seed": 2,
+  "fault_ids": [
+    "F1",
+    "F15"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

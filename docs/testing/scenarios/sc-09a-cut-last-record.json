@@ -2,6 +2,9 @@
   "name": "SC-09a the last record of the log is cut and the node starts",
   "nodes": 3,
   "seed": 30,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000
   },
