@@ -157,7 +157,8 @@ class ArgumentsTest(unittest.TestCase):
     def test_a_node_started_the_way_deploy_starts_it_has_no_control_port(self):
         from p18.adapters import deploy
 
-        state = deploy.make_state("p18", "img", 3, "127.0.0.1", 5301, 8801, "no")
+        state = deploy.make_state("p18", "img", 3, "127.0.0.1", 5301, 8801)
+        deploy.assign_addresses(state, "172.18.0.0/16")
         command = deploy.run_command(state, state["nodes"][0], "/d", 1, 1)
         for forbidden in ("--faults", "--control", "--control-token-file"):
             self.assertNotIn(forbidden, command)

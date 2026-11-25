@@ -11,7 +11,7 @@ The service is a group of 3, 5, 7 or 9 nodes. Each node is one operating-system 
 
 **Two rules hold for everything in this document.**
 
-1. **Docker, without Compose.** Every container is started with one plain `docker run`, on one user-defined network made with `docker network create`. There is no Compose file and no orchestrator. `python -m p18.adapters.deploy` only builds those `docker` command lines (they are in `docker ps` and `docker inspect`).
+1. **Docker, without Compose.** Every container is started with one plain `docker run`, on one user-defined network made with `docker network create`. There is no Compose file and no orchestrator. `python -m p18.adapters.deploy` only builds those `docker` command lines (they are in `docker ps` and `docker inspect`). **Docker is used to run the processes and to give them a network, and for nothing else:** a node is told the fixed address of each peer (`--ip` on the network of the group, which is made with a range of our own: the one `--subnet` asks for, or the first free /24 of 172.16.0.0/12 that Docker accepts, since Docker takes `--ip` only on a network with a user-configured subnet), so no name is resolved by Docker's name service; there is no restart policy, so a node that dies stays dead until the operator, or a test, starts it; and the image has no health check. Who is a member, who is the leader, when a node is suspected and what happens then are decided by our code.
 2. **No third-party code.** The node, its DNS front end, its transport, its administrative endpoint and the launcher use the Python standard library and this repository, and nothing else. The image is the `python:3.10-slim` runtime plus `src/`; nothing is installed with `pip`. A test (`tests/test_deploy.py`, `NoThirdPartyTest`) reads every module the service loads and fails if one imports anything outside the standard library and `p18`. Ray is not part of the service: it is used only by the test harness at level 3 (`adapters/ray_node.py`, `cluster.py`).
 
 ## 1. Start a group
@@ -21,7 +21,7 @@ From the root of the repository:
     export PYTHONPATH=src
     python3 -m p18.adapters.deploy up --nodes 3
 
-`up` does, in this order: checks that Docker answers; makes `./p18-deploy/keys/` (the key of the group and one administrator) and `./p18-deploy/data/<node>/`; builds the image `p18-node:latest` if it does not exist (`--build` builds it again); creates the network `p18-net`; starts `p18-n1`, `p18-n2`, ...; writes `./p18-deploy/deployment.json`. If a node cannot start, the ones already started and the network are removed and nothing is left behind.
+`up` does, in this order: checks that Docker answers; makes `./p18-deploy/keys/` (the key of the group and one administrator) and `./p18-deploy/data/<node>/`; builds the image `p18-node:latest` (every time, which is quick when nothing changed, so the image is never older than the source; `--no-build` uses an existing one); creates the network `p18-net` (with the range `--subnet` asks for, or the first free /24 of 172.16.0.0/12 that Docker accepts) and gives each node a fixed address in it; starts `p18-n1`, `p18-n2`, ... at those addresses; writes `./p18-deploy/deployment.json`. If a node cannot start, the ones already started and the network are removed and nothing is left behind.
 
     python3 -m p18.adapters.deploy status
 
@@ -42,7 +42,7 @@ The nodes need a few seconds to elect a leader (an election timeout is 1 to 2 se
 | `keys/admin-keys.json`, `keys/root.json` | The identities of the administrative endpoint (DS-03 8.2 to 8.4) and the credentials of the one made here: `root`, with every right on every zone. Mode 0600 |
 | `data/<node>/store/` | What the node keeps: term, vote, log, snapshots, hint |
 | `data/<node>/events.jsonl` | The events of the node, one JSON object per line. They also go to standard output, so `docker logs` shows them |
-| `deployment.json` | The name, the image, the network and the containers and ports of each node |
+| `deployment.json` | The name, the image, the network and its subnet, and for each node its container, its fixed address and its ports |
 
 The containers run as the user that ran `up` (`--user`), so the files belong to that user and the keys stay 0600. A second `up` in the same directory is refused; `down` and `up` again start from the same keys and data.
 
@@ -52,7 +52,7 @@ The containers run as the user that ran `up` (`--user`), so the files belong to 
 |------|-------|---------|
 | DNS, UDP and TCP | `--listen` address, port `--dns-port` + the index of the node | 127.0.0.1:5301, 5302, 5303 |
 | Administration, HTTP | `--listen` address, port `--admin-port` + the index | 127.0.0.1:8801, 8802, 8803 |
-| Peers, TCP | Port 7000 of each container, on the network of the group only. It is not published | |
+| Peers, TCP | Port 7000 of each container, at its fixed address on the network of the group (`deployment.json` has it). It is not published | |
 
 Ports are published on 127.0.0.1 unless `--listen` says otherwise. Publishing the administrative port on another address is allowed because it takes signed requests only, but nothing here encrypts it: put it behind a network you trust.
 
@@ -86,7 +86,7 @@ More identities, with fewer rights, are made with `python -m p18.adapters.admin_
     python3 -m p18.adapters.deploy logs n2            # the last 100 lines
     $C status                                         # role, regime, term, indexes, the state of each zone
 
-`GET /v1/status` says the regime of the node: **fresh** (it proves its data is current), **stale** (it cannot prove it, for less than 30 s: it still answers, with AA), **expired** (SERVFAIL with the extended error 24) or **starting** (recovering). A node whose files cannot be trusted at start does not start: exit status 1 and the reason in `docker logs`. Docker never restarts it on that unless you pass `--restart on-failure:5` to `up`. A node whose disk fails while it runs stops itself but **the process stays up**: `deploy status` shows `STOPPED` with the reason, it answers DNS from the last data it proved current until the window ends and then SERVFAIL with the extended error 24, and it exits with status 1 when it is stopped (DS-03 6.5).
+`GET /v1/status` says the regime of the node: **fresh** (it proves its data is current), **stale** (it cannot prove it, for less than 30 s: it still answers, with AA), **expired** (SERVFAIL with the extended error 24) or **starting** (recovering). A node whose files cannot be trusted at start does not start: exit status 1 and the reason in `docker logs`. Docker never restarts it: there is no restart policy. A node whose disk fails while it runs stops itself but **the process stays up**: `deploy status` shows `STOPPED` with the reason, it answers DNS from the last data it proved current until the window ends and then SERVFAIL with the extended error 24, and it exits with status 1 when it is stopped (DS-03 6.5).
 
 ## 5. Break it
 
