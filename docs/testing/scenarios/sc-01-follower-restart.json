@@ -2,6 +2,9 @@
   "name": "SC-01 a follower crashes and restarts",
   "nodes": 3,
   "seed": 1,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

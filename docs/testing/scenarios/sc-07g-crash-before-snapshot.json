@@ -2,6 +2,9 @@
   "name": "SC-07g a follower loses power as it is about to write a snapshot",
   "nodes": 3,
   "seed": 44,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000,
     "snapshot_every": 10,

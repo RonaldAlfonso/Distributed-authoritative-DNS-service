@@ -2,6 +2,9 @@
   "name": "SC-07c a follower loses power after it knows a commit and before it applies the entry",
   "nodes": 3,
   "seed": 22,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

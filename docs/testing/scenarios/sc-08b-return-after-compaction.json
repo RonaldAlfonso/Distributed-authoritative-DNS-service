@@ -2,6 +2,10 @@
   "name": "SC-08b a node is away while the log is compacted and catches up with a snapshot",
   "nodes": 3,
   "seed": 41,
+  "fault_ids": [
+    "F2",
+    "F7"
+  ],
   "params": {
     "stale_window_ms": 5000,
     "snapshot_every": 10,

@@ -2,6 +2,11 @@
   "name": "SC-07a the leader loses power with an entry appended and not flushed",
   "nodes": 3,
   "seed": 20,
+  "fault_ids": [
+    "F1",
+    "F2",
+    "F15"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

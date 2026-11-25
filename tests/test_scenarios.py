@@ -10,7 +10,7 @@ from dataclasses import replace
 
 from p18.core.codec import A, TYPE_A
 from p18.core.node import AdminOutcome
-from p18.core.scenario import parse_scenario
+from p18.core.scenario import FAULT_IDS, parse_scenario
 from p18.core.scenario_judge import invariants
 from p18.core.resolver import TYPE_ANY
 
@@ -39,6 +39,58 @@ def finished(scenario):
     run = _Run(scenario)
     assert run.start() is None
     return run
+
+
+class CourseLibraryTest(unittest.TestCase):
+    """Every scenario says which scenarios of the course's library (F0 to F21) it exercises, so that results are comparable with other projects, and
+    the common minimum campaign of the methodology is covered."""
+
+    def ids_by_file(self):
+        return {path.stem: set(load(path.name).fault_ids) for path in sorted(SCENARIOS.glob("sc-*.json"))}
+
+    def test_every_scenario_names_the_ids_it_exercises_except_the_one_the_library_has_no_id_for(self):
+        by_file = self.ids_by_file()
+        self.assertEqual({name for name, ids in by_file.items() if not ids}, {"sc-10-divergent-zone"}, "a divergent zone is our own scenario: the library has none")
+
+    def test_the_ids_are_ids_of_the_library_and_not_repeated_in_a_file(self):
+        for path in sorted(SCENARIOS.glob("sc-*.json")):
+            raw = json.loads(path.read_text())["fault_ids"]
+            self.assertEqual(len(raw), len(set(raw)), path.name)
+            self.assertTrue(set(raw) <= set(FAULT_IDS), path.name)
+
+    def test_the_common_minimum_campaign_of_the_methodology_is_covered(self):
+        covered = set().union(*self.ids_by_file().values())
+        for needed in ("F0", "F1", "F2", "F3", "F5", "F7", "F8", "F9", "F12", "F15", "F16"):
+            self.assertIn(needed, covered, "%s: %s" % (needed, FAULT_IDS[needed]))
+        self.assertTrue({"F4"} & covered, "packet loss")
+        self.assertTrue({"F6"} & covered, "a symmetric partition")
+
+    def test_what_does_not_apply_to_this_design_is_not_claimed(self):
+        covered = set().union(*self.ids_by_file().values())
+        for absent in ("F10", "F13", "F14", "F17", "F18", "F19"):  # stale discovery, 2PC, retry amplification, churn, CRDTs: no such mechanism in the design
+            self.assertNotIn(absent, covered, absent)
+
+    def test_the_scenarios_added_for_the_library_pass_at_level_2_on_many_seeds(self):
+        for name in ("sc-00-baseline.json", "sc-14a-two-followers-crash-at-once.json", "sc-14b-leader-and-a-follower-crash-at-once.json"):
+            base = load(name)
+            for seed in range(base.seed, base.seed + 6):
+                report = run_scenario(replace(base, seed=seed))
+                self.assertTrue(report.passed, "%s seed %d: %s" % (name, seed, report))
+
+    def test_two_simultaneous_failures_are_survived_by_five_nodes_and_three_are_not(self):
+        base = load("sc-14a-two-followers-crash-at-once.json")
+        self.assertEqual(base.nodes, 5)
+        self.assertTrue(run_scenario(base).passed)
+        third = {"at": 3000, "do": "kill", "node": "$follower3"}
+        report = run_scenario(replace(base, faults=tuple(sorted(base.faults + (third,), key=lambda a: a["at"]))))
+        self.assertFalse(report.passed, "with three of five down there is no majority: the leader cannot stay fresh, and the scenario must say so")
+        self.assertIn("regime", {r.check.split()[0] for r in report.failures()})
+
+    def test_a_scenario_with_three_nodes_does_not_survive_two_failures(self):
+        small3 = replace(load("sc-14a-two-followers-crash-at-once.json"), nodes=3)
+        faults = tuple(a for a in small3.faults if a["node"] in ("$follower", "$follower2"))
+        report = run_scenario(replace(small3, faults=faults, expect=({"check": "regime", "node": "$leader", "between": [4500, 9500], "is": "fresh"},)))
+        self.assertFalse(report.passed, "a group of three has one failure to give: that is why the group of the service is five")
 
 
 class EveryFile(unittest.TestCase):

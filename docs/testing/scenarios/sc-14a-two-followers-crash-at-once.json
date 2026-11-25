@@ -1,0 +1,97 @@
+{
+  "name": "SC-14a two followers of five crash at once and the service goes on",
+  "nodes": 5,
+  "seed": 14,
+  "fault_ids": [
+    "F1",
+    "F2"
+  ],
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 2,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 3000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 3000,
+      "do": "kill",
+      "node": "$follower2"
+    },
+    {
+      "at": 10000,
+      "do": "restart",
+      "node": "$follower"
+    },
+    {
+      "at": 10000,
+      "do": "restart",
+      "node": "$follower2"
+    }
+  ],
+  "end": 20000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 25
+    },
+    {
+      "check": "regime",
+      "node": "$leader",
+      "between": [
+        4500,
+        9500
+      ],
+      "is": "fresh"
+    },
+    {
+      "check": "answers",
+      "node": "$follower3",
+      "from": 3500,
+      "to": 9500,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "fresh",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 10
+    },
+    {
+      "check": "answers",
+      "node": "$follower4",
+      "from": 3500,
+      "to": 9500,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "fresh",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 10
+    },
+    {
+      "check": "converged",
+      "within_ms": 8000,
+      "after": 10000
+    }
+  ]
+}

@@ -2,6 +2,9 @@
   "name": "SC-13a the disk of a follower fails: the node stops and says why, and its data expires",
   "nodes": 3,
   "seed": 50,
+  "fault_ids": [
+    "F1"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

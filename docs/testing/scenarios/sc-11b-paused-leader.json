@@ -2,6 +2,11 @@
   "name": "SC-11b the leader is paused for three seconds",
   "nodes": 3,
   "seed": 11,
+  "fault_ids": [
+    "F3",
+    "F11",
+    "F15"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

@@ -310,6 +310,8 @@ class RunDirectoryTest(unittest.TestCase):
             self.assertEqual(set(result["invariants"].values()), {"pass"})
             self.assertEqual(len(result["invariants"]), 8)
             self.assertEqual(result["conditions"]["level"], 2)
+            self.assertEqual(result["fault_ids"], ["F2"], "the run says which scenario of the course library it exercised")
+            self.assertEqual(json.loads(Path(run_dir, "scenario.json").read_text())["fault_ids"], ["F2"])
             self.assertIn("python", result["conditions"])
             self.assertEqual(len(result["checks"]), len(sc.expect))
             self.assertEqual(len(Path(run_dir, "faults.jsonl").read_text().splitlines()), 3)

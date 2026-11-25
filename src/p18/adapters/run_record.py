@@ -90,5 +90,6 @@ def write_run(run_dir: str, scenario, history, report, level: int, events: dict 
         _lines(os.path.join(run_dir, "events-%s.jsonl" % node), records)
     _dump(os.path.join(run_dir, "metrics.json"), metrics(history))
     result = verdict(history, report, level, extra)
+    result["fault_ids"] = list(getattr(scenario, "fault_ids", ()))  # which scenarios of the course's library this run exercised
     _dump(os.path.join(run_dir, "verdict.json"), result)
     return result

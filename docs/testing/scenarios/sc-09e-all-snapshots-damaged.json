@@ -2,6 +2,9 @@
   "name": "SC-09e every snapshot is damaged and the log starts late: the node refuses to start",
   "nodes": 3,
   "seed": 43,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000,
     "snapshot_every": 10,

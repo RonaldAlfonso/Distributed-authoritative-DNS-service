@@ -52,6 +52,14 @@ SIM_POINTS = ("after_commit", "after_apply")  # not file writes: they exist only
 CRASH_POINTS = FILE_POINTS + SIM_POINTS
 DAMAGES = ("cut_last_record", "flip_byte", "delete_hardstate", "damage_snapshot", "damage_all_snapshots")
 LEVELS = (2, 3)
+# The scenario library of the course (the page "Fault and Workload Scenario Library"): a scenario names the ones it exercises in ``fault_ids``.
+FAULT_IDS = {
+    "F0": "baseline", "F1": "single process crash", "F2": "crash and restart", "F3": "slow node", "F4": "packet loss", "F5": "minority partition",
+    "F6": "symmetric application partition", "F7": "heal and reconcile", "F8": "lost response after successful effect", "F9": "duplicate request delivery",
+    "F10": "stale discovery", "F11": "stale replica read", "F12": "concurrent conflicting writes", "F13": "2PC coordinator failure",
+    "F14": "2PC participant failure", "F15": "leader failure", "F16": "overload", "F17": "retry amplification", "F18": "churn",
+    "F19": "disconnected CRDT updates", "F20": "unauthorized operation", "F21": "replay of an authenticated mutation",
+}
 SETUP_COMMANDS = ("create_zone", "write")
 
 # check -> (required fields, optional fields)
@@ -88,6 +96,7 @@ class Scenario:
     load: dict | None = None
     faults: tuple = ()
     expect: tuple = ()
+    fault_ids: tuple = ()  # the ids of the course's scenario library that it exercises; empty for a scenario of our own that the library has no id for
 
 
 def _int(value, low=0, high=None) -> bool:
@@ -265,7 +274,7 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
     """Check a decoded JSON object and build the scenario, or say what is wrong."""
     if not isinstance(obj, dict):
         return None, "a scenario is an object"
-    required, optional = {"name", "nodes", "end", "expect"}, {"params", "seed", "setup", "load", "faults", "levels"}
+    required, optional = {"name", "nodes", "end", "expect"}, {"params", "seed", "setup", "load", "faults", "levels", "fault_ids"}
     missing = sorted(required - set(obj))
     if missing:
         return None, "missing field %r" % missing[0]
@@ -287,6 +296,9 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
     levels = obj.get("levels", list(LEVELS))
     if not (isinstance(levels, list) and levels and len(set(levels)) == len(levels) and all(isinstance(x, int) and not isinstance(x, bool) and x in LEVELS for x in levels)):
         return None, "levels is a list of 2 and 3, each at most once"
+    fault_ids = obj.get("fault_ids", [])
+    if not (isinstance(fault_ids, list) and all(isinstance(x, str) and x in FAULT_IDS for x in fault_ids) and len(set(fault_ids)) == len(fault_ids)):
+        return None, "fault_ids is a list of ids of the course library (F0 to F21), each at most once"
     setup = obj.get("setup", [])
     if not isinstance(setup, list):
         return None, "setup is a list"
@@ -340,4 +352,4 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
             return None, error
         if isinstance(check, dict) and check.get("check") in ("probes", "flood") and 2 in levels:
             return None, "expect[%d]: %s needs a flood, which runs only on Ray: set levels to [3]" % (i, check["check"])
-    return Scenario(obj["name"], nodes, seed, obj["end"], dict(params), tuple(levels), tuple(setup), load, tuple(sorted(faults, key=lambda a: a["at"])), tuple(expect)), None
+    return Scenario(obj["name"], nodes, seed, obj["end"], dict(params), tuple(levels), tuple(setup), load, tuple(sorted(faults, key=lambda a: a["at"])), tuple(expect), tuple(fault_ids)), None

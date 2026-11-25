@@ -2,6 +2,9 @@
   "name": "SC-04 two administrators change one name",
   "nodes": 3,
   "seed": 4,
+  "fault_ids": [
+    "F12"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

@@ -2,6 +2,9 @@
   "name": "SC-09c the newest snapshot is damaged and the node starts from the older one and the log",
   "nodes": 3,
   "seed": 42,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000,
     "snapshot_every": 10,

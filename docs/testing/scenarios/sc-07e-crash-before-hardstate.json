@@ -2,6 +2,9 @@
   "name": "SC-07e a follower loses power as it records its vote",
   "nodes": 3,
   "seed": 24,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

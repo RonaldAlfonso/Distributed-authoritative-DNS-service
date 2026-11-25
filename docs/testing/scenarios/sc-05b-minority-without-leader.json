@@ -2,6 +2,11 @@
   "name": "SC-05b partition: the leader is in the majority of five",
   "nodes": 5,
   "seed": 6,
+  "fault_ids": [
+    "F5",
+    "F7",
+    "F11"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

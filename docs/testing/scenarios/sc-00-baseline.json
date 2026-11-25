@@ -1,0 +1,85 @@
+{
+  "name": "SC-00 baseline: a healthy group, no fault",
+  "nodes": 3,
+  "seed": 1,
+  "fault_ids": [
+    "F0"
+  ],
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 4,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "end": 9000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 20
+    },
+    {
+      "check": "leader_elected",
+      "within_ms": 3000
+    },
+    {
+      "check": "answers",
+      "node": "$leader",
+      "from": 1500,
+      "to": 8000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "fresh",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 5
+    },
+    {
+      "check": "answers",
+      "node": "$follower",
+      "from": 1500,
+      "to": 8000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "fresh",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 5
+    },
+    {
+      "check": "answers",
+      "node": "$follower2",
+      "from": 1500,
+      "to": 8000,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "regime": "fresh",
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 5
+    },
+    {
+      "check": "converged",
+      "within_ms": 1500,
+      "after": 7000
+    },
+    {
+      "check": "propagation",
+      "p99_ms": 500
+    }
+  ]
+}
