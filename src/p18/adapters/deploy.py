@@ -11,7 +11,7 @@ orchestrator: this module builds the ``docker`` command lines, and each of them 
 
 Everything lives in one directory (``--dir``, default ``./p18-deploy``):
 
-    deployment.json      what was started: the network, the image, and for each node its container and its host ports
+    deployment.json      what was started: the network and its subnet, the image, and for each node its container, its fixed address and its host ports
     keys/cluster.key     the key of the group: the MAC of every frame between nodes (mode 0600)
     keys/admin-keys.json the identities and grants of the administrative endpoint, and keys/root.json the credentials of the one made here
     data/<node>/         what each node keeps: its store (term, vote, log, snapshots, hint) and its events
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -91,7 +92,10 @@ def node_ids(count: int) -> list:
     return ["n%d" % (i + 1) for i in range(count)]
 
 
-def make_state(name: str, image: str, count: int, listen: str, dns_port: int, admin_port: int, restart: str) -> dict:
+FIRST_NODE_OFFSET = 10  # the first node is the tenth address of the network: the first ones are the gateway and what Docker keeps for itself
+
+
+def make_state(name: str, image: str, count: int, listen: str, dns_port: int, admin_port: int) -> dict:
     if not 3 <= count <= 9 or count % 2 == 0:
         raise DeployError("a group has an odd number of nodes, from 3 to 9, not %d" % count)
     if not name.replace("-", "").replace("_", "").isalnum():
@@ -100,16 +104,42 @@ def make_state(name: str, image: str, count: int, listen: str, dns_port: int, ad
         if not 1024 <= base <= 65535 - count:
             raise DeployError("%s is from 1024 to %d" % (what, 65535 - count))
     return {
-        "name": name, "image": image, "network": name + "-net", "listen": listen, "restart": restart,
+        "name": name, "image": image, "network": name + "-net", "listen": listen,
         "nodes": [{"id": node, "container": "%s-%s" % (name, node), "dns_port": dns_port + i, "admin_port": admin_port + i} for i, node in enumerate(node_ids(count))],
     }
 
 
+def assign_addresses(state: dict, subnet: str) -> None:
+    """Give each node a fixed address of ``subnet`` (the network Docker made): the nodes are reached by address, never by name, so nothing
+    but our own configuration says where a peer is. Raises ``DeployError`` for a network with no room."""
+    try:
+        network = ipaddress.ip_network(subnet, strict=False)
+    except ValueError:
+        raise DeployError("the subnet of the network is %r, which is not an address range" % subnet) from None
+    if network.version != 4 or network.num_addresses < FIRST_NODE_OFFSET + len(state["nodes"]) + 1:
+        raise DeployError("the network %s has no room for %d nodes: pass --subnet with an IPv4 range of at least 32 addresses" % (subnet, len(state["nodes"])))
+    state["subnet"] = str(network)
+    for index, node in enumerate(state["nodes"]):
+        node["ip"] = str(network.network_address + FIRST_NODE_OFFSET + index)
+
+
+def network_subnet(docker: "Docker", network: str) -> str:
+    """The IPv4 range of a Docker network, as Docker allocated it (or as ``--subnet`` asked)."""
+    text = docker.must("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", network)
+    for word in text.split():
+        try:
+            if ipaddress.ip_network(word, strict=False).version == 4:
+                return word
+        except ValueError:
+            continue
+    raise DeployError("the network %s has no IPv4 subnet" % network)
+
+
 def run_command(state: dict, node: dict, directory: str, uid: int, gid: int) -> list:
-    """The ``docker run`` argument list that starts one node."""
+    """The ``docker run`` argument list that starts one node. The node has the fixed address of its entry and is told the address of each peer."""
     keys, data = os.path.join(directory, "keys"), os.path.join(directory, "data", node["id"])
-    args = ["run", "-d", "--name", node["container"], "--hostname", node["id"], "--network", state["network"],
-            "--user", "%d:%d" % (uid, gid), "--restart", state["restart"],
+    args = ["run", "-d", "--name", node["container"], "--hostname", node["id"], "--network", state["network"], "--ip", node["ip"],
+            "--user", "%d:%d" % (uid, gid),
             "-v", "%s:/data" % data, "-v", "%s:/keys:ro" % keys,
             "-p", "%s:%d:%d/udp" % (state["listen"], node["dns_port"], CONTAINER_DNS_PORT),
             "-p", "%s:%d:%d/tcp" % (state["listen"], node["dns_port"], CONTAINER_DNS_PORT),
@@ -120,7 +150,7 @@ def run_command(state: dict, node: dict, directory: str, uid: int, gid: int) -> 
             "--peer-listen", "0.0.0.0:%d" % CONTAINER_PEER_PORT, "--dns", "0.0.0.0:%d" % CONTAINER_DNS_PORT, "--admin", "0.0.0.0:%d" % CONTAINER_ADMIN_PORT]
     for other in state["nodes"]:
         if other["id"] != node["id"]:
-            args += ["--peer", "%s=%s:%d" % (other["id"], other["container"], CONTAINER_PEER_PORT)]
+            args += ["--peer", "%s=%s:%d" % (other["id"], other["ip"], CONTAINER_PEER_PORT)]
     return args
 
 
@@ -181,23 +211,25 @@ def client(directory: str, node: dict, timeout: float = 4.0) -> AdminClient:
 def up(docker: Docker, directory: str, args, out) -> int:
     if os.path.exists(os.path.join(directory, STATE_FILE)):
         raise DeployError("%s already has a deployment: `status` shows it, `down` removes it" % directory)
-    state = make_state(args.name, args.image, args.nodes, args.listen, args.dns_port, args.admin_port, args.restart)
+    state = make_state(args.name, args.image, args.nodes, args.listen, args.dns_port, args.admin_port)
     docker.must("info", "--format", "{{.ServerVersion}}")
     os.makedirs(directory, exist_ok=True)
     make_keys(directory)
     for node in state["nodes"]:
         os.makedirs(os.path.join(directory, "data", node["id"]), exist_ok=True)
-    if args.build or docker.call("image", "inspect", state["image"])[0] != 0:
+    # Always built: Docker's layer cache makes it quick when nothing changed, and an image older than the source is a node that is not the one in the repository.
+    if not args.no_build or docker.call("image", "inspect", state["image"])[0] != 0:
         print("building %s ..." % state["image"], file=out, flush=True)
         docker.must("build", "-t", state["image"], "-f", str(repo_root() / "Dockerfile"), str(repo_root()))
     if docker.call("network", "inspect", state["network"])[0] != 0:
-        docker.must("network", "create", state["network"])
+        docker.must("network", "create", *(["--subnet", args.subnet] if args.subnet else []), state["network"])
     started = []
     try:
+        assign_addresses(state, network_subnet(docker, state["network"]))
         for node in state["nodes"]:
             docker.must(*run_command(state, node, directory, os.getuid(), os.getgid()))
             started.append(node)
-            print("started %s (dns %s:%d, admin %s:%d)" % (node["container"], state["listen"], node["dns_port"], state["listen"], node["admin_port"]), file=out, flush=True)
+            print("started %s at %s (dns %s:%d, admin %s:%d)" % (node["container"], node["ip"], state["listen"], node["dns_port"], state["listen"], node["admin_port"]), file=out, flush=True)
     except DeployError:
         for node in started:
             docker.call("rm", "-f", node["container"])
@@ -350,15 +382,15 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="p18.adapters.deploy", description=__doc__.split("\n\n")[0])
     p.add_argument("--dir", default="./p18-deploy", help="where the keys, the data and deployment.json are (default %(default)s)")
     commands = p.add_subparsers(dest="command", required=True)
-    u = commands.add_parser("up", help="make the keys, build the image if there is none, and start the nodes")
+    u = commands.add_parser("up", help="make the keys, build the image, and start the nodes")
     u.add_argument("--nodes", type=int, default=3, help="the size of the group: 3, 5, 7 or 9 (default %(default)s)")
     u.add_argument("--name", default="p18", help="the name of the group, the prefix of the containers and of the network (default %(default)s)")
     u.add_argument("--image", default="p18-node:latest")
-    u.add_argument("--build", action="store_true", help="build the image even if it exists")
+    u.add_argument("--no-build", action="store_true", help="use the image as it is if it exists (by default it is built again, which is quick if nothing changed)")
     u.add_argument("--listen", default="127.0.0.1", help="the host address the ports are published on (default %(default)s)")
     u.add_argument("--dns-port", type=int, default=5301, help="the host port of the first node's DNS, and the next ones after it (default %(default)s)")
     u.add_argument("--admin-port", type=int, default=8801, help="the host port of the first node's administration (default %(default)s)")
-    u.add_argument("--restart", default="no", help="the Docker restart policy of the containers, for example on-failure:5 (default %(default)s)")
+    u.add_argument("--subnet", help="the IPv4 range of the network of the group, for example 172.30.0.0/24 (default: the one Docker allocates)")
     commands.add_parser("status", help="the state of each node; exit status 1 unless every node is fresh")
     d = commands.add_parser("down", help="remove the containers and the network")
     d.add_argument("--purge", action="store_true", help="also delete the data and the keys")
