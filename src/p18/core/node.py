@@ -249,7 +249,7 @@ class NodeCore:
         for index, waiter in list(self._waiters.items()):
             if now >= waiter.deadline:
                 del self._waiters[index]
-                self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="no answer in time"))
+                self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="no answer in time"), waiter.op_id)
 
     def _on_frame(self, now: float, data: bytes) -> None:
         envelope, error = msg.decode_frame(data, self.cfg.cluster, self.cfg.key)
@@ -281,35 +281,36 @@ class NodeCore:
         now, r = request.now_ms, self.raft
         if r.role != raft.LEADER:
             if r.leader_id:
-                return self._reply(request.req_id, AdminOutcome("refused", "not_leader", leader=r.leader_id))
-            return self._reply(request.req_id, AdminOutcome("refused", "no_leader"))
+                return self._reply(request.req_id, AdminOutcome("refused", "not_leader", leader=r.leader_id), request.op_id)
+            return self._reply(request.req_id, AdminOutcome("refused", "no_leader"), request.op_id)
         if r.commit_index < r.term_start_index:
-            return self._reply(request.req_id, AdminOutcome("refused", "not_ready"))
+            return self._reply(request.req_id, AdminOutcome("refused", "not_ready"), request.op_id)
         command, problem = make_operation_command(request.op_id, request.principal, request.wall_ms, request.op)
         if problem is not None:
-            return self._reply(request.req_id, AdminOutcome("refused", "malformed", detail=problem))
+            return self._reply(request.req_id, AdminOutcome("refused", "malformed", detail=problem), request.op_id)
         if len(encode_entry(r._last_index() + 1, r.term, command)) > self.cfg.max_entry_bytes:
-            return self._reply(request.req_id, AdminOutcome("refused", "too_large"))
+            return self._reply(request.req_id, AdminOutcome("refused", "too_large"), request.op_id)
         digest = ops.digest(request.op)
         seen = self.state.lookup(request.op_id)
         if seen is not None:
             if seen.principal == request.principal and seen.digest == digest:
                 outcome = AdminOutcome("accepted" if seen.accepted else "rejected", seen.code, seen.version, seen.index, duplicate=True)
-                return self._reply(request.req_id, outcome)
-            return self._reply(request.req_id, AdminOutcome("refused", "id_reused"))
+                return self._reply(request.req_id, outcome, request.op_id)
+            return self._reply(request.req_id, AdminOutcome("refused", "id_reused"), request.op_id)
         for op_id, principal, other in self._unapplied():
             if op_id == request.op_id:
                 if principal == request.principal and other == digest:
-                    return self._reply(request.req_id, AdminOutcome("unknown", "unknown", detail="the same request is already in the log"))
-                return self._reply(request.req_id, AdminOutcome("refused", "id_reused"))
+                    return self._reply(request.req_id, AdminOutcome("unknown", "unknown", detail="the same request is already in the log"), request.op_id)
+                return self._reply(request.req_id, AdminOutcome("refused", "id_reused"), request.op_id)
         expected = r._last_index() + 1
         # The waiter goes in first: in a group of one the entry commits, and is applied, inside ``propose``.
         self._waiters[expected] = _Waiter(request.req_id, request.op_id, request.principal, now + self.cfg.admin_timeout_ms)
         index, sends = r.propose(now, command_to_bytes(command))
         if index is None:
             del self._waiters[expected]
-            return self._reply(request.req_id, AdminOutcome("refused", "not_leader"))
+            return self._reply(request.req_id, AdminOutcome("refused", "not_leader"), request.op_id)
         self._count("admin_appended")
+        self._log_op("appended", request.op_id, principal=request.principal, index=index, term=self.raft.term)
         self._send_all(sends, now)
 
     def _on_read(self, request: AdminRead) -> None:
@@ -351,14 +352,16 @@ class NodeCore:
         waiter = self._waiters.pop(index, None)
         if outcome is not None:
             self._count("operation", code=outcome.code)
+            if command.kind == OP:
+                self._log_op("applied", command.op_id, index=index, code=outcome.code, accepted=outcome.accepted, version=outcome.version)
         if waiter is None:
             return
         mine = command.kind == OP and command.op_id == waiter.op_id and command.principal == waiter.principal
         if not mine or outcome is None:
-            self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="the entry was replaced by another leader"))
+            self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="the entry was replaced by another leader"), waiter.op_id)
             return
         status = "accepted" if outcome.accepted else "rejected"
-        self._reply(waiter.req_id, AdminOutcome(status, outcome.code, outcome.version, outcome.index, outcome.detail, duplicate=outcome.duplicate))
+        self._reply(waiter.req_id, AdminOutcome(status, outcome.code, outcome.version, outcome.index, outcome.detail, duplicate=outcome.duplicate), waiter.op_id)
 
     def _unapplied(self):
         """(id, principal, digest) of the operations in the log that are not applied yet."""
@@ -479,7 +482,7 @@ class NodeCore:
         r = self.raft
         if r.role != raft.LEADER and self._waiters:
             for index, waiter in list(self._waiters.items()):  # no longer the leader: the entry may or may not commit
-                self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="this node stopped being the leader"))
+                self._reply(waiter.req_id, AdminOutcome("unknown", "unknown", index=index, detail="this node stopped being the leader"), waiter.op_id)
             self._waiters.clear()
         seen = (r.role, r.leader_id, r.term)
         if seen != self._seen_role:
@@ -545,9 +548,16 @@ class NodeCore:
 
     # --- small helpers -----------------------------------------------------------------------
 
-    def _reply(self, req_id, outcome: AdminOutcome) -> None:
+    def _reply(self, req_id, outcome: AdminOutcome, op_id=None) -> None:
         self._count("admin_reply", status=outcome.status, code=outcome.code)
+        if op_id is not None:
+            self._log_op("replied", op_id, status=outcome.status, code=outcome.code, index=outcome.index)
         self._out.append(AdminReply(req_id, outcome))
+
+    def _log_op(self, stage: str, op_id: str, **fields) -> None:
+        """One record of the life of an operation (R10.2). ``op_id`` is the client's ID, so a ``grep`` of it over the event files of the nodes
+        follows one change: ``appended`` on the leader, ``applied`` on every node, ``replied`` on the node that took the request."""
+        self.sink.log({"event": "op", "stage": stage, "node": self.cfg.node_id, "op_id": op_id, **{k: v for k, v in fields.items() if v is not None}})
 
     def _count(self, name: str, **labels) -> None:
         self.counters[(name, tuple(sorted(labels.items())))] += 1

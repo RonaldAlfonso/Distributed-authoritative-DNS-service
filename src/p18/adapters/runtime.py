@@ -33,6 +33,7 @@ from p18.core.view import regime
 from p18.ports.sink import NullSink
 
 from .admin_http import AdminHttp
+from .audit_log import AuditLog
 from .dns_frontend import DnsFrontend
 from .faults import corrupt_record
 
@@ -119,12 +120,15 @@ class NodeRuntime:
         admin_port: int = 0,
         admin_keys=None,
         faults=None,
+        audit_files=None,
     ) -> None:
         """``faults`` is a ``Faults`` object, for a node that takes part in failure tests: it puts the fault wrappers around the transport and the
         clock, and lets the node loop be paused. Without it none of that exists. ``storage`` is a ``RaftStorage``, normally a ``Store``. ``restored`` and ``state`` are what the recovery of the
         store read back (see ``NodeCore``); without them the node starts as a new one. ``recover`` does both steps.
         ``admin_keys`` (the ``Keys`` of ``admin-keys.json``) makes the administrative endpoint take signed requests
-        only; without it the endpoint is open, on the loopback address only."""
+        only; without it the endpoint is open, on the loopback address only. ``audit_files`` (a ``FileStore``, the
+        node's own disk when ``recover`` builds the runtime) keeps ``audit.log``, one record per administrative
+        request (DS-03 8.5)."""
         self.config = config
         self.faults = faults
         if faults is not None:
@@ -146,8 +150,11 @@ class NodeRuntime:
         self._thread = threading.Thread(target=self._run, name="p18-loop-" + config.node_id, daemon=True)
         self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop) for peer in config.peers}
         self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view, clock=clock, paused=faults.is_paused if faults is not None else None) if dns_host else None
+        self._audit = AuditLog(audit_files, config.node_id) if admin_host and audit_files is not None else None
         self._admin_http = AdminHttp(self, admin_host, admin_port, keys=admin_keys,
-                                     wall_s=lambda: self._wall() / 1000.0) if admin_host else None
+                                     wall_s=lambda: self._wall() / 1000.0, audit=self._audit) if admin_host else None
+        for note in self._audit.notes if self._audit is not None else ():
+            self._sink.log({"event": "audit", "node": config.node_id, "note": note})
         self.stopped_reason: str | None = None
         self._stats = collections.Counter()
         self._stats["recovered_entries"] = len(restored.log) if restored is not None else 0  # log entries read back from disk at start
@@ -167,6 +174,7 @@ class NodeRuntime:
         if problem is not None:
             raise RecoveryError(problem)
         restored, state = rebuilt
+        options.setdefault("audit_files", files)  # the audit file goes on the same disk as the store
         runtime = cls(config, recovered.store, transport, restored=restored, state=state, last_current_ms=recovered.last_current_ms, **options)
         runtime._files = files
         for note in recovered.notes:

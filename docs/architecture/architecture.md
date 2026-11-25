@@ -60,7 +60,8 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Done (WP2.1): records, log segments, `hardstate`, snapshots, `hint`, `meta` and the recovery of DS-03 6.5. Compaction comes with catch-up (L4) |
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Administrative requests and answers: JSON to typed operations and outcomes to HTTP answers (DS-03 7.1) | Done (#54) |
-| `core/auth.py` | C7 | Signed requests, the key file, identities and grants of DS-03 8.2 to 8.4. The endpoint calls it with the headers and the clock (section 5, step 1) | Layer L5. Done (WP5.1); the audit record comes in WP5.3 |
+| `core/auth.py` | C7 | Signed requests, the key file, identities and grants of DS-03 8.2 to 8.4. The endpoint calls it with the headers and the clock (section 5, step 1) | Layer L5. Done (WP5.1) |
+| `core/audit.py` | C7 | The audit record of DS-03 8.5, its hash chain and the check that finds where the chain breaks (section 5, step 5) | Layer L5. Done (WP5.3) |
 | `core/canonical.py` | | Canonical JSON of DS-03 section 5.1, shared by C4, C6, C7 and C8 | Done |
 | `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
 | `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` and `ports/filestore.py` done |
@@ -70,6 +71,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `adapters/tcptransport.py`, `server.py`, `deploy.py`, `Dockerfile`, `control.py`, `livecluster.py`, `scenario_live.py`, `scenario_process.py` | A2, A3, T3 | The deployed service: the `Transport` over TCP with length-prefixed frames, one node as a process (`python -m p18.adapters.server`), and the launcher that starts a group as plain Docker containers on one network. Standard library only; [operations](../operations.md). `control.py` is the channel a node has only when started for tests (`--faults`): faults, status and DNS observation. `livecluster.py` drives a group of such processes, and `scenario_live.py` runs the scenario files on it at level 3 | Done |
 | `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1), `storage_fs.py` done (WP2.2), `admin_http.py` done (#54) and takes signed requests with a key file (WP5.2); `observability.py` in layer L5 |
 | `adapters/admin_client.py`, `admin_keys.py` | A4 | The signing client, which checks every answer signature, and the tool that makes and removes keys (DS-03 8.2, 8.3) | Done (WP5.2) |
+| `adapters/audit_log.py`, `audit_check.py` | A4 | The node's audit file, flushed before each answer, and the tool that checks its chain (DS-03 8.5) | Done (WP5.3) |
 
 ### 2.2 One node at run time
 
@@ -131,7 +133,7 @@ All durations are integers in milliseconds unless the name ends in `_us`. Every 
 | `Transport` | `send(dst: str, frame: bytes) -> None` | Best effort. May drop, delay, duplicate or reorder. Never blocks. Inbound frames arrive as events, not by a call |
 | `FileStore` | `read(path) -> bytes or None`, `append(path, data) -> None`, `flush(path) -> None`, `replace(path, data) -> None` (atomic and durable, directory included), `list(prefix) -> [str]`, `remove(path) -> None`, `truncate(path, size) -> None` | Files under the node's data directory. `flush` returns after `fsync` |
 | `RaftStorage` | `save_hard_state(term, voted_for)`, `replace_log_suffix(from_index, entries)` | In `ports/raft.py`. Durable when the call returns. C6 implements it on `FileStore`. Raft only writes: the node reads the state back with the recovery of DS-03 6.5 and passes it to the `RaftNode` constructor as `Restored` (term, vote, log, and `applied`, the index up to which its state machine already holds the entries) |
-| `Sink` | `log(record)`, `metric(name, value, labels)` | Structured logs and metrics. The core never formats or ships them (R10). `JsonlSink` writes the events (`role`, `divergence`, `divergence_cleared`, `stop`, `recovery`) as JSON lines with the clock of the node, one file per node, and counts the metrics; it never blocks and never raises |
+| `Sink` | `log(record)`, `metric(name, value, labels)` | Structured logs and metrics. The core never formats or ships them (R10). `JsonlSink` writes the events (`role`, `divergence`, `divergence_cleared`, `stop`, `recovery`, `snapshot`, `snapshot_installed`, and `op`, one record for each step of an operation: `appended` on the leader, `applied` on every node, `replied` on the node that took the request, all with the client's `op_id` so one change can be followed across the nodes, R10.2) as JSON lines with the clock of the node, one file per node, and counts the metrics; it never blocks and never raises |
 
 ### 3.2 Events in and actions out
 
