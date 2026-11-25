@@ -42,6 +42,34 @@ def bad(**changes):
     return obj
 
 
+class ExclusiveCheckTest(unittest.TestCase):
+    SPEC = {"check": "exclusive", "ids": ["a", "b"], "winner": {"status": "accepted"}, "loser": {"status": "rejected", "code": "cname_conflict"}}
+
+    def parse(self, **changes):
+        obj = copy.deepcopy(GOOD)
+        obj["expect"] = [{**self.SPEC, **changes}]
+        return parse_scenario(obj)[1]
+
+    def test_a_good_one_parses(self):
+        self.assertIsNone(self.parse())
+
+    def test_ids_are_two_or_more_different_strings(self):
+        for ids in (["a"], [], ["a", "a"], ["a", 1], "ab", None):
+            self.assertIn("ids is a list of two or more", self.parse(ids=ids) or "", ids)
+
+    def test_the_outcomes_are_objects_with_a_status_and_or_a_code_and_nothing_else(self):
+        for role in ("winner", "loser"):
+            for value in ({}, "accepted", {"status": "maybe"}, {"colour": "red"}, None):
+                self.assertIsNotNone(self.parse(**{role: value}), (role, value))
+        self.assertIsNone(self.parse(loser={"code": "cname_conflict"}))
+
+    def test_every_field_is_required(self):
+        for key in ("ids", "winner", "loser"):
+            obj = copy.deepcopy(GOOD)
+            obj["expect"] = [{k: v for k, v in self.SPEC.items() if k != key}]
+            self.assertIsNotNone(parse_scenario(obj)[1], key)
+
+
 class ParseTest(unittest.TestCase):
     def test_the_example_of_the_test_plan_is_a_scenario(self):
         scenario, error = parse_scenario(GOOD)

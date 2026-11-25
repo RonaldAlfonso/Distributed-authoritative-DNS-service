@@ -242,5 +242,56 @@ class AnswerTest(unittest.TestCase):
         json.dumps(body)  # and it is JSON
 
 
+class OperationToTextTest(unittest.TestCase):
+    """``operation_to_text`` is the inverse of ``parse_operation``: what a client sends over HTTP for an operation it holds as a value."""
+
+    def round_trip(self, op):
+        back, error = admin.parse_operation(admin.operation_to_text(op))
+        self.assertIsNone(error)
+        self.assertEqual(back, op)
+        text = json.dumps(admin.operation_to_text(op))
+        self.assertEqual(admin.parse_operation(json.loads(text))[0], op, "and after it went through JSON")
+
+    def test_every_kind_of_operation_comes_back_as_it_went(self):
+        soa = SOA(n("ns1.example.com."), n("hostmaster.example.com."), 0, 3600, 600, 86400, 60)
+        self.round_trip(ok(ops.make_create_zone(ZONE, soa, 300, [n("ns1.example.com."), n("ns2.example.com.")], 120)))
+        self.round_trip(ok(ops.make_delete_zone(ZONE)))
+        self.round_trip(ok(ops.make_delete_zone(ZONE, 7)))
+        self.round_trip(ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(b"\x0a\x00\x00\x01"), A(b"\x0a\x00\x00\x02")])), 4)))
+        self.round_trip(ok(ops.make_delete_rrset(ZONE, ok(ops.make_delete(n("www.example.com."), TYPE_A)))))
+        self.round_trip(ok(ops.make_batch(ZONE, [ok(ops.make_put(n("a.example.com."), TYPE_A, 60, [A(b"\x01\x02\x03\x04")])), ok(ops.make_delete(n("b.example.com."), TYPE_TXT))], 9)))
+
+    def test_every_record_type_the_interface_stores_comes_back_as_it_went(self):
+        values = {TYPE_A: [A(b"\xc0\x00\x02\x01")], TYPE_AAAA: [AAAA(bytes(range(16)))], TYPE_CNAME: [NameData(n("target.example.com."))], TYPE_NS: [NameData(n("ns9.example.com."))],
+                  TYPE_MX: [MX(10, n("mail.example.com.")), MX(20, n("mail2.example.com."))], TYPE_TXT: [TXT((b"v=spf1 -all",)), TXT((b"two", b"parts"))]}
+        for rtype, rdata in values.items():
+            self.round_trip(ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("x.example.com."), rtype, 30, rdata)))))
+
+    def test_text_with_quotes_backslashes_spaces_and_any_byte_comes_back_as_it_went(self):
+        rng = random.Random(5)
+        for _ in range(200):
+            raw = bytes(rng.randrange(256) for _ in range(rng.randrange(1, 60)))
+            self.round_trip(ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("t.example.com."), TYPE_TXT, 30, [TXT((raw,))])))))
+        for raw in (b'say "hi"', b"back\\slash", b"; not a comment", b"a b  c", b"\xff\x00\x01", b"x" * 200):
+            self.round_trip(ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("t.example.com."), TYPE_TXT, 30, [TXT((raw,))])))))
+
+    def test_the_operations_a_scenario_makes_come_back_as_they_went(self):
+        from p18.core import scenario_ops
+
+        load = {"writes_per_s": 10, "queries_per_s": 10, "names": ["www.example.test.", "m.example.test."], "pairs": True}
+        zone = scenario_ops.setup_zone(load, [])
+        self.round_trip(scenario_ops.create_zone_op({"zone": "example.test."})[0])
+        for k in range(1, 30):
+            self.round_trip(scenario_ops.load_request(load, zone, k)[0])
+        for kind, value in (("A", "192.0.2.7"), ("CNAME", "www.example.test."), ("TXT", "hello")):
+            self.round_trip(scenario_ops.write_op({"zone": "example.test.", "name": "x.example.test.", "type": kind, "value": value}, 1)[0])
+
+    def test_the_names_are_absolute_so_the_zone_of_the_operation_does_not_change_what_they_mean(self):
+        op = ok(ops.make_put_rrset(ZONE, ok(ops.make_put(n("www.example.com."), TYPE_CNAME, 60, [NameData(n("example.com."))]))))
+        text = admin.operation_to_text(op)
+        self.assertEqual(text["name"], "www.example.com.")
+        self.assertEqual(text["rdata"], ["example.com."])
+
+
 if __name__ == "__main__":
     unittest.main()
