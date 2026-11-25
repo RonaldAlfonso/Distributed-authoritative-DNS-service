@@ -10,13 +10,15 @@ HTTP/1.1 with JSON bodies, on its own port, so that DNS keeps answering when adm
 | ``GET /v1/zones/{zone}``  | The content and version of one zone                          | read on that zone       |
 | ``GET /v1/status``        | Role, regime, applied index, zones, divergent zones, counters | read on some zone       |
 
-**Signed requests** (DS-03 8.2 to 8.4). Given the identities of ``admin-keys.json`` (``keys``), the server takes only
-signed requests, and may listen on any address. Each request goes through, in order: the size of the body (413, before
-it is read), ``p18.core.auth.authenticate`` with the node's wall clock (401 ``unauthenticated`` or ``bad_time``), the
-route and the JSON, then the grant of the identity for the zone and the kind of request (403 ``forbidden``). The
-identity is the principal written into the entry. The answer to every correctly signed request carries
-``X-P18-Response-Signature``. The grant is checked on the node that receives the request, before it reaches the core:
-on the leader that is before the entry is appended (DS-03 8.3), and any other node refuses a write anyway.
+**Signed requests** (DS-03 8.2 to 8.6). Given the identities of ``admin-keys.json`` (``keys``), the server takes only
+signed requests, and may listen on any address. Each request goes through, in order: the address (429
+``rate_limited`` for one minute after 20 failed authentications from it in a minute, with nothing read or checked),
+the size of the body (413, before it is read), ``p18.core.auth.authenticate`` with the node's wall clock (401
+``unauthenticated`` or ``bad_time``), the route and the JSON, then the grant of the identity for the zone and the
+kind of request (403 ``forbidden``). The identity is the principal written into the entry. The answer to every
+correctly signed request carries ``X-P18-Response-Signature``. The grant is checked on the node that receives the
+request, before it reaches the core: on the leader that is before the entry is appended (DS-03 8.3), and any other
+node refuses a write anyway.
 
 **Audit** (DS-03 8.5). With an ``AuditLog`` every request gets one record, refused and unauthenticated ones included,
 written and flushed before the answer goes out; if it cannot be written the answer is 500. Every method goes through
@@ -116,6 +118,8 @@ class AdminHttp:
             raise ValueError("without a key file the administrative interface listens on the loopback address only")
         self._runtime, self._principal, self._write_timeout, self._max_body = runtime, principal, write_timeout, max_body
         self._keys, self._wall_s, self._audit = keys, wall_s, audit
+        self._failures = auth.FailureLimit()  # failed authentications per address (DS-03 8.6)
+        self._failures_lock = threading.Lock()  # requests are answered on several threads
         self._server = ThreadingHTTPServer((host, port), self._handler())
         self._server.daemon_threads = True
         self._server.timeout = 0.1  # how long ``handle_request`` waits, so the loop below sees the stop signal
@@ -194,7 +198,15 @@ class AdminHttp:
 
     def _answer(self, request, route):
         """``(status, body, signer)`` for one request. ``signer(status, data)`` signs the answer, and is None unless
-        the request was correctly signed: a node never signs for a client that could not prove it holds a key."""
+        the request was correctly signed: a node never signs for a client that could not prove it holds a key.
+
+        With keys, an address that failed too often is refused first, before anything is read or checked."""
+        now, address = self._wall_s(), request.client_address[0]
+        if self._keys is not None:
+            with self._failures_lock:
+                blocked = self._failures.blocked(address, now)
+            if blocked:
+                return admin.refusal_response(auth.RATE_LIMITED) + (None,)
         body, refused = self._read_body(request)
         if refused is not None:
             return refused + (None,)
@@ -204,7 +216,10 @@ class AdminHttp:
         headers = request.headers
         verdict = auth.authenticate(self._keys, request.command, request.path, headers.get(auth.HEADER_KEY),
                                     headers.get(auth.HEADER_TIME), headers.get(auth.HEADER_SIGNATURE), body,
-                                    self._wall_s(), self._max_body)
+                                    now, self._max_body)
+        if verdict.code in (auth.UNAUTHENTICATED, auth.BAD_TIME):
+            with self._failures_lock:
+                self._failures.failed(address, now)
         request.audit_info["key"] = verdict.key_id  # the key ID claimed, when well formed
         request.audit_info["principal"] = verdict.identity.principal if verdict.identity is not None else None
         signer = None
