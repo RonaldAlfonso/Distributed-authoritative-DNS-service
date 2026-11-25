@@ -100,6 +100,56 @@ class RayCase(unittest.TestCase):
         return len({repr(r) for r in reads}) == 1
 
 
+@unittest.skipUnless(HAS_RAY, "Ray is not installed")
+class PortTakenTest(unittest.TestCase):
+    """The ports of a node are free when they are chosen, but another process may take one before the actor binds it. The node is then given new ports
+    and started again, so that a start does not fail for a race that is not the fault of anyone (it was seen in a machine with many ports in use)."""
+
+    def test_a_node_whose_dns_port_was_taken_is_started_on_another_port_and_the_group_works(self):
+        import socket
+
+        from p18.adapters.cluster import RayCluster, free_ports
+
+        held_udp, held_tcp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(held_udp.close)
+        self.addCleanup(held_tcp.close)
+        held_udp.bind(("127.0.0.1", 0))
+        taken = held_udp.getsockname()[1]
+        held_tcp.bind(("127.0.0.1", taken))
+        held_tcp.listen(1)
+        free = free_ports(2)
+        cluster = RayCluster(3, cluster="porttaken", raft_config=FAST, dns_ports=[taken] + free)
+        try:
+            cluster.start()
+            self.assertNotEqual(cluster.dns_port("n0"), taken, "the node got new ports")
+            self.assertEqual(cluster.dns_port("n1"), free[0], "the others kept theirs")
+            self.assertTrue(cluster.wait_until(lambda: cluster.leader() is not None and cluster.all_fresh(), 30))
+            self.assertEqual(cluster.status("n0")["regime"], "fresh")
+        finally:
+            cluster.shutdown()
+
+    def test_an_error_that_is_not_a_taken_port_is_not_hidden(self):
+        from p18.adapters.cluster import RayCluster
+
+        cluster = RayCluster(3, cluster="notaport", raft_config=FAST)
+        cluster.PORT_TRIES = 2
+        original = cluster._create
+
+        class Broken:
+            class ping:
+                @staticmethod
+                def remote():
+                    raise RuntimeError("some other failure")
+
+        try:
+            cluster.start = lambda timeout=60.0: None
+            cluster.actors = {i: Broken() for i in cluster.ids}
+            with self.assertRaises(RuntimeError):
+                cluster._wait_for_actors(2.0)
+        finally:
+            cluster._create = original
+
+
 class HealthyClusterTest(RayCase):
     def test_a_node_not_started_for_fault_injection_refuses_fault_commands(self):
         answer = self.cluster.fault(self.cluster.ids[0], {"do": "pause"})
