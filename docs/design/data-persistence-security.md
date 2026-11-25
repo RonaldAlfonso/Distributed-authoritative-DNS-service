@@ -258,6 +258,7 @@ HTTP/1.1 with JSON bodies. Both the Python `http.server` and the Go `net/http` m
 | `GET /v1/ops/{id}` | State of an operation: accepted, rejected, or not found, with version and index. This is how an administrator resolves an Unknown (R5.1) | Any node, from its deduplication table. It may be behind |
 | `GET /v1/zones` and `GET /v1/zones/{zone}` | The zones and the content and version of one (R1.4) | Any node, with its regime |
 | `GET /v1/status` | Role, regime, applied index, zone versions and the zone states of DS-02 4.5, with reasons (R7.1, R10.3) | Any node, in every regime |
+| `GET /v1/metrics` | The metrics of the node as one JSON object (R10.1): role, term, indexes, recovery time, the lag of each follower on the leader, the state of each zone with its reason and when it began, queries by RCODE and the share answered with authority, operations by outcome, queues, drops and `fsync` time. Counts are since the process started | Any node, in every regime. Needs `read` on some zone, like `/v1/status` |
 
 | Outcome | HTTP status |
 |---------|-------------|

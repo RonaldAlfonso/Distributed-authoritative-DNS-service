@@ -68,7 +68,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator. Nodes keep their state with the store on `MemFileStore`, and a crash is a power cut | Done (spike) |
 | `adapters/storage_mem.py` | | `FileStore` in memory that knows what a crash keeps, for tests and the simulator | Done |
 | `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
-| `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1), `storage_fs.py` done (WP2.2), `admin_http.py` done (#54) and takes signed requests with a key file (WP5.2); `observability.py` in layer L5 |
+| `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1), `storage_fs.py` done (WP2.2), `admin_http.py` done (#54) and takes signed requests with a key file (WP5.2); `observability.py` done (L5): `GET /v1/metrics` and the reader of the event files (section 3.1); the core adds to its status `zone_states` (`core/zonestate.py`, DS-02 4.5), `replication` (the lag of each follower, on the leader), `recovery_ms`, `base` and `last_snapshot`, and the front end counts `aa_answers` |
 | `adapters/admin_client.py`, `admin_keys.py` | A4 | The signing client, which checks every answer signature, and the tool that makes and removes keys (DS-03 8.2, 8.3) | Done (WP5.2) |
 | `adapters/audit_log.py`, `audit_check.py` | A4 | The node's audit file, flushed before each answer, and the tool that checks its chain (DS-03 8.5) | Done (WP5.3) |
 

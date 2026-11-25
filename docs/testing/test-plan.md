@@ -206,9 +206,11 @@ The nodes write structured events (`events.jsonl`) and counters through the sink
 | Metric | Source |
 |--------|--------|
 | Time from Accepted to visible, per node | Client history (the time of the Accepted reply, then the first SOA serial at or above the version on each node, polled every 20 ms) |
-| Replication lag in entries, per node | Status view: `commit_index − applied_index` |
+| Replication lag in entries, per node | Status view: `commit_index − applied_index`; on the leader `replication` gives the lag of each follower (`GET /v1/metrics`) |
 | Zone version per node, role, term, regime, `last_current` | Status view |
-| Share of answers with AA, by regime | Counters by RCODE, AA and regime |
+| State of each zone, with reason and when it began (R7.1) | Status view `zone_states` (DS-02 4.5) |
+| Share of answers with AA, by regime | Counters by RCODE, AA and regime; the node's own total is `queries.aa_share` of `GET /v1/metrics` |
+| Propagation of one change, per node | The `op` events: from `appended` on the leader to `applied` on each node, by `op_id` (`python -m p18.adapters.observability`) |
 | Time from a fault to a state change | The fault log against the status samples |
 | Recovery time | From `restart` to the first status sample that says Fresh |
 | Frames dropped, queue sizes, `fsync` time | Counters |
