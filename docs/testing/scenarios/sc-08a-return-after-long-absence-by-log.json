@@ -2,6 +2,10 @@
   "name": "SC-08a a node is away for longer than W and catches up from the log of the leader",
   "nodes": 3,
   "seed": 40,
+  "fault_ids": [
+    "F2",
+    "F7"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

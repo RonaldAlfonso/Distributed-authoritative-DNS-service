@@ -2,6 +2,10 @@
   "name": "SC-11a a follower is paused for three seconds",
   "nodes": 3,
   "seed": 10,
+  "fault_ids": [
+    "F3",
+    "F11"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

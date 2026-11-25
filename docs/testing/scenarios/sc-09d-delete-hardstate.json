@@ -2,6 +2,9 @@
   "name": "SC-09d the hardstate is deleted and the node refuses to start",
   "nodes": 3,
   "seed": 32,
+  "fault_ids": [
+    "F2"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

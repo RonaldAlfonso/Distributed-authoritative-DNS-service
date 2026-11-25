@@ -2,6 +2,9 @@
   "name": "SC-12b the leader is flooded with administrative requests",
   "nodes": 3,
   "seed": 13,
+  "fault_ids": [
+    "F16"
+  ],
   "levels": [
     3
   ],

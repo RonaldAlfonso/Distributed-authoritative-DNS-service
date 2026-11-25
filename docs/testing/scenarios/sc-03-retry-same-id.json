@@ -2,6 +2,9 @@
   "name": "SC-03 the administrator retries the same operation",
   "nodes": 3,
   "seed": 3,
+  "fault_ids": [
+    "F9"
+  ],
   "params": {
     "stale_window_ms": 5000
   },

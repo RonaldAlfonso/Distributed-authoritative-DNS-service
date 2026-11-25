@@ -93,7 +93,7 @@ The BIND experiment of SA-03 ([bind_experiment.py](../state-of-the-art/experimen
 
 ### 5.1 Scenario file
 
-A scenario is a JSON file. A runner executes it on the simulator or on Ray. JSON is chosen because the standard library reads it in both languages.
+A scenario is a JSON file. A runner executes it on the simulator or on Ray. JSON is chosen because the standard library reads it in both languages. A scenario names, in `fault_ids`, the scenarios of the course's library (F0 to F21) that it exercises, so that results are comparable with other projects; the table is in `docs/testing/scenarios/README.md`.
 
 ```json
 {
@@ -140,6 +140,8 @@ Expected results follow DS-02 sections 4 to 6 and the expected outcomes of ADR 0
 | SC-11 | Process pause | `SIGSTOP` a follower for 3 s, then `SIGCONT`. Then the same on the leader | A paused follower resumes not Fresh until it hears a leader. A paused leader resumes, finds it has no majority acknowledgements, steps down and does not serve as Fresh. No answer claims Fresh with data older than the slack of INV-6 | R6 |
 | SC-13 | A failing and a slow disk | (a) After 5 more writes, every write of a follower fails (`fail_after`). (b) Every flush of a follower takes 250 ms longer (`slow`) | (a) The node stops, says why in its status view, and its data goes Stale and then Expired (SERVFAIL, EDE 24). The others go on. (b) Replication of that node slows and queries are not affected: a slow disk slows replication, never queries [AR 2.2] | R3.12, R7 |
 | SC-12 | Overload of one node | Flood one node with queries (DNS-35) and with administrative requests | That node refuses explicitly and keeps its bounded queues. Replication and the other nodes are not affected. It recovers when the flood ends | R3.12 |
+| SC-00 | Baseline (F0) | A healthy group of three with writes and queries and no fault | The invariants hold, every node answers with AA in the Fresh regime, a change is visible on every node (p99 at most 500 ms) and the nodes converge |
+| SC-14 | Two failures at once | (a) Two followers of a group of five crash at once. (b) The leader and a follower of a group of five crash at once | The service goes on: the three that remain answer with AA, writes are accepted (after an election in (b), within 3.5 s), the leader of (a) stays Fresh, and when the two nodes are started again the group converges. With three of five down there is no majority and the scenario fails (tested) |
 
 All scenarios run at level 2 and at level 3, with three exceptions: the points `after_commit` and `after_apply` of SC-07 exist only in the simulator, and SC-12 and SC-13b (a flood, a slow disk) need sockets and real time and run only on Ray. SC-11 on a Ray actor is a cooperative pause: the loop and the answers of the node stop and frames wait in its inbox, because a real `SIGSTOP` of a worker would make Ray think it died (this settles [AR Q24]). SC-07 on Ray ends the process at the point, as `kill -9`, and the bytes it had written stay in the page cache: it tests a node that dies there, and the simulator is where the unflushed bytes are lost. The files are in `docs/testing/scenarios/`, with the README that fixes their fields.
 

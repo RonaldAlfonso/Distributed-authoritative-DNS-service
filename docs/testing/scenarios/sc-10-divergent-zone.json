@@ -2,6 +2,7 @@
   "name": "SC-10 a record changes on one node without a new version",
   "nodes": 3,
   "seed": 9,
+  "fault_ids": [],
   "params": {
     "stale_window_ms": 5000
   },

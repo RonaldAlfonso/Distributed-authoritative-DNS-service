@@ -82,6 +82,7 @@ The directory of a chaos run that passed is deleted unless `--keep-passing`; the
 | `name` | Text shown in the report |
 | `nodes` | Group size, 1 to 9 |
 | `seed` | Fixes the whole run at level 2 (default 0) |
+| `fault_ids` | The scenarios of the course's library (F0 to F21) that this one exercises, for example `["F5", "F7"]`; empty or absent for a scenario of our own that the library has no id for (SC-10, a divergent zone). Written into `scenario.json` and `verdict.json` of every run, so that results can be compared with other projects. See "The course library" below |
 | `levels` | Where it runs: `[2]`, `[3]` or `[2, 3]` (default both). A scenario with a `flood` is `[3]`: the simulator has no sockets or queues to overload. A runner given a file that is not for its level says so; the command line skips it |
 | `params` | Raft parameters in ms: `heartbeat_ms`, `election_min_ms`, `election_max_ms`, `lease_ms`, `stepdown_ms`, `stale_window_ms`, plus `max_batch`. The rest keep the defaults of DS-02 section 3 |
 | `setup` | Actions at the start: `create_zone`, `write`. A `create_zone` is sent again until the group takes it. A `write` is sent once, to the leader, so give it a time after the zone exists (the files use 800 ms) |
@@ -156,10 +157,37 @@ the simulator's own checks, which see the whole system, are added on top.
 | INV-7 | One leader per term; a node first seen as leader has a log that reaches every index committed before |
 | INV-8 | The SOA serial of a node never goes down while it runs. After a restart it may go back by the lag of its commit hint (DS-03 6.3): not to anything committed more than τ plus 500 ms before its last answer |
 
+## The course library
+
+The course keeps a library of fault and workload scenarios with stable ids, so that experiments are comparable between projects. Each file here names the ones it exercises in `fault_ids`:
+
+| Id | Scenario of the library | Files |
+|----|-------------------------|-------|
+| F0 | Baseline | `sc-00` |
+| F1 | Single process crash | `sc-02`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-13a`, `sc-14a`, `sc-14b` |
+| F2 | Crash and restart | `sc-01`, `sc-07a` to `sc-07h`, `sc-08a`, `sc-08b`, `sc-09a` to `sc-09e`, `sc-14a`, `sc-14b` |
+| F3 | Slow node | `sc-11a`, `sc-11b`, `sc-13b` |
+| F4 | Packet loss | `sc-06` |
+| F5 | Minority partition | `sc-05a`, `sc-05b` |
+| F6 | Symmetric application partition | `sc-05c` |
+| F7 | Heal and reconcile | `sc-05a` to `sc-05c`, `sc-08a`, `sc-08b` |
+| F8 | Lost response after a successful effect | `sc-03b` |
+| F9 | Duplicate request delivery | `sc-03`, `sc-03b`, `sc-06` |
+| F11 | Stale replica read | `sc-05a` to `sc-05c`, `sc-11a`, `sc-11b` |
+| F12 | Concurrent conflicting writes | `sc-04` |
+| F15 | Leader failure | `sc-02`, `sc-05a`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-11b`, `sc-14b` |
+| F16 | Overload | `sc-12a`, `sc-12b` |
+| F20, F21 | Unauthorized operation, replay of an authenticated mutation | the security cases SEC-01 to SEC-10 of the test plan (tests, not scenario files) |
+
+Not used, because the design has no such mechanism: F10 (stale discovery: the group is static), F13 and F14 (two-phase commit: an operation changes one zone and is one entry of the log), F17 (retry amplification), F18 (churn: no dynamic membership) and F19 (CRDTs: one order of writes, given by the leader). `sc-10` has no id: a zone that diverges silently on one node is a scenario of this project, which the library has no id for.
+
+**Two failures at once.** `sc-14a` (two followers of five) and `sc-14b` (the leader and a follower of five) are the level-two fault tolerance that the final examination asks for: the service goes on answering, a write is accepted by the three that remain, and when the two nodes are started again they catch up. A group of three has one failure to give, which is why the group of the service is five; a test shows that a third failure in `sc-14a` makes the scenario fail.
+
 ## The files
 
 | File | Case |
 |------|------|
+| `sc-00-baseline` | SC-00: a healthy group with load and no fault: the reference run (F0) |
 | `sc-01-follower-restart` | SC-01 |
 | `sc-02-leader-crash` | SC-02 |
 | `sc-03-retry-same-id` | SC-03: retries in parallel, later, after a leader change, and with another content |
@@ -172,6 +200,7 @@ the simulator's own checks, which see the whole system, are added on top.
 | `sc-08a` | SC-08: a node is away for longer than W and the leader still holds the log: it restarts Expired (SERVFAIL, EDE 24) because the hint says how long it was away, catches up from the log and installs no snapshot |
 | `sc-08b` | SC-08: the group compacts its log while a node is away: the node installs a snapshot, then the entries after it |
 | `sc-09a`, `sc-09b`, `sc-09c`, `sc-09d`, `sc-09e` | SC-09: the last record is cut and the node starts; a byte of the log is changed and it refuses with `damaged_log`; the newest snapshot is damaged and the node starts from the older one and the log; the hardstate is deleted and it refuses with `damaged_hardstate`; every snapshot is damaged on a log that starts late and it refuses with `damaged_snapshot`. The others keep the majority and keep answering |
+| `sc-14a`, `sc-14b` | SC-14: two nodes of five crash at once (two followers; the leader and a follower), the service goes on, and both catch up when they return |
 | `sc-13a`, `sc-13b` | SC-13: the disk of a follower fails (the node stops with the reason and its data expires); the disk of a follower is slow (replication slows, queries do not; Ray only) |
 | `sc-10-divergent-zone` | SC-10, up to the point of marking the zone, and that another zone of the same node is not affected; the return to Current needs `InstallSnapshot` |
 | `sc-11a-paused-follower`, `sc-11b-paused-leader` | SC-11. They are also the regression test of a rule found by the first chaos run on Ray: a frame is handled with the time it arrived, not the time the loop takes it, so a heartbeat that queued up in a paused process has expired when it is read (a fault the simulator reproduces: `NodeSim(arrival_stamps=False)` makes both scenarios fail INV-6) |
