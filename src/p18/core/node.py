@@ -201,6 +201,7 @@ class NodeCore:
         self._started_at = 0.0  # for the state of a zone (zonestate): when the node started, when the current run of being fresh began,
         self._fresh_since: float | None = None  # when each divergence was found, and the wall clock minus the monotonic one
         self._divergent_since: dict = {}
+        self._first_fresh_at: float | None = None  # when the node was first fresh since it started: ``recovery_ms`` of the status is the time it took
         self._wall_offset: float | None = None
 
     # --- the interface -----------------------------------------------------------------------
@@ -347,6 +348,11 @@ class NodeCore:
                 "fresh_until": view.fresh_until,
                 "divergent": sorted(z.to_text() for z in self.divergent),
                 "zones": self.state.digests(),
+                "base": self.raft.base,
+                "last_snapshot": self._last_snapshot,
+                "recovery_ms": None if self._first_fresh_at is None else int(self._first_fresh_at - self._started_at),
+                "replication": {peer: {"match_index": match, "lag_entries": max(0, self.raft.last_index() - match)}
+                                for peer, match in sorted(self.raft.match_index.items())} if self.raft.role == raft.LEADER else {},
                 "zone_states": {text: z.as_dict() for text, z in self._zone_states(now, view).items()},
                 "counters": {_counter_name(k): v for k, v in self.counters.items()},
             }
@@ -520,6 +526,8 @@ class NodeCore:
             self._starting = False
             if not self._was_fresh:
                 self._fresh_since = now
+                if self._first_fresh_at is None:
+                    self._first_fresh_at = now
         previous = self._view
         signature = (self.state.generation, frozenset(self.divergent), self._starting, fresh_until, fresh)
         due = previous is not None and fresh and now - previous.last_current >= self.cfg.view_refresh_ms
