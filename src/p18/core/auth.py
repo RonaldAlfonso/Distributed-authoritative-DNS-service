@@ -56,6 +56,12 @@ TIME_WINDOW_S = 300  # F of DS-03 8.4, the tolerance RFC 8945 recommends
 TOO_LARGE = "too_large"
 UNAUTHENTICATED = "unauthenticated"
 BAD_TIME = "bad_time"
+RATE_LIMITED = "rate_limited"
+
+FAILURES_ALLOWED = 20  # DS-03 8.6: after this many failed authentications from one address in a window...
+FAILURE_WINDOW_S = 60  # ...of one minute...
+BLOCK_S = 60  # ...the address gets rate_limited for one minute, with no signature checked
+MAX_ADDRESSES = 4096  # addresses watched at once, so that many addresses cannot make the table grow without end
 
 FORMAT_VERSION = 1
 SECRET_BYTES = 32
@@ -164,6 +170,66 @@ def _form_problem(method, target, time_text, key_id) -> str | None:
 
 def _hmac(secret: bytes, text: bytes) -> str:
     return hmac.new(secret, text, hashlib.sha256).hexdigest()
+
+
+# --- limits on failed requests (DS-03 8.6) -------------------------------------------------------
+
+
+class FailureLimit:
+    """Failed authentications per remote address [DS-03 8.6].
+
+    After ``limit`` failures from one address within ``window_s`` seconds, the address is blocked for ``block_s``
+    seconds: the endpoint answers ``rate_limited`` to it at once, without reading the body or checking a signature.
+    That bounds the cost of guessing a key and of a flood of bad signatures. Other addresses are not affected. When
+    the block ends, the count starts again from zero.
+
+    The time is a value given by the caller, so the rule is the same on every run. Not thread-safe: the endpoint
+    holds a lock around it. At most ``max_addresses`` addresses are watched: past that, those whose failures are
+    old are forgotten first, then the ones watched longest.
+    """
+
+    def __init__(self, limit: int = FAILURES_ALLOWED, window_s: float = FAILURE_WINDOW_S, block_s: float = BLOCK_S,
+                 max_addresses: int = MAX_ADDRESSES) -> None:
+        self._limit, self._window_s, self._block_s, self._max = limit, window_s, block_s, max_addresses
+        self._failures: dict = {}  # address -> times of its recent failures, oldest first (at most limit - 1)
+        self._blocked: dict = {}  # address -> time at which its block ends
+
+    def blocked(self, address: str, now_s: float) -> bool:
+        """Whether requests from ``address`` are refused now."""
+        until = self._blocked.get(address)
+        if until is None:
+            return False
+        if now_s < until:
+            return True
+        del self._blocked[address]
+        return False
+
+    def failed(self, address: str, now_s: float) -> bool:
+        """Count one failed authentication from ``address``. Returns True if it blocks the address."""
+        recent = [t for t in self._failures.pop(address, ()) if t > now_s - self._window_s]
+        recent.append(now_s)
+        if len(recent) >= self._limit:
+            self._blocked[address] = now_s + self._block_s
+        else:
+            self._failures[address] = recent  # re-inserted, so the dict stays ordered by last failure
+        self._bound(now_s)
+        return address in self._blocked
+
+    def watched(self) -> int:
+        """How many addresses the limit remembers now."""
+        return len(self._failures) + len(self._blocked)
+
+    def _bound(self, now_s: float) -> None:
+        if self.watched() <= self._max:
+            return
+        for address in [a for a, until in self._blocked.items() if until <= now_s]:
+            del self._blocked[address]
+        for address in [a for a, times in self._failures.items() if times[-1] <= now_s - self._window_s]:
+            del self._failures[address]
+        while self.watched() > self._max and self._failures:
+            del self._failures[next(iter(self._failures))]  # the address whose last failure is the oldest
+        while self.watched() > self._max:
+            del self._blocked[next(iter(self._blocked))]
 
 
 # --- identities and grants (DS-03 8.3) -----------------------------------------------------------
