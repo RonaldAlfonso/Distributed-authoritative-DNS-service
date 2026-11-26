@@ -14,7 +14,7 @@ This document closes the technical details that the architecture needs: what a z
 ## 1. Sources and conventions
 
 - **Tags.** `[ADR]` is ADR 0001 and `[DS-02]` is the semantics document. `Rn` is a requirement of the [requirements document](../requirements/requirements-and-scope.md). `[D2 E1]`, `[D3 E2]` and similar tags point to entries of the [state-of-the-art surveys](../state-of-the-art/README.md). `[S1 §x]` is a published source from the list at the end. `[inferred]` marks our own reasoning. `[proposal]` marks a value or choice to be confirmed by tests or by the team.
-- **Constraint from the build rules.** Besides Ray, the first delivery uses only the Python standard library. Every mechanism below uses only `hashlib`, `hmac`, `zlib`, `json`, `os`, `http.server` and similar. The same mechanisms exist in the Go standard library.
+- **Constraint from the build rules.** Besides Ray, the first delivery uses only the Python standard library. Every mechanism below uses only `hashlib`, `hmac`, `zlib`, `json`, `os`, `socket`, `threading` and similar. The HTTP of section 7 is our own small server and client on sockets (`core/httpwire.py`, `adapters/httpserve.py`, `adapters/httpclient.py`), not `http.server` or `http.client`. The same mechanisms exist in the Go standard library.
 - **What is decided here.** The ADR and DS-02 left these open: the form of the zone version (Q12), the history kept for catch-up and the snapshot policy (Q3), the protocol and the security of the administrative interface (Q8, Q10), and the hash that detects divergence (Q14). Each has a proposal in the sections below, and section 10 lists what is still open.
 
 ## 2. Data model
@@ -250,7 +250,7 @@ A node that stopped for damage is reported by the status view with the reason (R
 
 ### 7.1 Protocol [proposal]
 
-HTTP/1.1 with JSON bodies. Both the Python `http.server` and the Go `net/http` modules provide it. It works with `curl` and with a test client of a few lines. The interface is a separate endpoint from the DNS port, so queries keep working when administration is down [A14 of the synthesis].
+HTTP with JSON bodies. The wire format is the plain HTTP/1.0 subset that `curl`, `http.client` and Go's `net/http` all speak (a request line, headers, a body of `Content-Length` bytes, one request for each connection; no chunked bodies, no keep-alive), written here on sockets with a fixed pool of workers and a bounded queue, so that a burst of requests waits or is refused and never makes a thread for each. When the queue is full the answer is 429 `rate_limited` at once. The same small server is rewritten for the Go delivery on `net.Listener`, or replaced by `net/http`, which provides the same format. It works with `curl` and with a test client of a few lines. The interface is a separate endpoint from the DNS port, so queries keep working when administration is down [A14 of the synthesis].
 
 | Request | Meaning | Answered by |
 |---------|---------|-------------|
