@@ -11,7 +11,6 @@ thing that must hold. A REFUSED that sheds load has no question section on purpo
 """
 from __future__ import annotations
 
-import http.client
 import json
 import subprocess
 import sys
@@ -23,6 +22,8 @@ from p18.core import ops
 from p18.core.codec import A, SOA, TYPE_A
 from p18.core.names import parse_name
 from p18.core.scenario_metrics import percentiles
+
+from . import httpclient
 
 ZONE = "example.test."
 WORKERS_LIMIT = 64
@@ -40,15 +41,13 @@ def _write_over_http(port: int, op_id: str, k: int) -> tuple:
     """One administrative write. Returns ``(seconds, accepted)``."""
     body = json.dumps({"id": op_id, "op": {"kind": "put_rrset", "zone": ZONE, "name": "w%d" % k, "type": "A", "ttl": 60, "rdata": ["10.%d.%d.%d" % (k >> 16 & 255, k >> 8 & 255, k & 255)]}})
     started = time.monotonic()
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-        conn.request("POST", "/v1/ops", body, {"Content-Type": "application/json"})
-        response = conn.getresponse()
-        data = json.loads(response.read() or b"{}")
-        conn.close()
-        accepted = response.status == 200 and data.get("status") == "accepted"
-    except (OSError, ValueError):
-        accepted = False
+    reply, _ = httpclient.call("127.0.0.1", port, "POST", "/v1/ops", [("Content-Type", "application/json")], body.encode("utf-8"), timeout=15)
+    accepted = False
+    if reply is not None:
+        try:
+            accepted = reply.status == 200 and json.loads(reply.body or b"{}").get("status") == "accepted"
+        except ValueError:
+            accepted = False
     return time.monotonic() - started, accepted
 
 

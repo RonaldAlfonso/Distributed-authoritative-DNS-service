@@ -213,6 +213,73 @@ class BadRequestsTest(HttpCase):
         self.assertLess(time.monotonic() - started, 3.0)
 
 
+class BackpressureTest(HttpCase):
+    """EXP-6 found that a thread for each request let sixteen writers starve the loop of the leader until it lost the leadership."""
+
+    def test_sixteen_writers_at_once_are_all_accepted_and_the_leader_keeps_leading(self):
+        import threading
+        post(self.leader, "create-1", CREATE)
+        term = call(self.leader, "GET", "/v1/status")[1]["term"]
+        threads_before, results = threading.active_count(), []
+
+        def writer(k):
+            for j in range(10):
+                results.append(post(self.leader, "w-%d-%d" % (k, j), put("h%d-%d" % (k, j), "10.0.%d.%d" % (k, j)))[0])
+
+        writers = [threading.Thread(target=writer, args=(k,)) for k in range(16)]
+        for w in writers:
+            w.start()
+        most = 0
+        while any(w.is_alive() for w in writers):
+            most = max(most, threading.active_count() - threads_before)
+            time.sleep(0.01)
+        self.assertEqual(sorted(set(results)), [200])
+        self.assertEqual(len(results), 160)
+        self.assertLessEqual(most, 16 + 4, "the 16 test threads and a few, and not a thread for each request")
+        self.assertEqual(call(self.leader, "GET", "/v1/status")[1]["term"], term, "no election happened under the load")
+
+    def test_the_runtime_reports_what_the_endpoint_served(self):
+        post(self.leader, "create-1", CREATE)
+        stats = self.leader.stats()["admin_http"]
+        self.assertGreaterEqual(stats["served"], 1)
+        self.assertEqual(stats["overloaded"], 0)
+
+    def test_a_full_queue_is_429_rate_limited_in_the_shape_of_every_refusal(self):
+        import threading
+        runtime = SafetyTest.runtime(self)
+        release = threading.Event()
+        server = AdminHttp(runtime, port=0, workers=1, queue_size=1)
+        server._server._handler = lambda request: (release.wait(10), admin_http.httpserve.Response(200, [], b"{}"))[1]
+        server.start()
+        port = server.address[1]
+        try:
+            sockets = []
+
+            def hold():
+                sockets.append(socket.create_connection(("127.0.0.1", port)))
+                sockets[-1].sendall(b"GET /v1/status HTTP/1.0\r\n\r\n")
+
+            held = [threading.Thread(target=hold) for _ in range(2)]
+            held[0].start()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and server.stats()["in_flight"] != 1:
+                time.sleep(0.01)
+            held[1].start()
+            while time.monotonic() < deadline and server.stats()["queued"] != 1:
+                time.sleep(0.01)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(b"GET /v1/status HTTP/1.0\r\n\r\n")
+                answer = sock.recv(4096)
+            self.assertTrue(answer.startswith(b"HTTP/1.0 429 "), answer[:40])
+            self.assertIn(b"rate_limited", answer)
+            self.assertEqual(server.stats()["overloaded"], 1)
+        finally:
+            release.set()
+            server.stop()
+            for sock in sockets:
+                sock.close()
+
+
 class SafetyTest(unittest.TestCase):
     def runtime(self):
         config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)

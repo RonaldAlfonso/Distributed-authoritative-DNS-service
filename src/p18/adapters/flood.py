@@ -7,11 +7,12 @@ whether the node still serves a client that is not part of the flood.
 """
 from __future__ import annotations
 
-import http.client
 import json
 import socket
 import subprocess
 import sys
+
+from . import httpclient
 
 DNS_FLOODER = """
 import socket, sys, time
@@ -36,7 +37,7 @@ print(sent)
 """
 
 HTTP_FLOODER = """
-import http.client, json, sys, threading, time
+import json, socket, sys, threading, time
 port, seconds, rate, zone = int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 threads, counts, lock = int(sys.argv[5]), {}, threading.Lock()
 end = time.monotonic() + seconds
@@ -52,10 +53,11 @@ def work(k):
         n += 1
         body = json.dumps({"id": "flood-%d-%d" % (k, n), "op": {"kind": "put_rrset", "zone": zone, "name": "flood", "type": "A", "ttl": 60, "rdata": ["192.0.2.9"]}})
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request("POST", "/v1/ops", body, {"Content-Type": "application/json"})
-            status = conn.getresponse().status
-            conn.close()
+            sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+            data = body.encode()
+            sock.sendall(("POST /v1/ops HTTP/1.0\r\nHost: flood\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(data)).encode() + data)
+            status = int(sock.recv(64).split()[1])
+            sock.close()
         except Exception:
             status = "error"
         with lock:
@@ -103,13 +105,10 @@ def admin_probe(port: int, op_id: str, zone: str, timeout: float = 2.0) -> str:
     """One administrative write over HTTP. ``ok`` when the node decided (accepted, rejected or named the leader), ``refused`` when it
     shed the request (429 or 503), ``error`` for another answer, ``timeout`` for none."""
     body = json.dumps({"id": op_id, "op": {"kind": "put_rrset", "zone": zone, "name": "probe", "type": "A", "ttl": 60, "rdata": ["192.0.2.10"]}})
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        conn.request("POST", "/v1/ops", body, {"Content-Type": "application/json"})
-        status = conn.getresponse().status
-        conn.close()
-    except OSError:
+    reply, _ = httpclient.call("127.0.0.1", port, "POST", "/v1/ops", [("Content-Type", "application/json")], body.encode("utf-8"), timeout=timeout)
+    if reply is None:
         return "timeout"
+    status = reply.status
     if status in (200, 409, 421):
         return "ok"
     return "refused" if status in (429, 503) else "error"

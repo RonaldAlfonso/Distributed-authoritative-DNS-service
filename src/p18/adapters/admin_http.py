@@ -31,8 +31,9 @@ for development and tests only, so the server then listens on the loopback addre
     curl -s -X POST localhost:8800/v1/ops -d '{"id":"r1","op":{"kind":"put_rrset","zone":"example.com.",
          "name":"www","type":"A","ttl":300,"rdata":["192.0.2.1"]}}'
 
-The server is a thread per request with a deadline on the socket and a limit on the size of a body, so a client that is slow
-or sends too much cannot hold the node. A write waits for its outcome up to ``write_timeout`` seconds; if no outcome comes
+The server is ``httpserve.HttpServer``: a fixed pool of workers and a bounded queue (never a thread per request), a deadline on the
+head and on the body, and a limit on the size of a body, so a client that is slow or sends too much cannot hold the node, and sixteen writers at
+once are at most ``workers`` calls on the loop of the node, the others waiting in the queue or being told 429 ``rate_limited`` (DS-03 8.6, 7.1). A write waits for its outcome up to ``write_timeout`` seconds; if no outcome comes
 the answer is 504, and the administrator reads ``GET /v1/ops/{id}`` or sends the same request again (R5.1).
 """
 from __future__ import annotations
@@ -42,13 +43,12 @@ import os
 import threading
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from p18.core import admin, audit, auth
 from p18.core.names import parse_name
 from p18.core.state import valid_op_id
 
-from . import observability
+from . import httpserve, observability
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
@@ -113,89 +113,62 @@ def _pairs(pairs):
 class AdminHttp:
     def __init__(self, runtime, host: str = "127.0.0.1", port: int = 0, principal: str = "admin", write_timeout: float = 10.0,
                  max_body: int = admin.MAX_REQUEST_BYTES, keys: auth.Keys | None = None, wall_s=time.time,
-                 audit=None) -> None:
+                 audit=None, workers: int = httpserve.WORKERS, queue_size: int = httpserve.QUEUE_SIZE) -> None:
         """``keys`` turns on signed requests. ``principal`` is the identity of every request when there are none.
         ``wall_s`` is the node's wall clock in seconds, against which the time of a request is checked. ``audit`` (an
-        ``AuditLog``) gets one record for every request, written before the answer (DS-03 8.5)."""
+        ``AuditLog``) gets one record for every request, written before the answer (DS-03 8.5). ``workers`` requests are served at once and
+        ``queue_size`` wait for a worker; a connection that finds the queue full gets 429 at once."""
         if keys is None and host not in LOOPBACK:
             raise ValueError("without a key file the administrative interface listens on the loopback address only")
         self._runtime, self._principal, self._write_timeout, self._max_body = runtime, principal, write_timeout, max_body
         self._keys, self._wall_s, self._audit = keys, wall_s, audit
         self._failures = auth.FailureLimit()  # failed authentications per address (DS-03 8.6)
         self._failures_lock = threading.Lock()  # requests are answered on several threads
-        self._server = ThreadingHTTPServer((host, port), self._handler())
-        self._server.daemon_threads = True
-        self._server.timeout = 0.1  # how long ``handle_request`` waits, so the loop below sees the stop signal
-        self._stopping = threading.Event()
-        self._thread = threading.Thread(target=self._serve, name="p18-admin-http", daemon=True)
+        self._server = httpserve.HttpServer(host, port, self._handle, workers=workers, queue_size=queue_size, timeout=SOCKET_TIMEOUT_S, overload=self._overloaded)
 
     @property
     def address(self) -> tuple:
-        return self._server.server_address[:2]
+        return self._server.address
 
     def start(self) -> None:
-        self._thread.start()
-
-    def _serve(self) -> None:
-        # Not ``serve_forever`` and ``shutdown``: stopping right after starting can block ``shutdown`` for ever.
-        while not self._stopping.is_set():
-            self._server.handle_request()
+        self._server.start()
 
     def stop(self) -> None:
         """Stop serving and release the port. Safe to call on a server that was never started, and at any moment after."""
-        self._stopping.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-        self._server.server_close()
+        self._server.stop()
 
-    # --- the handler -------------------------------------------------------------------------
+    def stats(self) -> dict:
+        """What the server counts: requests served and refused, connections turned away because the queue was full, workers busy and requests waiting."""
+        return self._server.stats()
 
-    def _handler(self):
-        owner = self
+    # --- one request -------------------------------------------------------------------------
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.0"  # one request per connection
-            timeout = SOCKET_TIMEOUT_S
+    def _overloaded(self) -> httpserve.Response:
+        """The answer to a connection that finds the queue full: 429 ``rate_limited``, written before anything of the request is read."""
+        status, body = admin.refusal_response(auth.RATE_LIMITED)
+        return self._response(status, body, None)
 
-            def log_message(self, *args):  # the node logs through its sink, not on stderr
-                pass
+    @staticmethod
+    def _response(status: int, body, signer=None) -> httpserve.Response:
+        data = json.dumps(body, sort_keys=True, indent=1).encode("utf-8") + b"\n"
+        headers = [("Content-Type", "application/json")]
+        if signer is not None:
+            headers.append((auth.HEADER_RESPONSE_SIGNATURE, signer(status, data)))
+        return httpserve.Response(status, headers, data)
 
-            def do_GET(self):
-                self._serve(owner._get)
-
-            def do_POST(self):
-                self._serve(owner._post)
-
-            def do_PUT(self):
-                self._serve(owner._not_allowed)  # through the same checks and the audit as any other request
-
-            do_DELETE = do_PATCH = do_PUT
-
-            def _serve(self, route):
-                self.audit_info = {}  # what the checks and the route learn about the request, for its audit record
-                signer = None
-                try:
-                    status, body, signer = owner._answer(self, route)
-                except Exception as failure:  # a bug in a handler must answer 500, not kill the thread silently
-                    status, body = 500, {"error": "internal error", "detail": type(failure).__name__}
-                try:
-                    owner._record(self, status, body)
-                except Exception as failure:  # no answer goes out without its record (DS-03 8.5)
-                    status, body, signer = 500, {"error": "the audit record could not be written",
-                                                 "detail": type(failure).__name__}, None
-                self._reply(status, body, signer)
-
-            def _reply(self, status, body, signer=None):
-                data = json.dumps(body, sort_keys=True, indent=1).encode("utf-8") + b"\n"
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                if signer is not None:
-                    self.send_header(auth.HEADER_RESPONSE_SIGNATURE, signer(status, data))
-                self.end_headers()
-                self.wfile.write(data)
-
-        return Handler
+    def _handle(self, request) -> httpserve.Response:
+        """Answer one request: authenticate it, route it, write its audit record, and sign the answer. Every method goes the same way."""
+        route = {"GET": self._get, "POST": self._post}.get(request.command, self._not_allowed)  # a PUT is audited like any other request
+        signer = None
+        try:
+            status, body, signer = self._answer(request, route)
+        except Exception as failure:  # a bug in a handler must answer 500, not kill the thread silently
+            status, body = 500, {"error": "internal error", "detail": type(failure).__name__}
+        try:
+            self._record(request, status, body)
+        except Exception as failure:  # no answer goes out without its record (DS-03 8.5)
+            status, body, signer = 500, {"error": "the audit record could not be written", "detail": type(failure).__name__}, None
+        return self._response(status, body, signer)
 
     # --- authentication, then the route --------------------------------------------------------
 

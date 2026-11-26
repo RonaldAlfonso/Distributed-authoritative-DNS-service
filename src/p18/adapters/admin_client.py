@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import hmac
-import http.client
 import json
 import sys
 import time
@@ -29,6 +28,8 @@ import urllib.parse
 from dataclasses import dataclass
 
 from p18.core import admin, auth
+
+from . import httpclient
 
 
 @dataclass(frozen=True)
@@ -76,16 +77,11 @@ class AdminClient:
         except ValueError as error:
             return None, "cannot sign the request: %s" % error
         headers = {auth.HEADER_KEY: self.key_id, auth.HEADER_TIME: when, auth.HEADER_SIGNATURE: signature}
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=self._timeout)
-        try:
-            connection.request(method, target, body=body if method == "POST" else None, headers=headers)
-            response = connection.getresponse()
-            status, raw = response.status, response.read()
-            signed = response.getheader(auth.HEADER_RESPONSE_SIGNATURE)
-        except (OSError, http.client.HTTPException) as error:
-            return None, "no answer from %s:%d: %s" % (self.host, self.port, error)
-        finally:
-            connection.close()
+        reply, why = httpclient.call(self.host, self.port, method, target, list(headers.items()), body if method == "POST" else b"", timeout=self._timeout)
+        if reply is None:
+            return None, why
+        status, raw = reply.status, reply.body
+        signed = reply.headers.get(auth.HEADER_RESPONSE_SIGNATURE)
         if signed is None:
             return None, "the answer (status %d) is not signed, so it cannot be trusted. It says: %s" % (
                 status, _excerpt(raw))

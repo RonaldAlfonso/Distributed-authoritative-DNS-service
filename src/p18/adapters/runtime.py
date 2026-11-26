@@ -229,6 +229,8 @@ class NodeRuntime:
             out["dns"]["queue_now"] = self._dns.queue_size()
         out["queues"] = {"inbox_now": self._inbox.qsize(), "inbox_bound": self._inbox.maxsize, "admin_now": self._admin_inbox.qsize(), "admin_bound": self._admin_inbox.maxsize,
                          "outbound_now": {peer: len(o._frames) for peer, o in self._out.items()}}
+        if self._admin_http is not None:
+            out["admin_http"] = self._admin_http.stats()  # requests served and refused, connections turned away, workers busy, requests waiting
         if hasattr(self._files, "metrics"):
             out["disk"] = self._files.metrics()  # how many fsyncs and how long they took
         if self.faults is not None:
