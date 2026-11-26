@@ -81,9 +81,59 @@ class RayCluster:
             fault_seed = None if self.fault_seed is None else self.fault_seed * 100 + index
             self.specs[node_id] = make_spec(self.cluster, node_id, peers, self.dns_host, port, self.raft_config, self.key, self.data_dir, self.admin_ports[index], self.admin_keys, self.faults, fault_seed, self.events_dir, self.node_options)
             self.actors[node_id] = self._create(node_id)
-        ray.get([a.ping.remote() for a in self.actors.values()], timeout=timeout)
-        self._started = True
+        self._started = True  # from here shutdown() stops Ray, also if a node does not come up
+        self._wait_for_actors(timeout)
         return self
+
+    PORT_TRIES = 5
+
+    def _wait_for_actors(self, timeout: float) -> None:
+        """Wait until every actor answers. The ports were free when they were chosen, but another process may take one before the actor binds it
+        (``Address already in use``): that node is given new ports and started again, up to ``PORT_TRIES`` times, before the start fails."""
+        end = time.monotonic() + timeout
+        pending = list(self.ids)
+        for attempt in range(self.PORT_TRIES):
+            collided = []
+            for node_id in pending:
+                try:
+                    self.ray.get(self.actors[node_id].ping.remote(), timeout=max(1.0, end - time.monotonic()))
+                except Exception as failure:
+                    if "Address already in use" not in str(failure) or attempt == self.PORT_TRIES - 1:
+                        raise
+                    collided.append(node_id)
+            if not collided:
+                return
+            for node_id in collided:
+                self._replace_ports(node_id)
+                try:
+                    self.ray.kill(self.actors[node_id], no_restart=True)
+                except Exception:
+                    pass
+                self.actors[node_id] = self._create_again(node_id)
+            pending = collided
+
+    def _replace_ports(self, node_id: str) -> None:
+        """New free ports for one node, different from every port of the group."""
+        index = self.ids.index(node_id)
+        taken = set(self.ports) | {p for p in self.admin_ports if p}
+        while True:
+            fresh = free_ports(2 if self.admin_ports[index] is not None else 1, self.dns_host)
+            if not set(fresh) & taken:
+                break
+        self.ports[index] = self.specs[node_id]["dns_port"] = fresh[0]
+        if self.admin_ports[index] is not None:
+            self.admin_ports[index] = self.specs[node_id]["admin_port"] = fresh[1]
+
+    def _create_again(self, node_id: str):
+        """A new actor with the name of one that died in its creation: Ray may need a moment to release the name."""
+        end = time.monotonic() + 10
+        while True:
+            try:
+                return self._create(node_id)
+            except ValueError:  # the name is still taken
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.2)
 
     def _create(self, node_id: str):
         options = {"max_restarts": 0} if self.faults else {}  # a node a test crashed, or that refused to start, stays down until ``start_node``
