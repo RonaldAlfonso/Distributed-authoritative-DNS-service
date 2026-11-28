@@ -19,7 +19,7 @@ It then waits, so that you can use the nodes yourself from another terminal (the
     --exit-after-demo   stop after the demonstration         --no-failure   skip step 4         --no-demo   only start the nodes and wait
     --dir DIR           keep the keys and the files of the nodes in DIR (default: a temporary directory that is removed on exit)
 
-This is the prototype of the work plan's Phase 1. What Ray does for it, and what our code does, is in docs/architecture/component-map.md section 3.
+This is the prototype of the work plan's Phase 1. What Ray does for it, and what our code does, is in docs/architecture/ray-dependency-map.md.
 """
 from __future__ import annotations
 
