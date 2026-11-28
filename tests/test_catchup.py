@@ -4,11 +4,12 @@ import unittest
 
 from p18.adapters.nodesim import NodeSim, run_chaos
 from p18.core import raft
-from p18.core.codec import TYPE_A
+from p18.core import ops
+from p18.core.codec import TXT, TYPE_A, TYPE_TXT
 from p18.core.store import Meta, decode_hint, recover
 from p18.core.view import Regime, regime
 
-from tests.test_node import a, ask, converge, create, put, settle, submit
+from tests.test_node import ZONE, a, ask, converge, create, n, ok, put, settle, submit
 
 SMALL = dict(snapshot_every=10, log_keep=4, segment_size=300)  # a snapshot every 10 entries, 4 kept behind it, segments of a few entries
 
@@ -236,6 +237,30 @@ class WithFaultsTest(unittest.TestCase):
                 result = run_chaos(seed, n=3, chaos_ms=20000, heal_ms=20000, snapshot_every=12, log_keep=3, segment_size=400)
                 self.assertEqual(result.violations, [])
                 self.assertTrue(result.live, result)
+
+
+class SnapshotChunksTest(unittest.TestCase):
+    def test_a_snapshot_is_not_sent_again_on_every_heartbeat(self):
+        """Each heartbeat sent the current chunk again as well as every reply sending the next, so the copies started parallel chains of replies
+        and a snapshot of 64 chunks took about 430 frames."""
+        sim, leader = started(config=raft.Config(snapshot_chunk=1024), delay=(1, 30), snapshot_every=5, log_keep=2)
+        victim = next(i for i in sim.ids if i != leader)
+        write(sim, 4)
+        converge(sim)
+        sim.crash(victim)
+        for i in range(40):
+            submit = ok(ops.make_batch(ZONE, [ok(ops.make_put(n("h%d-%d.example.com." % (i, j)), TYPE_TXT, 60, [TXT((b"x" * 120,))])) for j in range(5)]))
+            sim.admin(leader, submit, "big%d" % i)
+            sim.run_for(150)
+        core = sim.nodes[leader]
+        latest = core.raft.snapshots.latest()
+        needed = -(-len(latest[2]) // 1024)
+        self.assertGreater(needed, 20, "the snapshot is too small to show it")
+        sim.restart(victim)
+        self.assertTrue(sim.run_until(lambda: sim.nodes[victim].raft.last_applied >= core.raft.commit_index - 1, 20000, step_ms=20))
+        frames = sum(v for k, v in core.counters.items() if k[0] == "frame_sent" and ("type", "InstallSnapshot") in k[1])
+        self.assertLess(frames, 2 * needed, "%d InstallSnapshot frames for a snapshot of %d chunks" % (frames, needed))
+        self.assertEqual(sim.violations, [])
 
 
 if __name__ == "__main__":

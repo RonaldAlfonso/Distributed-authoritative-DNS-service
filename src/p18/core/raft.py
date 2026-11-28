@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
 FRESH, STALE, EXPIRED = "fresh", "stale", "expired"
+SNAPSHOT_RETRY_HEARTBEATS = 1  # heartbeats to wait for the reply to a snapshot chunk before sending it again: about a round trip, so a chunk in flight is not sent twice
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,35 @@ class Config:
     stale_window_ms: int = 30000
     max_batch: int = 64
     snapshot_chunk: int = 256 * 1024  # octets of a snapshot in one InstallSnapshot (AR-01 4.2)
+
+    def problems(self) -> list:
+        """What makes the configuration impossible to run: a node with any of these does not start. They are the shapes that break the protocol
+        itself (a lease that outlives the wait for an election, a timer of zero), not a matter of how well it performs."""
+        found = []
+        for name in ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch", "snapshot_chunk"):
+            if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
+                found.append("%s must be a whole number above zero" % name)
+        if found:
+            return found
+        if self.election_max_ms < self.election_min_ms:
+            found.append("election_max_ms (%d) is below election_min_ms (%d)" % (self.election_max_ms, self.election_min_ms))
+        if self.stepdown_ms + self.lease_ms >= self.election_min_ms:
+            # A follower that can reach only a deposed leader keeps answering as current for a lease after the leader stops hearing a majority, which takes
+            # stepdown_ms; another leader can be elected after election_min_ms. If the two add up to more, both can serve as current at once (DS-02 3, constraint 1).
+            found.append("stepdown_ms + lease_ms (%d) must be below election_min_ms (%d)" % (self.stepdown_ms + self.lease_ms, self.election_min_ms))
+        return found
+
+    def advice(self, margin_ms: int = 200) -> list:
+        """The constraints of DS-02 section 3 that this configuration does not meet but can run with, for the node to report. ``margin_ms`` is the
+        allowance for message delay and clock drift (mu)."""
+        found = []
+        if self.stepdown_ms + self.lease_ms + margin_ms >= self.election_min_ms:
+            found.append("stepdown_ms + lease_ms + %d ms of margin (%d) is not below election_min_ms (%d): the lease has no room for message delay" % (margin_ms, self.stepdown_ms + self.lease_ms + margin_ms, self.election_min_ms))
+        if self.lease_ms < 2 * self.heartbeat_ms:
+            found.append("lease_ms (%d) is below twice heartbeat_ms (%d): one lost heartbeat makes a node flap between fresh and stale" % (self.lease_ms, self.heartbeat_ms))
+        if self.stale_window_ms < 3 * self.election_max_ms:
+            found.append("stale_window_ms (%d) is below three times election_max_ms (%d): a normal election can expire a node" % (self.stale_window_ms, self.election_max_ms))
+        return found
 
 
 @dataclass(frozen=True)
@@ -185,6 +215,11 @@ class RaftNode:
 
     # ------------------------------------------------------------------ helpers
 
+    def entries_after(self, index: int) -> list:
+        """The entries that follow entry ``index``, in order. The list starts at entry ``base + 1`` once the log has been compacted, so a caller
+        that slices ``log`` by an index of its own has to subtract ``base``: it asks here instead."""
+        return self.log[max(0, index - self.base):]
+
     def _last_index(self):
         return self.base + len(self.log)
 
@@ -272,8 +307,12 @@ class RaftNode:
                 self.leader_id = None
                 self.last_leader_contact = None
                 self._reset_election(now)
-            elif now >= self.next_heartbeat:
-                out += self._broadcast(now)
+            else:
+                if now >= self.next_heartbeat:
+                    out += self._broadcast(now)
+                # A chunk whose reply is late is sent again at the tick it falls due, not at the next heartbeat: the wait for a lost chunk is the wait
+                # for its reply, and not that plus up to a heartbeat.
+                out += [m for m in (self._snapshot_message(peer, now) for peer in list(self.snap_out)) if m is not None]
         elif now >= self.election_deadline:
             out += self._start_prevote(now)
         if self.is_fresh(now):
@@ -422,8 +461,14 @@ class RaftNode:
         index, term, data = latest
         sending = self.snap_out.get(peer)
         if sending is None or sending["index"] != index:
-            sending = self.snap_out[peer] = {"index": index, "term": term, "data": data, "offset": 0, "sha": hashlib.sha256(data).hexdigest()}
+            sending = self.snap_out[peer] = {"index": index, "term": term, "data": data, "offset": 0, "sha": hashlib.sha256(data).hexdigest(),
+                                             "sent_offset": None, "sent_at": 0.0}
         offset = sending["offset"]
+        if sending["sent_offset"] == offset and now - sending["sent_at"] < SNAPSHOT_RETRY_HEARTBEATS * self.cfg.heartbeat_ms:
+            # The chunk is on its way and its reply has not come. Every heartbeat used to send it again, and every copy started a chain of replies and
+            # chunks of its own: a snapshot of 64 chunks took 430 frames. A chunk is sent again only when the reply is late enough to be lost.
+            return None
+        sending["sent_offset"], sending["sent_at"] = offset, now
         chunk = data[offset:offset + self.cfg.snapshot_chunk]
         return peer, InstallSnapshot(self.term, self.id, index, term, len(data), sending["sha"], offset, chunk, offset + len(chunk) >= len(data))
 
@@ -434,6 +479,7 @@ class RaftNode:
         sending = self.snap_out.get(src)
         if self.role != LEADER or m.term < self.term or sending is None or sending["index"] != m.index:
             return []
+        sending["sent_offset"] = None  # an answer came: the next chunk may go at once
         if not m.ok:
             sending["offset"] = 0  # the follower refused what it got: start again
         else:

@@ -88,6 +88,17 @@ class Frame:
 
 
 @dataclass(frozen=True, slots=True)
+class SnapshotPrepared:
+    """The answer to ``PrepareSnapshot``: the encoded snapshot (``store.encode_snapshot``), or why it could not be made."""
+
+    now_ms: float
+    index: int
+    term: int
+    data: bytes | None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AdminRequest:
     now_ms: float
     req_id: object
@@ -145,6 +156,19 @@ class Publish:
 
 
 @dataclass(frozen=True, slots=True)
+class PrepareSnapshot:
+    """Ask the runtime to encode a snapshot of ``capture`` (a ``StateCapture``) with ``store.encode_snapshot`` and answer with ``SnapshotPrepared``.
+
+    Encoding the whole state grows with its size, and done in the loop it stopped the node for as long: with a zone of 9 000 records the leader missed
+    the acknowledgements it waits for and stepped down at every snapshot. The runtime does it off the loop; the files are still written by the loop,
+    when the answer comes, because they have one owner."""
+
+    index: int
+    term: int
+    capture: object
+
+
+@dataclass(frozen=True, slots=True)
 class Stop:
     reason: str
 
@@ -170,6 +194,13 @@ class NodeCore:
         window and Expired if it is older or unknown, as DS-02 5.1 says; a node with nothing applied starts Starting."""
         self.cfg = config
         self.sink = sink or NullSink()
+        problems = config.raft.problems()
+        if config.raft.max_batch > msg.MAX_ENTRIES:  # the encoder refuses a frame with more, and the leader would never get past it to the follower
+            problems.append("max_batch (%d) is above the %d entries a frame can carry" % (config.raft.max_batch, msg.MAX_ENTRIES))
+        if problems:
+            raise ValueError("invalid configuration: " + "; ".join(problems))
+        for text in config.raft.advice():
+            self.sink.log({"event": "config_advice", "node": config.node_id, "advice": text})
         restored = restored if restored is not None else raft.Restored()
         self.state = state if state is not None else ReplicatedState()
         if self.state.last_applied != restored.applied:
@@ -180,6 +211,7 @@ class NodeCore:
         self.on_state_replaced = None  # called with the new state after a snapshot from the leader replaced it (the simulator watches the state)
         self._restored_last_current_ms = last_current_ms
         self._latest_snapshot: tuple | None = None  # (index, term, bytes) of the newest snapshot file this node holds, read when first needed
+        self._snapshot_inflight = False  # a PrepareSnapshot was sent and its answer has not come
         self._last_snapshot = max(restored.applied if restored.base else 0, restored.base)  # the index of the newest snapshot this node holds, taken or installed
         indexes = storage.snapshot_indexes() if hasattr(storage, "snapshot_indexes") else []
         if indexes:
@@ -242,14 +274,17 @@ class NodeCore:
                 self._on_admin(event)
             elif isinstance(event, AdminRead):
                 self._on_read(event)
+            elif isinstance(event, SnapshotPrepared):
+                self._on_snapshot_prepared(event)
             else:
                 self._count("unknown_event")
             self._refresh(getattr(event, "now_ms", 0))
             self._maintain(event)
-        except (AssertionError, ValueError, OSError) as failure:  # an invariant of the log or the state broke, or the disk failed: stop, do not guess
+        except Exception as failure:  # an invariant of the log or the state broke, the disk failed, or a defect: stop and say why, do not guess
             self._stopped = True
-            self._out.append(Stop("%s: %s" % (type(failure).__name__, failure)))
-            self.sink.log({"event": "stop", "node": self.cfg.node_id, "reason": str(failure)})
+            reason = "%s: %s" % (type(failure).__name__, failure)
+            self._out.append(Stop(reason))
+            self.sink.log({"event": "stop", "node": self.cfg.node_id, "reason": str(failure), "error": type(failure).__name__})
         return self._take()
 
     # --- events ------------------------------------------------------------------------------
@@ -278,10 +313,13 @@ class NodeCore:
         wire = self._from_wire(message)
         if wire is None:
             return
-        lease_before = self.raft.lease_until
+        lease_before, ready_before = self.raft.lease_until, self.raft.leader_ready
         sends = self.raft.receive(now, envelope.sender, wire)
         if not verdict.extend_lease:
-            self.raft.lease_until = lease_before  # a repeated or late heartbeat is no sign of life
+            # A repeated or late heartbeat is no sign of life, and it is no news about the leader either: what it says about whether the leader is ready
+            # describes the leader as it was, and an older ``ready = False`` must not turn a fresh node stale until the next heartbeat.
+            self.raft.lease_until = lease_before
+            self.raft.leader_ready = ready_before
             self._count("heartbeat_not_newer")
         if isinstance(message, msg.AppendEntries) and message.term == self.raft.term and self.raft.leader_id == envelope.sender:
             self._check_digests(message.digests, now)
@@ -377,6 +415,8 @@ class NodeCore:
             self._count("operation", code=outcome.code)
             if command.kind == OP:
                 self._log_op("applied", command.op_id, index=index, code=outcome.code, accepted=outcome.accepted, version=outcome.version)
+            if outcome.code == "internal_error":  # a defect in the apply function: the entry was rejected on every node, and this says why
+                self.sink.log({"event": "apply_error", "node": self.cfg.node_id, "index": index, "op_id": command.op_id, "detail": outcome.detail})
         if waiter is None:
             return
         mine = command.kind == OP and command.op_id == waiter.op_id and command.principal == waiter.principal
@@ -388,7 +428,7 @@ class NodeCore:
 
     def _unapplied(self):
         """(id, principal, digest) of the operations in the log that are not applied yet."""
-        for entry in self.raft.log[self.raft.last_applied:]:
+        for entry in self.raft.entries_after(self.raft.last_applied):
             command = command_from_bytes(entry.command)
             if command.kind == OP and command.op is not None:
                 yield command.op_id, command.principal, ops.digest(command.op)
@@ -545,27 +585,40 @@ class NodeCore:
     # --- snapshots and the hint (DS-03 6.3, 6.4) ---------------------------------------------
 
     def _maintain(self, event) -> None:
-        """After an event: take a snapshot when enough entries were applied since the last one, and on a tick write the hint."""
+        """After an event: ask for a snapshot when enough entries were applied since the last one, and on a tick write the hint."""
         r = self.raft
-        if self.cfg.snapshot_every and r.last_applied - self._last_snapshot >= self.cfg.snapshot_every and hasattr(self.storage, "save_snapshot"):
-            self._take_snapshot()
+        if (self.cfg.snapshot_every and not self._snapshot_inflight and r.last_applied - self._last_snapshot >= self.cfg.snapshot_every
+                and hasattr(self.storage, "save_snapshot_bytes")):
+            self._start_snapshot()
         if isinstance(event, Tick) and event.wall_ms and hasattr(self.storage, "save_hint"):
             self._write_hint(event.now_ms, event.wall_ms)
 
-    def _take_snapshot(self) -> None:
-        """Write the applied state as a snapshot, then drop from memory and from the files the log that is far enough behind it. The
-        snapshot is durable before anything is dropped."""
+    def _start_snapshot(self) -> None:
+        """First half of a snapshot: capture the applied state, which costs references and not data, and have the runtime encode it. The loop goes
+        on with its entries, its heartbeats and its requests while that is done."""
         r = self.raft
         index = r.last_applied
-        term = r._term_at(index)
-        self.storage.save_snapshot(Snapshot(index, term, self.state.snapshot_body()))
-        self._last_snapshot, self._latest_snapshot = index, None
-        keep = max(0, index - self.cfg.log_keep)
+        self._snapshot_inflight = True
+        self._out.append(PrepareSnapshot(index, r._term_at(index), self.state.capture()))
+
+    def _on_snapshot_prepared(self, event: SnapshotPrepared) -> None:
+        """Second half: write the snapshot, then drop from memory and from the files the log that is far enough behind it. The snapshot is durable
+        before anything is dropped. An answer that comes after a newer snapshot was installed from the leader is out of date and is dropped."""
+        self._snapshot_inflight = False
+        if event.error is not None or event.data is None:
+            raise ValueError("a snapshot at %d could not be made: %s" % (event.index, event.error))  # a defect: stop and say so, do not guess
+        if event.index <= self._last_snapshot:
+            self._count("snapshot_outdated")
+            return
+        r = self.raft
+        self.storage.save_snapshot_bytes(event.index, event.data)
+        self._last_snapshot, self._latest_snapshot = event.index, None
+        keep = max(0, event.index - self.cfg.log_keep)
         r.compact(keep)
         if hasattr(self.storage, "compact"):
             self.storage.compact(keep + 1)
         self._count("snapshot_taken")
-        self.sink.log({"event": "snapshot", "node": self.cfg.node_id, "index": index, "term": term, "log_from": r.base + 1})
+        self.sink.log({"event": "snapshot", "node": self.cfg.node_id, "index": event.index, "term": event.term, "log_from": r.base + 1})
 
     def _write_hint(self, now: float, wall: float) -> None:
         """Replace the hint at most every tau while fresh, and once when the node stops being fresh (DS-03 6.3). ``last_current_ms`` is the wall

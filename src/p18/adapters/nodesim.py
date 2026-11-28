@@ -34,7 +34,7 @@ from p18.core.view import Regime, regime
 
 from p18.adapters.filefaults import FaultyFileStore, PowerCut, POINTS, damage
 from p18.adapters.storage_mem import MemFileStore
-from p18.core.store import Meta, recover
+from p18.core.store import Meta, Snapshot, encode_snapshot, recover
 
 TICK_MS = 10
 HELD_LIMIT = 1024  # the size of the inbox of the runtime
@@ -342,6 +342,15 @@ class NodeSim:
                 self._check_reply(node_id, action)
             elif isinstance(action, nodemod.Publish):
                 self.views[node_id] = action.view
+            elif isinstance(action, nodemod.PrepareSnapshot):
+                # There is no other thread in the simulation: the encoding is done at once, and the answer goes to the node as the next event, so that
+                # what the node writes and when is what it was before the work moved off the loop, and a power cut at a file point still lands in it.
+                try:
+                    data, error = encode_snapshot(Snapshot(action.index, action.term, action.capture.body()))
+                    event = nodemod.SnapshotPrepared(self.local(node_id), action.index, action.term, data, None if error is None else str(error))
+                except Exception as failure:  # noqa: BLE001 as the runtime does
+                    event = nodemod.SnapshotPrepared(self.local(node_id), action.index, action.term, None, "%s: %s" % (type(failure).__name__, failure))
+                self._do(node_id, self._handle(node_id, event))
             elif isinstance(action, nodemod.Stop):
                 if node_id in self.failing:  # its disk was made to fail: stopping with the reason is the right answer
                     self.stops.append({"t": self.t, "node": node_id, "reason": action.reason})

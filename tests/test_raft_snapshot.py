@@ -180,9 +180,17 @@ class InstallTest(unittest.TestCase):
         replies = node.receive(0.0, "L", first)
         lost = leader.receive(0.0, "F", replies[0][1])  # the answer to the first chunk reaches the leader, which sends the second
         self.assertEqual(lost[0][1].offset, 8)
-        # the second chunk never arrives: the leader repeats the current chunk on its next heartbeat
-        again = leader._broadcast(1.0)[0][1]
+        # the second chunk never arrives. Within the wait for its reply (a heartbeat) the leader does not send it again: that made a chain of replies for every copy
+        self.assertEqual(leader._broadcast(1.0), [])
+        # when the reply is late enough to be lost, the current chunk is sent again, from the tick at which it falls due
+        again = leader.tick(10.0)[0][1]
         self.assertEqual((again.offset, again.data), (8, self.DATA[8:16]))
+
+    def test_a_chunk_whose_reply_is_awaited_is_not_sent_again_by_the_heartbeat(self):
+        leader, node, _, _ = self.pair()
+        first = leader._append_message("F", 0.0)[1]
+        self.assertEqual(leader._broadcast(5.0), [], "the first chunk is on its way and its reply has not come")
+        self.assertEqual(leader.tick(10.0)[0][1].offset, 0)  # a heartbeat later it is repeated
 
     def test_a_repeated_chunk_changes_nothing_and_one_that_skips_ahead_asks_for_the_right_one(self):
         leader, node, _, _ = self.pair()

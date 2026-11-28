@@ -267,7 +267,9 @@ class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
 
         from p18.core import node as nodemod
 
-        def log_first(self):
+        def log_first(self, event):
+            self._snapshot_inflight = False
+            self._last_snapshot = event.index  # the node believes it took one
             keep = max(0, self.raft.last_applied - self.cfg.log_keep)
             self.raft.compact(keep)
             self.storage.compact(keep + 1)  # and the snapshot is never written
@@ -276,7 +278,7 @@ class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
         obj["faults"] = [f for f in obj["faults"] if f["do"] != "damage_disk"]
         obj["expect"] = [{"check": "invariants"}]
         self.assertTrue(run_scenario(parse_scenario(obj)[0]).passed)
-        with mock.patch.object(nodemod.NodeCore, "_take_snapshot", log_first):
+        with mock.patch.object(nodemod.NodeCore, "_on_snapshot_prepared", log_first):
             report = run_scenario(parse_scenario(obj)[0])
         self.assertTrue(any("cannot start" in v and "damaged_snapshot" in v for v in report.violations), str(report))
 
