@@ -33,7 +33,11 @@ A zone is an **immutable value**. Applying an operation builds a new zone value 
 
 ### 2.2 Validity rules
 
-The function that applies an operation checks these rules. A failed check rejects the whole operation, with the same result on every node (R1.5).
+The function that applies an operation checks these rules.
+
+**Where each rule is checked.** The rules that look at one record set alone (`invalid_rdata`, `invalid_ttl`, `limit_exceeded` for values and octets, one value for CNAME and SOA) need no state, so they are also checked **before the leader appends**: a request that breaks one is Refused as `malformed` (400), with the rule's code at the start of the detail, and never reaches the log. That keeps data that nothing could apply out of the replicated log. The same check runs again when the entry is applied, so an entry from any source gets the same answer on every node. The rules that need the state of the zone (`zone_exists`, `no_such_zone`, `cname_conflict` against other data, `version_mismatch`, `last_apex_ns` and the rest) are checked only when applying, and the outcome is Rejected with the code.
+
+**Batches.** A batch is one change, so the rules about the apex (it keeps its SOA and at least one NS) are those of the zone it ends with, not of each step: deleting the NS records and putting new ones in one batch is a replace. A batch that ends without them is Rejected (`last_apex_ns`, `soa_invalid`) and changes nothing. A single `delete_rrset` is its own final state. A failed check rejects the whole operation, with the same result on every node (R1.5).
 
 | Code | Rule |
 |------|------|
@@ -60,6 +64,7 @@ Limits keep entries, snapshots and applying time bounded. They are checked when 
 | Zones in the group | 64 |
 | Records in a zone | 10 000 (the scale target of RQ-01) |
 | Values in a record set | 64 |
+| Octets of rdata in a record set | 16 384. A record cannot exceed 65 535 octets on the wire (RDLENGTH has 16 bits) and a reply over TCP cannot exceed 65 535 (its length prefix); this keeps one set far inside both, so that anything the apply function accepts can be hashed, put in a snapshot and answered. An earlier rule let a TXT of 65 792 octets in, and the first node to hash it stopped, then every node that replayed the entry |
 | Operations in a batch | 100 |
 | Size of one log entry | 1 MiB |
 | Size of an administrative request body | 256 KiB |
@@ -115,7 +120,7 @@ The deduplication table is **part of the replicated state**. It maps an operatio
 - **Digest of the content.** SHA-256 of the canonical JSON (section 5.1) of the operation as it is logged, without its ID and principal. Two requests that mean the same thing in different spelling, such as an IPv6 address written two ways, have the same digest because the stored form is normalized.
 - **Rule at the leader, before appending.** Look up the ID in the table and in the operations appended but not committed. A match with the same principal and digest returns the recorded outcome, or Unknown if it is not committed yet. A match with another principal or digest is Refused (`id_reused`). No match means a new operation [DS-02 4.2].
 - **Rule when applying.** The leader's check is not enough: after a leader change a retry can reach the new leader while the first copy is still in its log, so two entries with the same ID can both be committed. The apply function looks up the ID in the table. If the ID is present with the same principal and digest, the entry changes nothing and its outcome is that of the first one. If the ID is present with another principal or digest, the entry is **Rejected** with `id_reused`. Both decisions are the same on every node.
-- **Eviction.** Entries carry the time at which the leader received the request (`at`, section 4.4). The state keeps `clock_hi`, the highest `at` it has applied, which never goes down even when a new leader's clock is behind. A record is dropped when its `at` is older than `clock_hi` minus **D_retain = 24 hours**, or when the table has more than **100 000** records (oldest first). The rule uses only values from the log, so it is deterministic. D_retain must be larger than the replay window of section 8.4 and than W of DS-02, with a wide margin [proposal].
+- **Eviction.** The table keeps the last **100 000** operations by log index and forgets the oldest when there are more. Only the order of the log decides, so every node forgets the same records, and no clock is involved. An earlier rule dropped records by the wall-clock time at which the leader received the request (`at`, 24 hours behind the highest `at` applied); one entry stamped by a leader whose clock was a day ahead made the table forget every record stamped by a correct clock, and a retry of an operation that had been applied was applied again. The cap must be larger than the operations that can be applied while an ID is in use: the replay window of a signed request (300 s, 8.4) and the longest a client keeps retrying, at the most the group can write. A node writes some 130 operations per second (EXP-6), so 100 000 cover about 770 s. The records carry no time, and the snapshot has no `clock_hi`. [proposal]
 
 ### 4.4 Log entry
 
@@ -149,21 +154,28 @@ A reader accepts only this form: valid JSON written in any other form is refused
 
 ### 5.2 Zone hash (Q14)
 
-The hash of a zone detects divergence (DS-02 4.5). It does not depend on JSON. It is SHA-256 over this byte sequence, built in the canonical form of DNS security [S4 §6.1 to §6.3]:
+The hash of a zone detects divergence (DS-02 4.5). It does not depend on JSON. It is SHA-256 over this byte sequence:
 
 ```
-"P18-ZH1"
+"P18-ZH2"
 zone apex name, wire form, lowercase
-for each record set, ordered by owner name (canonical name order) and then by type:
-    owner name, wire form, lowercase
-    type (2 bytes), class (2 bytes, IN), TTL (4 bytes), number of values (2 bytes)
-    for each value, ordered as unsigned byte strings of its canonical form:
-        length (2 bytes), canonical rdata
+number of record sets (4 bytes)
+the sum of the digests of the record sets, modulo 2^256 (32 bytes)
 ```
 
-The canonical rdata has the names inside NS, CNAME, MX and SOA lowercased [S4 §6.2]. The SOA serial is the derived one, so two nodes at different versions have different hashes. The leader sends, with its messages, a list of (zone, version, hash). A follower compares only the zones where its version equals the leader's.
+The digest of a record set is SHA-256, read as a 256-bit integer, over a byte sequence built in the canonical form of DNS security [S4 §6.1 to §6.3]:
 
-**Cost.** The hash is computed again when a zone changes. For zones of a few thousand records this is a fraction of a second. A Merkle tree [D4 E5] would give a cheaper check and the ability to find which record differs. It is not needed at this scale and is left out [proposal].
+```
+"P18-RS1"
+owner name, wire form, lowercase
+type (2 bytes), class (2 bytes, IN), TTL (4 bytes), number of values (4 bytes)
+for each value, ordered as unsigned byte strings of its canonical form:
+    length (4 bytes), canonical rdata
+```
+
+The canonical rdata has the names inside NS, CNAME, MX and SOA lowercased [S4 §6.2]. The SOA serial is the derived one, so two nodes at different versions have different hashes. The leader sends, with its messages, a list of (zone, version, hash). A follower compares the zones where its version equals the leader's.
+
+**Cost.** The sum is kept by the zone: a change of one record set costs two digests (the old set out, the new one in) and not a pass over the zone, and the hash is then a constant-time function of the sum. The first design hashed every record set again on every change, in every node: a write on a zone of 9 000 records took 120 ms instead of 10 ms, the loop of the node was busy for that long, and with persistence on the leader missed the acknowledgements it waits for and stepped down. The sum does not depend on order, which is what makes it incremental. It is a check for bugs and damage between copies that are not adversaries (a node that lies is outside the failure model, ADR 0001 5.2 N1), not a defence against someone who chooses record sets that collide.
 
 ## 6. Persistence
 
@@ -217,7 +229,8 @@ The CRC covers the length so a damaged length is detected. A length above the li
 | Snapshots kept | The latest two |
 | Log kept | Whole segments that contain any entry from `latest snapshot index − 1000` onward. In memory the log is dropped exactly to that point (`log_keep`, `snapshot_every` and `segment_size` are the parameters of the node) |
 | A follower whose next needed entry is no longer in the leader's log | The leader sends its latest snapshot in chunks of at most 256 KiB, each answered with where the follower is, then the following entries (R8.4). A follower whose log already holds the last entry of the snapshot, in the same term, applies the entries from its own log and installs nothing. After an installation the follower's log starts after the snapshot |
-| Installing a snapshot | Verify its SHA-256, recompute each zone hash and compare with the snapshot, build the whole state, then swap it in one step [D3 E1; D4 E1] |
+| Installing a snapshot | Verify its SHA-256, recompute each zone hash and compare with the snapshot, build the whole state, then swap it in one step [D3 E1; D4 E1]. The file is written first, then the old log is removed **newest segment first**, so that a crash at any point leaves a log without a gap, behind a snapshot that is ahead of it (6.5 step 4) |
+| Who does the work | The core captures the applied state when a snapshot is due (references, not data: zones and deduplication records are immutable), and the runtime encodes it **on another thread** (`PrepareSnapshot` and `SnapshotPrepared`, `core/node.py`). The files are written by the loop when the answer comes, because they have one owner. With the encoding in the loop, a zone of 9 000 records stopped it for over 100 ms at every snapshot and the leader stepped down |
 
 Zones are small, so the leader sends a snapshot as a whole. Each node takes snapshots on its own, at its own applied index. Two snapshots of the same index are identical because the state and the canonical encoding are deterministic.
 
@@ -228,9 +241,9 @@ On start, in order. The repairs (deleting `.tmp` files in step 1, cutting a torn
 1. Delete `*.tmp` files.
 2. Read `meta`. If it is missing while other files exist, or damaged, **stop** (`damaged_meta`). An unknown format version stops the start (`unknown_format`), and so does a node or group ID that differs from the configuration (`wrong_node`): the files of another node hold its votes, and a node that inherited them could vote twice in a term. A new node, with no files, writes `meta`.
 3. Read `hardstate`. If it is missing and there is no log or snapshot, the node is new (term 0, no vote). If it is missing or damaged while a log or snapshot exists, **stop** (`damaged_hardstate`): a node that cannot prove its vote must not vote [S6 §3.8].
-4. Pick the newest snapshot whose SHA-256 matches and that agrees with the log: its index is in the log and the entry there has the snapshot's term, or it is at the entry just before the log starts, or it is ahead of the end of the whole log (an installation from the leader that was interrupted: the snapshot is written first, so what is left of the old log is behind it and is dropped). A snapshot that ends before the log starts leaves a gap and is skipped. Any other is skipped and the previous one is used, or the log is replayed from entry 1 if the log starts there.
+4. Pick the newest snapshot whose SHA-256 matches and that agrees with the log: its index is in the log and the entry there has the snapshot's term, or it is at the entry just before the log starts, or it is ahead of the end of the whole log, or **it is inside the log with another term at its entry**. The last two are an installation from the leader that was interrupted: the snapshot is written first, so what is left of the old log is behind it or does not agree with it, and the whole log is dropped. (A node never disagrees with its own snapshot, because a snapshot holds applied entries and those are never replaced.) A snapshot that ends before the log starts leaves a gap and is skipped. Any other is skipped and the previous one is used, or the log is replayed from entry 1 if the log starts there. If the file of a snapshot exists that the log cannot stand in for (its index is beyond the end of what can be recovered), **stop** (`damaged_snapshot`): the node had applied those entries and cannot rebuild them, and starting would take a rollback for a clean start with its term and vote kept.
 5. Read the segments. The first one may start after entry 1 (the entries before it were compacted); check that the indexes are consecutive from there. The log starts after `base`, and a node whose log does not start at entry 1 needs a whole snapshot to start from.
-6. Read `hint`. If missing or damaged, `last_current_ms` is unknown and the node is Expired, and the commit hint is zero. A commit hint beyond the end of the log counts as the end of the log.
+6. Read `hint`. If missing or damaged, `last_current_ms` is unknown and the node is Expired, and the commit hint is zero. A commit hint beyond the end of the log means the node **lost entries that it had acknowledged**: **stop** (`damaged_log`). The commit index only covers entries on this node's disk (a node acknowledges an entry after its `fsync`, and a leader commits after its own), so a log that ends before the hint cannot be a torn tail. Those entries may be part of a majority, and a node that votes without them can elect a leader that does not have them. The hint is therefore a lower bound of what was durable, and the node does not start without it being true.
 7. Load the snapshot and apply every entry up to the commit hint, in order. Build each zone as one value.
 8. Enter the Starting regime of DS-02, and leave it as DS-02 5.1 says: with state loaded (a snapshot or a commit hint) the node is Stale if `last_current_ms` is within W of the wall clock and Expired if older or unknown; a node with nothing loaded stays Starting until it has been fresh once.
 
@@ -238,9 +251,11 @@ On start, in order. The repairs (deleting `.tmp` files in step 1, cutting a torn
 |-------------------|-----------|
 | The last record of the last segment is cut short, or its CRC fails, and nothing valid follows | **Torn tail.** The write was interrupted before it was acknowledged. Truncate the file there and log it. Safe, because entries are acknowledged only after `fsync` |
 | A bad record or a gap in the indexes with valid records after it | **Corruption in the middle.** Stop (`damaged_log`). Dropping entries that may have been committed is not safe. Detection and stopping is what the ADR promises for N4 |
+| The log ends before the commit hint, or a snapshot file exists beyond what the log and the good snapshots can rebuild | Stop (`damaged_log`, `damaged_snapshot`). Acknowledged or applied entries are missing |
+| A whole snapshot inside the log with another term at its entry | An interrupted installation. Take the snapshot and drop the log |
 | All snapshots damaged and the log does not start at 1 | Stop (`damaged_snapshot`) |
 | A `.tmp` snapshot | Ignore and delete. It never became the snapshot |
-| An entry that fails to apply because of a bug (the state machine raises) | Stop the node. Applying must never throw for a committed entry |
+| An entry that fails to apply because of a bug (the state machine raises) | The entry is **rejected with the code `internal_error`**, the same on every node, and nothing changes: every node that applies it fails in the same way, so stopping would stop the whole group, and a restart would replay the entry and stop it again. Running out of memory or of stack depth is not the same on every node and is not caught. Any other exception in the core stops the node with its reason (`NodeCore.handle`) |
 
 `p18.core.store.recover` does steps 1 to 6 and returns, with what it read, a note for each repair and each skipped snapshot or hint. The node writes them to its log, since the core does no input or output itself. `p18.core.node.rebuild_state` does step 7, and `NodeRuntime.recover` runs both before it builds the node.
 
@@ -250,7 +265,7 @@ A node that stopped for damage is reported by the status view with the reason (R
 
 ### 7.1 Protocol [proposal]
 
-HTTP with JSON bodies. The wire format is the plain HTTP/1.0 subset that `curl`, `http.client` and Go's `net/http` all speak (a request line, headers, a body of `Content-Length` bytes, one request for each connection; no chunked bodies, no keep-alive), written here on sockets with a fixed pool of workers and a bounded queue, so that a burst of requests waits or is refused and never makes a thread for each. When the queue is full the answer is 429 `rate_limited` at once. The same small server is rewritten for the Go delivery on `net.Listener`, or replaced by `net/http`, which provides the same format. It works with `curl` and with a test client of a few lines. The interface is a separate endpoint from the DNS port, so queries keep working when administration is down [A14 of the synthesis].
+HTTP with JSON bodies. The wire format is the plain HTTP/1.0 subset that `curl`, `http.client` and Go's `net/http` all speak (a request line, headers, a body of `Content-Length` bytes, one request for each connection; no chunked bodies, no keep-alive), written here on sockets with a fixed pool of workers and a bounded queue, so that a burst of requests waits or is refused and never makes a thread for each. One thread accepts connections and reads their heads without blocking (a selector), and only a connection whose head has arrived whole goes to a worker: connections that say nothing, or a byte at a time, cost a place in a table (256 in all, 32 for one address, 5 s to send the head) and never a worker, so eight of them cannot stop the interface. An accept that fails for a reason that passes (no file descriptors left) is counted and tried again. When the queue is full the answer is 429 `rate_limited` at once. The same small server is rewritten for the Go delivery on `net.Listener`, or replaced by `net/http`, which provides the same format. It works with `curl` and with a test client of a few lines. The interface is a separate endpoint from the DNS port, so queries keep working when administration is down [A14 of the synthesis].
 
 | Request | Meaning | Answered by |
 |---------|---------|-------------|
@@ -259,6 +274,8 @@ HTTP with JSON bodies. The wire format is the plain HTTP/1.0 subset that `curl`,
 | `GET /v1/zones` and `GET /v1/zones/{zone}` | The zones and the content and version of one (R1.4) | Any node, with its regime |
 | `GET /v1/status` | Role, regime, applied index, zone versions and the zone states of DS-02 4.5, with reasons (R7.1, R10.3) | Any node, in every regime |
 | `GET /v1/metrics` | The metrics of the node as one JSON object (R10.1): role, term, indexes, recovery time, the lag of each follower on the leader, the state of each zone with its reason and when it began, queries by RCODE and the share answered with authority, operations by outcome, queues, drops and `fsync` time. Counts are since the process started | Any node, in every regime. Needs `read` on some zone, like `/v1/status` |
+
+When the node has stopped (its loop ended, and `GET /v1/status` says why), every other `GET` answers 503 `not_ready` with the reason, and a write is refused `not_ready` at once: a 404 would tell the administrator that an operation was never accepted, and that is the answer he needs most when it is not known. `GET /v1/metrics` still answers, with what the process still knows.
 
 | Outcome | HTTP status |
 |---------|-------------|
@@ -367,6 +384,10 @@ Each node writes one record for every request it handles, including the ones it 
 | `status` | The HTTP status of the answer |
 | `outcome`, `code`, `version`, `index` | As in section 4.2: `accepted`, `rejected` or `unknown` for a write the node took, `refused` for any refusal, and `read` for a read that was answered |
 | `prev` | SHA-256 of the previous record |
+
+A request that the server refuses before the handler sees it (a head that is malformed, too long or late, a connection turned away) has a record too, with the method and path `-` and the code `http_<status>`. These cost their sender nothing and cost an `fsync` on the disk of the Raft log, so at most 20 are written each second and the next record says how many were left out (`not_recorded_<n>`). They also count against the address as failures (8.6).
+
+If a write of the audit file fails, the file is cut back to the last whole record, so that the failure leaves no trace in the chain (a full disk is not tampering); if that fails too, the node writes no more records and so answers no more requests, because no answer goes out without its record.
 
 The file, `audit.log`, holds one record per line in canonical JSON (5.1), which escapes every line feed inside a text, so a line is always one record. `prev` is the SHA-256, in lowercase hexadecimal, of the previous line without its line feed, and null for the first record; `seq` counts from 1. A path longer than 256 characters is cut, so a request cannot make the file grow by its own size. A last line with no line feed is a write that a crash interrupted: the request was never answered, so the node cuts the line off when it starts. `p18.core.audit` implements the format and the chain check.
 

@@ -92,6 +92,9 @@ Dependencies point down. The portable core imports only the standard library and
                                        transport.send   filestore (fsync before any ack)   sink
 ```
 
+- **The loop does not wait for its tick to take a request.** The administrative queue is not the one the loop waits on, so a request put in it wakes the loop with a mark in the inbox (`_wake`). Before this a status read cost a whole tick (10 ms) and every write paid about 5 ms of waiting.
+- **Nothing ends the loop without a word.** An exception the core does not know stops the node with its reason (`NodeCore.handle`); one that escapes the core is caught at the top of the thread (`NodeRuntime._run`). In both the status view answers with the reason, every future that was waiting for the loop is completed, and the administrative interface answers `not_ready` and not a 404.
+- **Heavy work leaves the loop.** A snapshot is captured by the loop (references) and encoded by another thread; the files are written by the loop when the answer comes (`PrepareSnapshot`, `SnapshotPrepared`). The simulator does the encoding at once, so a run is what it was.
 - **The loop is the only writer of the core's state.** The core has no threads and no locks (P9). The loop takes one event at a time, calls `core.handle(event)`, and executes the actions it returns.
 - **The view is a value.** It holds the zones, `fresh_until`, `last_current` and the list of divergent zones. The loop builds a new one when any of them changes and replaces one reference. Readers take the reference once per query. In Python this is an attribute assignment, in Go an atomic pointer. A reader never sees part of a change (R5.3).
 - **Storage is synchronous inside the loop.** An entry is written and flushed before the loop sends any message that depends on it [ADR 4.3]. A slow disk slows replication, never queries.
