@@ -35,12 +35,28 @@ class AuditLog:
             notes.append("cut a torn last line off %s at offset %d" % (PATH, tail.size))
         self.notes = tuple(notes)  # what opening repaired, for the node to log
         self._seq, self._prev = tail.seq, tail.prev
+        self._size = tail.size  # the bytes of whole records: where the file is cut back to when a write fails
+        self._broken = False
 
     def write(self, entry: audit.Entry) -> int:
         """Append the record of one request and make it durable. Returns its ``seq``."""
         with self._lock:
+            if self._broken:  # the file could not be put back to its last whole record: no answer may go out without a record, so none goes out
+                raise OSError("the audit file is not in a state to be written")
             line = audit.encode_record(entry, self._seq, self._prev)
-            self._files.append(PATH, line)
-            self._files.flush(PATH)
+            try:
+                self._files.append(PATH, line)
+                self._files.flush(PATH)
+            except Exception:
+                # The line may be in the file whole (a flush that failed) or in part (an append cut short). Either way it has no place in the chain:
+                # the next record would reuse its ``seq`` or be glued to its end, and ``audit_check`` would report tampering where there was a full
+                # disk. Cut the file back to the last whole record; if that fails too, stop writing rather than go on.
+                try:
+                    self._files.truncate(PATH, self._size)
+                    self._files.flush(PATH)
+                except Exception:
+                    self._broken = True
+                raise
             seq, self._seq, self._prev = self._seq, self._seq + 1, audit.line_hash(line)
+            self._size += len(line)
         return seq

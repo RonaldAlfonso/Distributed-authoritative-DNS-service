@@ -254,5 +254,76 @@ class NodeAuditTest(unittest.TestCase):
         self.assertEqual([r["principal"] for r in records(files)], ["admin", "admin"])  # the open mode's principal
 
 
+
+
+class FailingDisk(MemFileStore):
+    """A disk whose flush fails once, or whose append is cut short once."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_flush = self.cut_append = False
+        self.fail_truncate = False
+
+    def append(self, path, data):
+        if self.cut_append:
+            self.cut_append = False
+            super().append(path, data[: len(data) // 2])
+            raise OSError(28, "no space left on device")
+        super().append(path, data)
+
+    def flush(self, path):
+        if self.fail_flush:
+            self.fail_flush = False
+            raise OSError(28, "no space left on device")
+        super().flush(path)
+
+    def truncate(self, path, size):
+        if self.fail_truncate:
+            raise OSError(5, "input/output error")
+        super().truncate(path, size)
+
+
+class WriteFailureTest(unittest.TestCase):
+    """A write that fails must leave the chain as it was, so that the file stays one that `audit_check` can judge: a full disk is not tampering."""
+
+    def chain_ok(self, disk):
+        return audit.check_chain(disk.read(PATH) or b"")
+
+    def test_a_flush_that_fails_leaves_no_trace_in_the_chain(self):
+        disk = FailingDisk()
+        log = AuditLog(disk, "n0")
+        log.write(entry(1))
+        disk.fail_flush = True
+        with self.assertRaises(OSError):
+            log.write(entry(2))
+        log.write(entry(3))
+        rows = records(disk)
+        self.assertEqual([r["seq"] for r in rows], [1, 2])
+        self.assertEqual([r["time_ms"] for r in rows], [1, 3])
+        self.assertIsNone(self.chain_ok(disk).broken)
+
+    def test_an_append_cut_short_does_not_swallow_the_next_record(self):
+        disk = FailingDisk()
+        log = AuditLog(disk, "n0")
+        log.write(entry(1))
+        disk.cut_append = True
+        with self.assertRaises(OSError):
+            log.write(entry(2))
+        log.write(entry(3))
+        self.assertEqual([r["time_ms"] for r in records(disk)], [1, 3])
+        self.assertIsNone(self.chain_ok(disk).broken)
+
+    def test_when_the_file_cannot_be_put_back_nothing_more_is_written(self):
+        disk = FailingDisk()
+        log = AuditLog(disk, "n0")
+        log.write(entry(1))
+        disk.fail_flush = disk.fail_truncate = True
+        with self.assertRaises(OSError):
+            log.write(entry(2))
+        disk.fail_truncate = False
+        with self.assertRaises(OSError):
+            log.write(entry(3))  # an answer without its record is never sent
+
+
 if __name__ == "__main__":
     unittest.main()

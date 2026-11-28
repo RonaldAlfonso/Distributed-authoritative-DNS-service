@@ -18,6 +18,7 @@ Rules, in the order the failures come:
 """
 from __future__ import annotations
 
+import errno
 import socket
 import struct
 import threading
@@ -147,13 +148,23 @@ class PeerServer:
             self._counts[name] += 1
 
     def _accept(self) -> None:
+        """Accept peers until the server stops. An accept that fails for a reason that will pass (no file descriptors left, a connection reset before
+        it was taken) is counted and tried again after a wait: this is the only door of the node for its peers, and a thread that ended on the first
+        error would leave a node that sends but is never heard."""
+        failures = 0
         while not self._stop.is_set():
             try:
                 sock, _ = self._listener.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                return
+            except OSError as failure:
+                if self._stop.is_set() or failure.errno in (errno.EBADF, errno.ENOTSOCK, errno.EINVAL):  # the listener was closed
+                    return
+                self._count("accept_errors")
+                self._stop.wait(min(1.0, 0.05 * 2 ** min(failures, 8)))
+                failures += 1
+                continue
+            failures = 0
             with self._lock:
                 full = len(self._open) >= MAX_CONNECTIONS
                 if not full:

@@ -52,6 +52,7 @@ from . import httpserve, observability
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
+REFUSAL_AUDIT_PER_SECOND = 20  # records for what the server refuses before the handler, per second; the rest are counted in the next record
 
 
 def load_keys(path: str) -> tuple[auth.Keys | None, str | None]:
@@ -124,7 +125,10 @@ class AdminHttp:
         self._keys, self._wall_s, self._audit = keys, wall_s, audit
         self._failures = auth.FailureLimit()  # failed authentications per address (DS-03 8.6)
         self._failures_lock = threading.Lock()  # requests are answered on several threads
-        self._server = httpserve.HttpServer(host, port, self._handle, workers=workers, queue_size=queue_size, timeout=SOCKET_TIMEOUT_S, overload=self._overloaded)
+        self._refusal_lock = threading.Lock()
+        self._refusal_second, self._refusal_written, self._refusal_suppressed = 0, 0, 0  # the budget of audit records for what the server refuses
+        self._server = httpserve.HttpServer(host, port, self._handle, workers=workers, queue_size=queue_size, timeout=SOCKET_TIMEOUT_S, overload=self._overloaded,
+                                            refusal=self._refused_before_the_handler)
 
     @property
     def address(self) -> tuple:
@@ -140,6 +144,38 @@ class AdminHttp:
     def stats(self) -> dict:
         """What the server counts: requests served and refused, connections turned away because the queue was full, workers busy and requests waiting."""
         return self._server.stats()
+
+    # --- what the server refuses before the handler sees it -------------------------------------
+
+    def _refused_before_the_handler(self, address: tuple, status: int, reason: str) -> None:
+        """A request that never reached ``_handle``: a head that is malformed, too long or late, or a connection turned away. DS-03 8.5 says every request
+        has a record, and 8.6 that a peer that keeps sending what cannot be read is counted against its address.
+
+        Writing a record costs an ``fsync`` on the disk of the Raft log, and these requests cost their sender nothing, so a flood of them must not
+        become a flood of records: ``REFUSAL_AUDIT_PER_SECOND`` are written each second, and the next record says how many were left out."""
+        now = self._wall_s()
+        host = address[0]
+        if self._keys is not None and status != 429:  # a 429 is the server's own doing, not a failure of the client
+            with self._failures_lock:
+                self._failures.failed(host, now)
+        if self._audit is None:
+            return
+        second = int(now)
+        with self._refusal_lock:
+            if second != self._refusal_second:
+                left_out, self._refusal_second, self._refusal_written = self._refusal_suppressed, second, 0
+                self._refusal_suppressed = 0
+            else:
+                left_out = 0
+            if self._refusal_written >= REFUSAL_AUDIT_PER_SECOND:
+                self._refusal_suppressed += 1
+                return
+            self._refusal_written += 1
+        if left_out:
+            self._audit.write(audit.Entry(time_ms=int(now * 1000), node=self._audit.node, remote="-", method="-", path="-", status=0, outcome="refused",
+                                          code="not_recorded_%d" % left_out))
+        self._audit.write(audit.Entry(time_ms=int(now * 1000), node=self._audit.node, remote=host, method="-", path="-", status=status, outcome="refused",
+                                      code="http_%d" % status))
 
     # --- one request -------------------------------------------------------------------------
 
@@ -263,6 +299,11 @@ class AdminHttp:
                 return denied
             metrics = observability.collect(self._runtime, int(self._wall_s() * 1000))
             return (200, metrics) if metrics is not None else (503, {"error": "the node did not answer"})
+        stopped = self._runtime.stopped_reason
+        if stopped is not None and parts[1:2] in (["zones"], ["ops"]):
+            # The loop has ended and holds the only copy of the zones and of the table of operations in this process. Say so: a 404 would
+            # tell the administrator that an operation was never accepted, and that is the answer he needs most when it is not known.
+            return admin.refusal_response("not_ready", "the node has stopped: %s" % stopped)
         if parts == ["v1", "zones"]:
             denied = self._forbidden(caller, auth.READ)
             if denied:
