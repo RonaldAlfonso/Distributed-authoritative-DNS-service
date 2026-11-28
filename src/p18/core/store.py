@@ -25,7 +25,7 @@ A snapshot is not a record [DS-03 6.2]:
     body     length bytes          canonical JSON
     digest   32 bytes              SHA-256 of everything before it
 
-The body is the state the node writes (`clock_hi`, the zones and the deduplication table)
+The body is the state the node writes (the zones and the deduplication table)
 plus the `index` and `term` of the last entry it includes, which the store adds.
 """
 import enum
@@ -222,7 +222,7 @@ def _is_int(value: object) -> bool:
 class Snapshot:
     """The applied state of a node at an index [DS-03 6.4].
 
-    ``state`` is what the node builds, a canonical JSON object with `clock_hi`, the zones
+    ``state`` is what the node builds, a canonical JSON object with the zones
     and the deduplication table. The store never looks inside it.
     """
 
@@ -429,15 +429,19 @@ class Store:
         a crash leaves the old snapshot or the new one, never half of one. The older files
         are deleted only after that [DS-03 6.3].
         """
-        data = _or_raise(*encode_snapshot(snapshot))
+        self.save_snapshot_bytes(snapshot.index, _or_raise(*encode_snapshot(snapshot)))
+
+    def save_snapshot_bytes(self, index: int, data: bytes) -> None:
+        """``save_snapshot`` for a snapshot that was already encoded (``encode_snapshot``): the encoding is the work that grows with the state, so
+        a node does it on another thread and brings the bytes here, where the files are written by the one thread that owns them."""
         existing = snapshot_indexes(self._files)
-        if existing and snapshot.index < existing[-1]:
-            raise ValueError("snapshot at %d is older than the one at %d" % (snapshot.index, existing[-1]))
-        self._files.replace(snapshot_path(snapshot.index), data)
-        kept = sorted(set(existing) | {snapshot.index})[-SNAPSHOTS_KEPT:]
-        for index in existing:
-            if index not in kept:
-                self._files.remove(snapshot_path(index))
+        if existing and index < existing[-1]:
+            raise ValueError("snapshot at %d is older than the one at %d" % (index, existing[-1]))
+        self._files.replace(snapshot_path(index), data)
+        kept = sorted(set(existing) | {index})[-SNAPSHOTS_KEPT:]
+        for old in existing:
+            if old not in kept:
+                self._files.remove(snapshot_path(old))
 
     def snapshot_file(self, index: int) -> Optional[bytes]:
         """The bytes of the snapshot file at ``index`` as they are on disk (what the leader sends in chunks), or None."""
@@ -464,8 +468,8 @@ class Store:
         not agree with it. The snapshot is durable before anything is removed, so a crash in between leaves a snapshot ahead of a log that
         `recover` knows to drop."""
         self.save_snapshot(snapshot)
-        while self._segments:
-            self._files.remove(self._segments.pop(0).path)
+        while self._segments:  # newest first: a crash in between leaves the first entries of the old log, a log that still has no gap, behind the snapshot
+            self._files.remove(self._segments.pop().path)
         self._base = snapshot.index
 
     def save_hint(self, hint: Hint) -> None:
@@ -540,18 +544,26 @@ def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
     # compacted), and without one the node stops: `damaged_snapshot`.
     notes: List[str] = []
     snapshot = None
+    conflict = False
     for index in reversed(snapshots):
         found, error = decode_snapshot(files.read(snapshot_path(index)) or b"")
         problem = str(error) if found is None else _mismatch(found, index, entries, base)
         if problem is None:
             snapshot = found
             break
+        if found is not None and _conflicts(found, index, entries, base):
+            # A whole snapshot inside the log with another term at its entry. The log of a node never disagrees with its own snapshot, because a
+            # snapshot holds applied entries and those are never replaced. What is left is an installation from the leader that a crash cut:
+            # the snapshot is written first, then the old log is removed, and what remains is a piece of a log the snapshot replaced.
+            snapshot, conflict = found, True
+            notes.append("%s disagrees with the log (%s): an installation was interrupted" % (snapshot_path(index), problem))
+            break
         notes.append("skipped %s: %s" % (snapshot_path(index), problem))
     if base > 0 and snapshot is None:
         return None, StoreError("damaged_snapshot", "the log starts at entry %d and no snapshot is whole and agrees with it" % (base + 1))
-    behind = snapshot is not None and bool(segments) and snapshot.index > base + len(entries)  # the snapshot is ahead of the whole log
+    behind = snapshot is not None and bool(segments) and (conflict or snapshot.index > base + len(entries))  # the snapshot replaces the whole log
     if behind:
-        notes.append("dropped the log, which ends at entry %d, behind the snapshot at %d" % (base + len(entries), snapshot.index))
+        notes.append("dropped the log, which ends at entry %d, behind or against the snapshot at %d" % (base + len(entries), snapshot.index))
     if snapshot is not None and (behind or not segments):
         entries, base = [], snapshot.index  # the snapshot is all the node has: the log starts after it
     base_term = snapshot.term if snapshot is not None and snapshot.index == base else None
@@ -563,15 +575,24 @@ def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
     commit = hint.commit if hint is not None else 0
     last = base + len(entries)
     if commit > last:
-        notes.append("the hint says entry %d is committed, but the log ends at %d" % (commit, last))
+        # The hint is written after the commit index moves, and the commit index only covers entries that are on this node's disk (a node
+        # acknowledges an entry after its fsync, and a leader commits after its own). So the log cannot end before the hint: entries that
+        # this node acknowledged, which may be part of a majority, are gone, and a node that votes with them missing can elect a leader
+        # without them. It must not start; an operator decides (DS-03 6.5).
+        return None, StoreError("damaged_log", "the hint says entry %d is committed, but the log ends at entry %d: acknowledged entries are missing" % (commit, last))
+    top = snapshots[-1] if snapshots else 0
+    if top > last:
+        # A snapshot file exists that the log cannot stand in for: the node had applied entries up to there and cannot rebuild them.
+        # Starting would take a rollback for a clean start, with its vote and term kept.
+        return None, StoreError("damaged_snapshot", "the snapshot at entry %d cannot be used and the log ends at entry %d: applied entries are missing" % (top, last))
     applied = max(snapshot.index if snapshot is not None else 0, min(commit, last))
 
     for path in leftovers:
         files.remove(path)
         notes.append("deleted %s, left by a crash in the middle of a replace" % path)
     if behind:
-        while segments:  # removed oldest first, as ``install_snapshot`` does
-            files.remove(segments.pop(0).path)
+        while segments:  # newest first, as ``install_snapshot`` does
+            files.remove(segments.pop().path)
     elif segments and not segments[-1].starts:
         files.remove(segments[-1].path)
         notes.append("deleted %s: no whole entry reached it" % segments.pop().path)
@@ -614,6 +635,11 @@ def _mismatch(snapshot: Snapshot, index: int, entries: List[Entry], base: int = 
     if base < snapshot.index <= base + len(entries) and entries[snapshot.index - base - 1].term != snapshot.term:
         return "entry %d has term %d in the log, not %d" % (index, entries[index - base - 1].term, snapshot.term)
     return None
+
+
+def _conflicts(snapshot: Snapshot, index: int, entries: List[Entry], base: int) -> bool:
+    """A whole snapshot that sits inside the log and disagrees with the entry there."""
+    return snapshot.index == index and base < index <= base + len(entries) and entries[index - base - 1].term != snapshot.term
 
 
 def _framed(payload: Optional[bytes], error: object) -> bytes:

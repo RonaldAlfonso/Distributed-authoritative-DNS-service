@@ -39,8 +39,11 @@ POINTS = {
 }
 
 
-class PowerCut(Exception):
-    """The power went off at a trap: nothing of the node runs after this."""
+class PowerCut(BaseException):
+    """The power went off at a trap: nothing of the node runs after this.
+
+    It is not an ``Exception`` because a power cut is not something that code can catch and survive. The node stops on any ``Exception`` and says why
+    (``NodeCore.handle``), and that would turn the power cut of a test into a stop that the node reports and then lives through."""
 
     def __init__(self, point: str = "") -> None:
         super().__init__(point)
@@ -169,8 +172,15 @@ def damage(files, how: str) -> str:
         if not logs:
             raise ValueError("the node has no log to cut")
         path = logs[-1]
-        files.truncate(path, len(files.read(path)) - 3)  # the last record loses its tail: a write the power cut half-way
-        return "cut the last record of %s" % path
+        data = files.read(path)
+        from p18.core.store import read_records
+
+        last = read_records(data).records[-1]
+        whole = data[last.offset:]
+        # A write the power cut half-way: the start of one more record, which was never acknowledged. (Cutting the end of a record that was acknowledged is not a
+        # torn tail but a loss of data, and recovery refuses to start on it when the commit hint covers it: DS-03 6.5 step 6.)
+        files.append(path, whole[:-3])
+        return "added half of a record to the end of %s" % path
     if how == "flip_byte":
         if not logs:
             raise ValueError("the node has no log to damage")
