@@ -24,6 +24,7 @@ What it answers (RQ-01 R3, standards survey B1 to B21):
 - Minimal EDNS(0) (RFC 6891): one OPT record is answered with an OPT of version
   0, unknown options and the DO bit are ignored, a second OPT or a damaged one
   is FORMERR, and a version above 0 is BADVERS.
+- Over TCP a response is limited to 65 535 octets, the most its length prefix can say, and is cut down like a UDP one.
 - Over UDP a response is limited to 512 octets, or to the size the client
   announced, between 512 and EDNS_PAYLOAD. Additional records go first. If an
   answer record set still does not fit, TC is set and whole record sets are
@@ -74,6 +75,7 @@ RCODE_BADVERS = 16
 
 MIN_UDP_SIZE = 512
 EDNS_PAYLOAD = 1232  # the size this server announces and the most it sends over UDP [proposal]
+MAX_TCP_SIZE = 65535  # a reply over TCP has a two-octet length in front of it: nothing larger can be sent, so it is cut down like a UDP one
 MAX_CNAME_CHAIN = 16
 
 EDE_OTHER = 0
@@ -300,7 +302,7 @@ def resolve(view: View, now_ms: int, query: bytes, udp: bool = True) -> bytes | 
     question: Question = message.questions[0]
     if question.qtype == TYPE_OPT:
         return _fit(request, _Reply(RCODE_FORMERR), None)
-    limit = None
+    limit = MAX_TCP_SIZE
     if udp:
         limit = MIN_UDP_SIZE
         if request.edns is not None:

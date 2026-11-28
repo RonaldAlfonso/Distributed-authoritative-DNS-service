@@ -146,12 +146,13 @@ _MIN_RECORD = 11
 class _Reader:
     """Cursor over a message with a sticky error: after the first failure every read returns zero values."""
 
-    __slots__ = ("data", "pos", "err")
+    __slots__ = ("data", "pos", "err", "hops")
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, hops: int = 0) -> None:
         self.data = data
         self.pos = 0
         self.err: str | None = None
+        self.hops = hops  # compression pointers the message may still follow, all names together
 
     def fail(self, message: str) -> None:
         if self.err is None:
@@ -194,11 +195,19 @@ class _Reader:
         return value
 
 
+# Compression pointers a whole message may follow: a few for each name it holds, and some to spare. A compressor points a name at the first
+# earlier name with the same ending, and that one may itself end in a pointer, so a name needs a hop for each level it shares: a handful in
+# any real zone. A pointer that leads to another pointer reads no label, so the 255 octet limit does not count it, and without a bound a few
+# thousand octets make a decoder do millions of hops: 340 questions that each point at the one before took 54 ms, 900 times an ordinary query.
+POINTERS_PER_NAME = 8
+POINTERS_SPARE = 64
+
+
 def _read_name(r: _Reader) -> Name | None:
     """Read a possibly compressed name at the cursor.
 
-    Every pointer must point strictly backwards. A pointer chain therefore cannot
-    loop without reading labels, and the 255 octet limit stops any loop that does.
+    Every pointer must point strictly backwards, so a chain cannot loop. How many a message may follow is bounded
+    too (``_Reader.hops``).
     The cursor ends after the first pointer, or after the terminating zero octet.
     """
     if r.err is not None:
@@ -236,6 +245,10 @@ def _read_name(r: _Reader) -> Name | None:
                 end = p + 2
             if target >= p:
                 r.fail("compression pointer does not point backwards")
+                return None
+            r.hops -= 1
+            if r.hops < 0:
+                r.fail("too many compression pointers")
                 return None
             p = target
         else:
@@ -318,6 +331,7 @@ def decode_message(data: bytes) -> tuple[Message | None, str | None]:
     msg_id = r.u16()
     flags = r.u16()
     qdcount, ancount, nscount, arcount = r.u16(), r.u16(), r.u16(), r.u16()
+    r.hops = POINTERS_SPARE + POINTERS_PER_NAME * (qdcount + ancount + nscount + arcount)
     header = Header(
         id=msg_id,
         qr=bool(flags >> 15 & 1),

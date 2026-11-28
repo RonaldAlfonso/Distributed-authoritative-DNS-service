@@ -414,6 +414,19 @@ class TruncationTest(unittest.TestCase):
         self.assertFalse(reply.header.tc)
         self.assertEqual(len(reply.answers), 40)
 
+    def test_tcp_is_limited_to_what_its_length_prefix_can_say(self):
+        """Nothing above 65 535 octets can be sent on TCP, so a reply that would be larger is cut down like a UDP one, and never raises."""
+        from unittest import mock
+
+        from p18.core import resolver
+
+        with mock.patch.object(resolver, "MAX_TCP_SIZE", 400):
+            raw = resolve(self.view, NOW, query("many.t.test."), udp=False)
+        self.assertLessEqual(len(raw), 400)
+        reply = decode_message(raw)[0]
+        self.assertTrue(reply.header.tc)
+        self.assertEqual(reply.answers, ())
+
     def test_edns_raises_the_limit_up_to_our_payload(self):
         reply = ask(self.view, "many.t.test.", additional=[opt(payload=4096)])
         self.assertFalse(reply.header.tc)

@@ -279,3 +279,49 @@ class TextFormHelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NameTextRoundTripTest(unittest.TestCase):
+    """The text of a name is what the interface and the zone files carry, so reading it back must give the same name. The characters that mean
+    something in a master file (; ( ) " @ $) used to be written as they were, and about half of the names that held one could not be read back."""
+
+    def test_names_with_special_characters_round_trip_through_the_text_of_rdata(self):
+        import random
+
+        from p18.core.codec import MX, NameData, TYPE_CNAME, TYPE_MX
+        from p18.core.masterfile import format_rdata, parse_rdata_text
+        from p18.core.names import make_name
+
+        rng = random.Random(5)
+        origin = parse_name("example.test.")[0]
+        alphabet = b'ab;()"@$\\. \t\x00\x7f\xffAZ*-_'
+        checked = 0
+        for _ in range(3000):
+            labels = [bytes(rng.choice(alphabet) for _ in range(rng.randint(1, 5))) for _ in range(rng.randint(1, 3))]
+            name, error = make_name(labels)
+            if error:
+                continue
+            for rtype, rdata in ((TYPE_CNAME, NameData(name)), (TYPE_MX, MX(5, name))):
+                text = format_rdata(rtype, rdata)
+                back, problem = parse_rdata_text(rtype, text, origin)
+                self.assertIsNone(problem, text)
+                self.assertEqual(back, rdata, text)
+                checked += 1
+        self.assertGreater(checked, 4000)
+
+    def test_a_zone_with_such_a_name_is_written_and_read_back(self):
+        from p18.core.masterfile import format_zone, load_zone
+
+        text = r"""$ORIGIN example.test.
+$TTL 60
+@ SOA ns1 admin 1 1 1 1 1
+@ NS ns1
+ns1 A 192.0.2.1
+weird\;one CNAME target\(x\)
+target\(x\) A 192.0.2.2
+"""
+        zone, error = load_zone(text)
+        self.assertIsNone(error)
+        again, error = load_zone(format_zone(zone))
+        self.assertIsNone(error)
+        self.assertEqual(again.digest_sum, zone.digest_sum)
