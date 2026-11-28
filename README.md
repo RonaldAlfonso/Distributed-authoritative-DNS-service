@@ -4,6 +4,7 @@ P18 (Distributed Systems 2026): distributed authoritative DNS service.
 
 - Plan: [docs/project-plan.md](docs/project-plan.md)
 - Contribution rules: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Phase 1 (Ray prototype and its documents): [docs/phase1.md](docs/phase1.md)
 
 ## Run the Ray prototype (Phase 1)
 
