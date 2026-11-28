@@ -6,7 +6,7 @@ import unittest
 from p18.core.codec import A, MX, SOA, TXT, NameData, TYPE_A, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_SOA, TYPE_TXT
 from p18.core.dnscanon import name_order_key
 from p18.core.names import parse_name
-from p18.core.zone import make_rrset, make_zone
+from p18.core.zone import MAX_RRSET_RDATA_OCTETS, make_rrset, make_zone
 from p18.core.zonehash import zone_hash, zone_hash_hex
 
 
@@ -46,17 +46,14 @@ class ZoneHashTest(unittest.TestCase):
         admin = bytes.fromhex("0561646d696e") + apex
         soa_rdata = ns1 + admin + (7).to_bytes(4, "big") + (3600).to_bytes(4, "big") + (600).to_bytes(4, "big") + (86400).to_bytes(4, "big") + (120).to_bytes(4, "big")
 
-        def header(owner, rtype, ttl, count):
-            return owner + rtype.to_bytes(2, "big") + (1).to_bytes(2, "big") + ttl.to_bytes(4, "big") + count.to_bytes(2, "big")
+        def digest(owner, rtype, ttl, values):
+            data = b"P18-RS1" + owner + rtype.to_bytes(2, "big") + (1).to_bytes(2, "big") + ttl.to_bytes(4, "big") + len(values).to_bytes(4, "big")
+            for v in sorted(values):
+                data += len(v).to_bytes(4, "big") + v
+            return int.from_bytes(hashlib.sha256(data).digest(), "big")
 
-        def value(data):
-            return len(data).to_bytes(2, "big") + data
-
-        expected = b"P18-ZH1" + apex
-        # owner order: example.com. (NS=2, SOA=6), then www.example.com.
-        expected += header(apex, 2, 300, 1) + value(ns1)
-        expected += header(apex, 6, 300, 1) + value(soa_rdata)
-        expected += header(www, 1, 60, 2) + value(bytes([10, 0, 0, 1])) + value(bytes([10, 0, 0, 2]))
+        total = digest(apex, 2, 300, [ns1]) + digest(apex, 6, 300, [soa_rdata]) + digest(www, 1, 60, [bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2])])
+        expected = b"P18-ZH2" + apex + (3).to_bytes(4, "big") + (total % 2**256).to_bytes(32, "big")
         self.assertEqual(zone_hash(z), hashlib.sha256(expected).digest())
         self.assertEqual(zone_hash_hex(z), hashlib.sha256(expected).hexdigest())
 
@@ -106,6 +103,89 @@ class ZoneHashTest(unittest.TestCase):
             shuffled = list(records)
             rng.shuffle(shuffled)
             self.assertEqual(zone_hash(zone(*records)), zone_hash(zone(*shuffled)))
+
+
+class IncrementalHashTest(unittest.TestCase):
+    """The zone keeps the sum of the digests of its record sets. After any sequence of changes it must be the sum that a zone
+    built from scratch from the same sets has, or two nodes that got there by different paths would see a divergence."""
+
+    def from_scratch(self, z):
+        rebuilt, error = make_zone(z.apex, z.rrsets(), z.version)
+        self.assertIsNone(error)
+        return rebuilt
+
+    def test_a_change_gives_the_hash_of_a_zone_built_from_scratch(self):
+        z = zone(rs("www.example.com.", TYPE_A, 60, a("10.0.0.1")))
+        z2, error = z.with_rrset(rs("www.example.com.", TYPE_A, 60, a("10.0.0.9")))
+        self.assertIsNone(error)
+        self.assertEqual(zone_hash(z2), zone_hash(self.from_scratch(z2)))
+        self.assertNotEqual(zone_hash(z2), zone_hash(z))
+
+    def test_random_sequences_of_puts_and_deletes_agree_with_a_full_rebuild(self):
+        rng = random.Random(11)
+        for round_ in range(40):
+            z = zone()
+            for step in range(rng.randrange(5, 40)):
+                name = n("h%d.example.com." % rng.randrange(6))
+                if rng.random() < 0.7:
+                    rtype = rng.choice([TYPE_A, TYPE_TXT])
+                    data = a("10.0.%d.%d" % (rng.randrange(3), rng.randrange(3))) if rtype == TYPE_A else TXT((bytes([97 + rng.randrange(3)]),))
+                    new, error = z.with_rrset(rs(name.to_text(), rtype, rng.choice([30, 60]), data))
+                else:
+                    types = list(z.rrsets_at(name))
+                    new, error = z.without_rrset(name, rng.choice(types)) if types else (None, "none")
+                if error is None:
+                    z = new
+                self.assertEqual(zone_hash(z), zone_hash(self.from_scratch(z)), "round %d step %d" % (round_, step))
+                self.assertEqual(z.rrset_count, len(z.rrsets()))
+
+    def test_putting_the_same_set_again_leaves_the_hash_alone(self):
+        z = zone(rs("www.example.com.", TYPE_A, 60, a("10.0.0.1")))
+        z2, _ = z.with_rrset(rs("www.example.com.", TYPE_A, 60, a("10.0.0.1")))
+        self.assertEqual(zone_hash(z), zone_hash(z2))
+
+    def test_a_change_does_not_visit_the_rest_of_the_zone(self):
+        """The cost of a change must not grow with the zone: the old code hashed every record set again."""
+        import time
+
+        z = zone(*[rs("h%d.example.com." % i, TYPE_A, 60, a("10.0.%d.%d" % (i // 250, i % 250))) for i in range(5000)])
+        started = time.perf_counter()
+        for i in range(200):
+            z, error = z.with_rrset(rs("h%d.example.com." % (i % 50), TYPE_A, 61 + i, a("10.9.0.1")))
+            self.assertIsNone(error)
+            zone_hash(z)
+        per_change = (time.perf_counter() - started) / 200
+        self.assertLess(per_change, 0.01, "a change on a zone of 5000 sets took %.1f ms" % (per_change * 1000))
+
+
+class NamesAboveTest(unittest.TestCase):
+    def test_empty_non_terminals_follow_the_changes(self):
+        z = zone()
+        self.assertFalse(z.name_exists(n("b.example.com.")))  # builds the set
+        z, _ = z.with_rrset(rs("host.b.example.com.", TYPE_A, 60, a("10.0.0.1")))
+        self.assertTrue(z.name_exists(n("b.example.com.")))  # added with the owner below it, without building the set again
+        z, _ = z.with_rrset(rs("c.d.example.com.", TYPE_A, 60, a("10.0.0.2")))
+        self.assertTrue(z.name_exists(n("d.example.com.")))
+        z, _ = z.without_rrset(n("host.b.example.com."), TYPE_A)
+        self.assertFalse(z.name_exists(n("b.example.com.")))
+        self.assertTrue(z.name_exists(n("d.example.com.")))
+
+
+class SizeLimitTest(unittest.TestCase):
+    def test_a_record_set_that_nothing_downstream_could_carry_is_refused(self):
+        """257 strings of 255 octets are 65 792 octets of rdata: more than a record can hold on the wire (16-bit RDLENGTH), and the
+        old hash overflowed on it. It must be refused when it is applied, the same on every node."""
+        big = TXT(tuple(b"x" * 255 for _ in range(257)))
+        value, error = make_rrset(n("t.example.com."), TYPE_TXT, 60, [big])
+        self.assertIsNone(value)
+        self.assertEqual(error.code, "limit_exceeded")
+
+    def test_the_largest_accepted_set_can_be_hashed_and_encoded(self):
+        strings = tuple(b"y" * 255 for _ in range(MAX_RRSET_RDATA_OCTETS // 256))  # 256 octets each with its length byte
+        value, error = make_rrset(n("t.example.com."), TYPE_TXT, 60, [TXT(strings)])
+        self.assertIsNone(error)
+        z = zone(value)
+        self.assertEqual(len(zone_hash(z)), 32)
 
 
 if __name__ == "__main__":

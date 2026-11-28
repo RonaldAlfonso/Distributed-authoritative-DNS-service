@@ -27,14 +27,14 @@ from typing import Mapping
 
 from . import canonical, ops
 from .codec import NameData, TYPE_NS, TYPE_SOA
-from .dedup import CAP, RETAIN_MS, DedupRecord, DedupTable
+from .dedup import CAP, DedupRecord, DedupTable
 from .dnscanon import canonical_rdata, name_order_key
 from .names import Name
 from .names import parse_name
 from .zone import RRset, Zone, ZoneError, make_rrset, make_zone
 from .zonehash import zone_hash_hex
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2  # 2: no clock_hi and no time in the deduplication records (the table is cut by log index only)
 MAX_ZONES = 64
 MAX_ID_LENGTH = 64
 MAX_PRINCIPAL_LENGTH = 256
@@ -52,7 +52,7 @@ class Command:
     kind: str  # "op" or "noop"
     op_id: str = ""
     principal: str = ""
-    at: int = 0  # the leader's time in milliseconds when it received the request: used only to evict old IDs
+    at: int = 0  # the leader's time in milliseconds when it received the request: for the log and the audit trail, never for what the state does
     op: ops.Operation | None = None
     malformed: str = ""  # why an operation entry could not be read; apply rejects it
 
@@ -224,8 +224,8 @@ def _put(zone: Zone, item: ops.Put) -> Zone:
     return changed
 
 
-def _delete(zone: Zone, item: ops.Delete) -> Zone:
-    changed, error = zone.without_rrset(item.name, item.rtype)
+def _delete(zone: Zone, item: ops.Delete, transient: bool = False) -> Zone:
+    changed, error = zone.without_rrset(item.name, item.rtype, transient)
     if error is not None:
         raise _Fail(error.code, error.detail)
     return changed
@@ -234,15 +234,44 @@ def _delete(zone: Zone, item: ops.Delete) -> Zone:
 # --- the state -----------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class StateCapture:
+    """What a snapshot is made from: the index, the zones and the deduplication records at that moment. Immutable, so any thread may read it."""
+
+    last_applied: int
+    zones: dict
+    dedup: tuple
+
+    def body(self) -> bytes:
+        """The snapshot body: see ``ReplicatedState.snapshot_body``."""
+        zones = []
+        for apex in sorted(self.zones, key=name_order_key):
+            zone = self.zones[apex]
+            rrsets = sorted(zone.rrsets(), key=lambda rs: (name_order_key(rs.name), rs.rtype))
+            zones.append({
+                "zone": apex.to_text(),
+                "version": zone.version,
+                "hash": zone_hash_hex(zone),
+                "rrsets": [{"name": rs.name.to_text(), "type": rs.rtype, "ttl": rs.ttl, "rdata": [ops.rdata_to_hex(rs.rtype, v) for v in rs.rdata]} for rs in rrsets],
+            })
+        dedup = [
+            {"id": op_id, "p": r.principal, "digest": r.digest, "accepted": r.accepted, "code": r.code, "version": r.version, "index": r.index}
+            for op_id, r in self.dedup
+        ]
+        body = {"version": SNAPSHOT_VERSION, "last_applied": self.last_applied, "zones": zones, "dedup": dedup}
+        data, error = canonical.encode_json(body)
+        if error is not None:
+            raise ValueError(error)  # the state holds only what the encoder accepts: a failure here is a bug
+        return data
+
+
 class ReplicatedState:
     """The zones and the deduplication table of one node, changed only by ``apply``."""
 
-    def __init__(self, retain_ms: int = RETAIN_MS, cap: int = CAP, max_zones: int = MAX_ZONES) -> None:
+    def __init__(self, cap: int = CAP, max_zones: int = MAX_ZONES) -> None:
         self._zones: dict[Name, Zone] = {}
         self._max_zones = max_zones
-        self._dedup = DedupTable(retain_ms, cap)
-        self._hashes: dict[Name, tuple[Zone, str]] = {}
-        self.clock_hi = 0
+        self._dedup = DedupTable(cap)
         self.last_applied = 0
         self.generation = 0  # grows every time the zones change, so a caller can tell cheaply
 
@@ -265,10 +294,7 @@ class ReplicatedState:
         out = []
         for apex in sorted(self._zones, key=name_order_key):
             zone = self._zones[apex]
-            cached = self._hashes.get(apex)
-            if cached is None or cached[0] is not zone:
-                cached = self._hashes[apex] = (zone, zone_hash_hex(zone))
-            out.append((apex.to_text(), zone.version, cached[1]))
+            out.append((apex.to_text(), zone.version, zone_hash_hex(zone)))
         return out
 
     def apply(self, index: int, term: int, command: Command) -> Outcome | None:
@@ -280,7 +306,6 @@ class ReplicatedState:
             return None
         if command.malformed or command.op is None:
             return Outcome(False, "malformed", None, index, command.malformed)
-        self.clock_hi = max(self.clock_hi, command.at)
         digest = ops.digest(command.op)
         seen = self._dedup.get(command.op_id)
         if seen is not None:
@@ -289,12 +314,28 @@ class ReplicatedState:
                 if seen.principal == command.principal and seen.digest == digest
                 else Outcome(False, "id_reused", None, index)
             )
-            self._dedup.evict(self.clock_hi)
             return outcome
-        outcome = self._execute(command.op, index)
-        self._dedup.add(command.op_id, DedupRecord(command.principal, digest, outcome.accepted, outcome.code, outcome.version, index, command.at))
-        self._dedup.evict(self.clock_hi)
+        outcome = self._execute_total(command.op, index)
+        self._dedup.add(command.op_id, DedupRecord(command.principal, digest, outcome.accepted, outcome.code, outcome.version, index))
         return outcome
+
+    def _execute_total(self, op: ops.Operation, index: int) -> Outcome:
+        """Apply an operation so that an entry which is already committed can never stop the node.
+
+        Every node applies the same entry to the same state, so an exception raised by a defect in ``_execute`` is raised on every node:
+        if it stopped them, one entry would stop the whole group, and a restart would replay it and stop it again. The entry is committed
+        and cannot be removed, so the way out is to give it an outcome, the same on every node: it is rejected, nothing changes, and the
+        code ``internal_error`` and the node's log say what happened. ``_execute`` builds the new zone before it replaces the old one, so
+        an exception leaves the state as it was.
+
+        What is not caught is what is not the same on every node: running out of memory or of stack depends on the machine.
+        """
+        try:
+            return self._execute(op, index)
+        except (MemoryError, RecursionError):
+            raise
+        except Exception as failure:  # a defect: the same on every node that applies this entry
+            return Outcome(False, "internal_error", None, index, "%s: %s" % (type(failure).__name__, failure))
 
     def _execute(self, op: ops.Operation, index: int) -> Outcome:
         try:
@@ -309,11 +350,16 @@ class ReplicatedState:
                 self._replace_zones(lambda zones: zones.pop(op.zone))
                 return Outcome(True, "applied", None, index)
             working = zone
+            batch = op.kind == "batch"
             for position, item in enumerate(op.items):
                 try:
-                    working = _put(working, item) if isinstance(item, ops.Put) else _delete(working, item)
+                    working = _put(working, item) if isinstance(item, ops.Put) else _delete(working, item, transient=batch)
                 except _Fail as failure:
-                    raise _Fail(failure.code, "item %d: %s" % (position, failure.detail) if op.kind == "batch" else failure.detail) from None
+                    raise _Fail(failure.code, "item %d: %s" % (position, failure.detail) if batch else failure.detail) from None
+            if batch:  # a batch is one change: what must hold is the zone it ends with, so delete-then-put of an apex record is the same as a replace
+                error = working.apex_error()
+                if error is not None:
+                    raise _Fail(error.code, "the batch leaves the zone invalid: %s" % error.detail)
             if _unchanged(zone, working, op.items):
                 return Outcome(True, "no_change", zone.version, index)
             stamped, error = _stamp(working, index)
@@ -350,6 +396,14 @@ class ReplicatedState:
 
     # --- snapshots -----------------------------------------------------------------------------
 
+    def capture(self) -> "StateCapture":
+        """The state as it is now, in a form that can be turned into a snapshot on another thread while this one goes on applying entries.
+
+        It copies references and no data: zones and deduplication records are immutable values, so the copy costs a pass over the table of IDs and the
+        dictionary of zones, which is milliseconds, and the work that grows with the size of the state (writing every record of every zone as
+        canonical JSON, about 60 ms for a zone of 9 000 records and 170 ms with 20 000 remembered IDs) is done from the capture."""
+        return StateCapture(self.last_applied, dict(self._zones), tuple(self._dedup.items()))
+
     def snapshot_body(self) -> bytes:
         """The whole state as canonical JSON: what C6 wraps in the snapshot envelope (DS-03 6.4).
 
@@ -357,45 +411,27 @@ class ReplicatedState:
         its entries were applied, so two nodes at the same index write the same bytes. A node that restored from a
         snapshot writes, at the same index, the bytes it was given.
         """
-        zones = []
-        for apex in sorted(self._zones, key=name_order_key):
-            zone = self._zones[apex]
-            rrsets = sorted(zone.rrsets(), key=lambda rs: (name_order_key(rs.name), rs.rtype))
-            zones.append({
-                "zone": apex.to_text(),
-                "version": zone.version,
-                "hash": zone_hash_hex(zone),
-                "rrsets": [{"name": rs.name.to_text(), "type": rs.rtype, "ttl": rs.ttl, "rdata": [ops.rdata_to_hex(rs.rtype, v) for v in rs.rdata]} for rs in rrsets],
-            })
-        dedup = [
-            {"id": op_id, "p": r.principal, "digest": r.digest, "accepted": r.accepted, "code": r.code, "version": r.version, "index": r.index, "at": r.at}
-            for op_id, r in self._dedup.items()
-        ]
-        body = {"version": SNAPSHOT_VERSION, "last_applied": self.last_applied, "clock_hi": self.clock_hi, "zones": zones, "dedup": dedup}
-        data, error = canonical.encode_json(body)
-        if error is not None:
-            raise ValueError(error)  # the state holds only what the encoder accepts: a failure here is a bug
-        return data
+        return self.capture().body()
 
     @classmethod
-    def from_snapshot(cls, data: bytes, retain_ms: int = RETAIN_MS, cap: int = CAP, max_zones: int = MAX_ZONES) -> tuple["ReplicatedState | None", str | None]:
+    def from_snapshot(cls, data: bytes, cap: int = CAP, max_zones: int = MAX_ZONES) -> tuple["ReplicatedState | None", str | None]:
         """Rebuild a state from ``snapshot_body``. Everything is checked: the form, every zone against the rules of DS-03
         2.2, the serial against the version, and the hash of every zone against the hash the snapshot carries."""
         body, error = canonical.decode_json(data)
         if error is not None:
             return None, error
-        if not isinstance(body, dict) or set(body) != {"version", "last_applied", "clock_hi", "zones", "dedup"}:
-            return None, "a snapshot body has the fields version last_applied clock_hi zones dedup"
+        if not isinstance(body, dict) or set(body) != {"version", "last_applied", "zones", "dedup"}:
+            return None, "a snapshot body has the fields version last_applied zones dedup"
         if body["version"] != SNAPSHOT_VERSION:
             return None, "snapshot version %r is not supported" % (body["version"],)
-        last_applied, clock_hi = body["last_applied"], body["clock_hi"]
-        if not _non_negative(last_applied) or not _non_negative(clock_hi):
-            return None, "last_applied and clock_hi are non-negative integers"
+        last_applied = body["last_applied"]
+        if not _non_negative(last_applied):
+            return None, "last_applied is a non-negative integer"
         if not isinstance(body["zones"], list) or not isinstance(body["dedup"], list):
             return None, "zones and dedup are lists"
         if len(body["zones"]) > max_zones:
             return None, "a snapshot has at most %d zones" % max_zones
-        state = cls(retain_ms, cap, max_zones)
+        state = cls(cap, max_zones)
         zones: dict[Name, Zone] = {}
         for raw in body["zones"]:
             zone, error = _zone_from_json(raw, last_applied)
@@ -411,7 +447,7 @@ class ReplicatedState:
             if not state._dedup.add(raw["id"], record):
                 return None, "operation ID %s appears twice" % raw["id"]
         state._zones = zones
-        state.last_applied, state.clock_hi = last_applied, clock_hi
+        state.last_applied = last_applied
         return state, None
 
 
@@ -463,8 +499,8 @@ def _zone_from_json(raw, last_applied: int) -> tuple[Zone | None, str | None]:
 
 
 def _dedup_from_json(raw, last_applied: int) -> tuple[DedupRecord | None, str | None]:
-    if not isinstance(raw, dict) or set(raw) != {"id", "p", "digest", "accepted", "code", "version", "index", "at"}:
-        return None, "a deduplication record has the fields id p digest accepted code version index at"
+    if not isinstance(raw, dict) or set(raw) != {"id", "p", "digest", "accepted", "code", "version", "index"}:
+        return None, "a deduplication record has the fields id p digest accepted code version index"
     if not isinstance(raw["id"], str) or _ID.fullmatch(raw["id"]) is None:
         return None, "a deduplication record has a bad operation ID"
     if not isinstance(raw["p"], str) or not 1 <= len(raw["p"]) <= MAX_PRINCIPAL_LENGTH:
@@ -475,6 +511,6 @@ def _dedup_from_json(raw, last_applied: int) -> tuple[DedupRecord | None, str | 
         return None, "a deduplication record has a bad outcome"
     if raw["version"] is not None and not _non_negative(raw["version"]):
         return None, "a deduplication record has a bad version"
-    if not _non_negative(raw["index"]) or not 1 <= raw["index"] <= last_applied or not _non_negative(raw["at"]):
-        return None, "a deduplication record has a bad index or time"
-    return DedupRecord(raw["p"], raw["digest"], raw["accepted"], raw["code"], raw["version"], raw["index"], raw["at"]), None
+    if not _non_negative(raw["index"]) or not 1 <= raw["index"] <= last_applied:
+        return None, "a deduplication record has a bad index"
+    return DedupRecord(raw["p"], raw["digest"], raw["accepted"], raw["code"], raw["version"], raw["index"]), None

@@ -332,7 +332,7 @@ class NodeCore:
         elif request.what == "op":
             record = self.state.lookup(request.op_id) if isinstance(request.op_id, str) else None
             data = None if record is None else {"principal": record.principal, "accepted": record.accepted, "code": record.code,
-                                                "version": record.version, "index": record.index, "at": record.at}
+                                                "version": record.version, "index": record.index}
         else:
             view = self._view
             data = {
