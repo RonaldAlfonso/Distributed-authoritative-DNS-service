@@ -17,29 +17,33 @@ The same seed gives the same run, byte for byte. A failing seed is kept as a fil
 
 ## Two levels
 
-The same file runs on the simulator (level 2, simulated time, exact) and on Ray (level 3, real actors and real time):
+The same file runs on the simulator (level 2, simulated time, exact) and on real nodes (level 3, real processes and real time):
 
 ```python
-from p18.adapters.scenario_ray import run_scenario_ray   # needs Ray: ~/.venvs/p18-ray/bin/python
-print(run_scenario_ray(scenario))
+from p18.adapters.scenario_process import run_scenario_process   # the processes of the service: the standard library only
+print(run_scenario_process(scenario))
 ```
 
-On Ray every node is an actor with its own files; faults are commands to the nodes; `kill` stops the actor and `restart` creates it
-again with the same files. Each DNS answer is asked of the node through the actor, which answers as the front end does and says in
-which regime it did. A run is not exact to the millisecond: timing checks allow one heartbeat plus the sampling period (200 ms with
+At level 3 every node is a process of `python -m p18.adapters.server`, the same program that runs in each container, with its own files and
+its own ports. They talk over TCP. Writes are signed requests to the administrative endpoint, as an administrator's would be. Faults are
+commands on the control channel (`adapters/control.py`), which a node has only when it is started for tests with `--faults`; `kill` is
+SIGKILL and `restart` starts a new process on the same files. Each DNS answer is asked of the node on its control channel, which answers as
+the front end does and says in which regime it did. The older harness on Ray actors runs the same files with `--backend ray` (it needs Ray, which
+is not part of the service). A run is not exact to the millisecond: timing checks allow one heartbeat plus the sampling period (200 ms with
 the defaults), a window in which something must hold shrinks by that at both ends, and a restart takes the time of starting a
 process. Write a file so that it holds at both levels: give windows room, and ask for `min` answers that fit the shrunk window.
-`tests/test_scenarios_ray.py` runs six scenarios by default; `P18_LEVEL3=all` runs all of them.
+`tests/test_scenarios_live.py` runs six scenarios on the processes by default; `P18_LEVEL3=all` runs all of them. `tests/test_scenarios_ray.py` does the same on Ray when Ray is installed.
 
 ## Running from the command line, and what a run leaves
 
 ```
 PYTHONPATH=src python3 -m p18.adapters.scenario_cli docs/testing/scenarios/sc-02-leader-crash.json
-PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m p18.adapters.scenario_cli --level 3 --repeat 5 docs/testing/scenarios/sc-0*.json
+PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --repeat 5 docs/testing/scenarios/sc-0*.json                      # real processes
+PYTHONPATH=src ~/.venvs/p18-ray/bin/python -m p18.adapters.scenario_cli --level 3 --backend ray docs/testing/scenarios/sc-0*.json   # Ray, if installed
 ```
 
 `--repeat N` runs a scenario N times and it passes only if every run passes (5 of 5 for acceptance, test-plan section 9). On the
-simulator the runs use the seeds `seed` to `seed + N - 1`; on Ray they are the same scenario each time. The exit status is 0 if
+simulator the runs use the seeds `seed` to `seed + N - 1`; at level 3 they are the same scenario each time. The exit status is 0 if
 everything passed, 1 if a scenario failed (the report and the directory of the evidence are printed) and 2 if a file is unreadable.
 
 Every run writes a directory under `--runs` (default `runs/`, ignored by git):
@@ -125,6 +129,7 @@ The directory of a chaos run that passed is deleted unless `--keep-passing`; the
 | `answers` | `node`, `from`, `to`, optional `rcode`, `aa`, `ede` (a code or `null`), `regime`, `name`, `qtype`, `min` (default 1) | at least `min` queries of the window, and every one has the fields asked for |
 | `converged` | `within_ms`, optional `after` | one leader, every node Fresh and the same zones, within the time |
 | `outcome` | `id`, optional `status`, `code`, `duplicate`, `between`; or `absent: true` | the last reply to that ID (inside the window if given) has those fields. With `absent` there is no reply at all in the window (the reply was lost) |
+| `exclusive` | `ids` (two or more request IDs), `winner` and `loser` (each an object with `status` and/or `code`) | of these requests exactly one ends with the winner outcome and every other with the loser outcome, by the last reply to each. Two administrators who write one name at once are in a race the scenario cannot decide, and which one wins is not checked. SC-04 uses it |
 | `replies` | `from`, `to`, `only` (a list of `accepted`, `rejected`, `refused`, `unknown`), optional `min` (default 1) | at least `min` replies to requests in the window, and every one has one of those statuses. SC-02 uses it: a request made while there is no leader is refused or unknown, never accepted |
 | `refused_to_start` | `node`, `code` | the node refused to start on its files and every refusal had that reason (`damaged_log`, `damaged_hardstate`, `damaged_meta`, `damaged_snapshot`, `unknown_format`, `wrong_node`). SC-09 |
 | `stopped` | `node`, optional `reason` | the node stopped itself while it ran and, if `reason` is given, every reason contains that text |

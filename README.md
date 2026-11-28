@@ -5,6 +5,19 @@ P18 (Distributed Systems 2026): distributed authoritative DNS service.
 - Plan: [docs/project-plan.md](docs/project-plan.md)
 - Contribution rules: [CONTRIBUTING.md](CONTRIBUTING.md)
 
+## Run the service
+
+The service is a group of nodes in Docker containers (plain `docker run`, no Compose) and uses the Python standard library only.
+
+    export PYTHONPATH=src
+    python3 -m p18.adapters.deploy up --nodes 3      # keys, image, three containers
+    python3 -m p18.adapters.deploy status
+    python3 -m p18.adapters.deploy demo              # a zone through the leader, then every node answers
+    dig @127.0.0.1 -p 5302 www.example.test +norecurse
+    python3 -m p18.adapters.deploy down
+
+All of it, with administration, drills and limits, is in [docs/operations.md](docs/operations.md).
+
 ## Run the Ray prototype (Phase 1)
 
 The first version of the service runs on Ray: each node is a Ray actor in its own process, with its own files, and Ray carries our frames between

@@ -11,13 +11,18 @@ Rules, in the order the failures come:
 - A peer that is down, slow or unreachable costs the sender at most ``CONNECT_TIMEOUT_S`` per try, and a try is made at most once
   every ``RETRY_S``; in between the frames for that peer are dropped. The runtime gives each peer a thread and a bounded queue of its
   own (``runtime._Outbound``), so one peer that does not answer delays no other peer and never the node loop.
-- A write that fails or takes longer than ``SEND_TIMEOUT_S`` closes the connection and drops the frame. The next frame opens a new one.
+- A connection that the peer closed (it was restarted, or it was killed and started again) is found before the frame is written: an idle connection is
+  readable only when the peer closed it. The frame then goes on a new connection at once. Without this the first frame after a restart is written to a
+  dead connection and lost, and an election reply is such a frame (found by the failure scenarios on real processes: it delayed an election by a whole
+  election timeout). A write that fails or takes longer than ``SEND_TIMEOUT_S`` closes the connection and the frame is sent once more on a new one; only
+  when that fails too is it dropped.
 - A length above ``MAX_FRAME``, a message that stops half way for ``READ_TIMEOUT_S`` and the connection above the limit are closed.
   The server holds at most ``MAX_CONNECTIONS`` connections, one thread each.
 - Counters (``stats()``) say how many frames were sent, dropped and received, and how many connections were refused or closed.
 """
 from __future__ import annotations
 
+import select
 import socket
 import struct
 import threading
@@ -49,18 +54,24 @@ class TcpTransport:
         if address is None or len(frame) > MAX_FRAME:
             self._count("dropped")
             return
+        data = _LENGTH.pack(len(frame)) + frame
         sock = self._sockets.get(dst)
-        if sock is None:
-            sock = self._connect(dst, address)
+        if sock is not None and not self._usable(sock):
+            self._close(dst, remember=False)  # the peer closed it: this is not a failure of the peer, which may be back already
+            sock = None
+        for attempt in (1, 2):
             if sock is None:
-                self._count("dropped")
+                sock = self._connect(dst, address)
+                if sock is None:
+                    break
+            try:
+                sock.sendall(data)
+                self._count("sent")
                 return
-        try:
-            sock.sendall(_LENGTH.pack(len(frame)) + frame)
-            self._count("sent")
-        except OSError:
-            self._close(dst)
-            self._count("dropped")
+            except OSError:
+                self._close(dst, remember=False)
+                sock = None  # a second try on a new connection, at once
+        self._count("dropped")
 
     def stop(self) -> None:
         for dst in list(self._sockets):
@@ -86,14 +97,25 @@ class TcpTransport:
         self._count("connects")
         return sock
 
-    def _close(self, dst) -> None:
+    @staticmethod
+    def _usable(sock) -> bool:
+        """Whether an idle connection is still open at the other end. Nothing is ever sent back on it, so if it is readable the peer closed it (or broke
+        the protocol), and either way it is not to be used."""
+        try:
+            readable, _, _ = select.select([sock], [], [], 0)
+            return not readable
+        except (OSError, ValueError):
+            return False
+
+    def _close(self, dst, remember: bool = True) -> None:
         sock = self._sockets.pop(dst, None)
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
-        self._failed_at[dst] = time.monotonic()
+        if remember:
+            self._failed_at[dst] = time.monotonic()
 
     def _count(self, name: str) -> None:
         with self._lock:

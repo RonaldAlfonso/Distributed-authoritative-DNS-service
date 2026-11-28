@@ -72,6 +72,7 @@ Each of these becomes detailed WPs when its design documents are closed.
 | L2 Persistence and versions | C6, A5 | DS-02, DS-03 |
 | L3 Simple replication | C4, C5, C8, A2, A3, admin basics | DS-01 to DS-03, AR-01 |
 | L4 Fault tolerance | T3, T4, T5, failure detection, catch-up | TS-01, DS-01 |
+| Deployment | Done: the service runs as one container per node with plain `docker run` (`adapters/deploy.py`, `Dockerfile`), over TCP, with the standard library only; [operations guide](operations.md) |
 | L5 Observability and admin security | A6, T6, C7, A4 | DS-03, TS-01 |
 
 ### Second delivery (Go)

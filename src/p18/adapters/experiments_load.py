@@ -1,4 +1,4 @@
-"""EXP-6 and EXP-7 of the test plan (section 8.2): what administration costs and what one node serves. Both run on Ray, with real sockets, and report numbers
+"""EXP-6 and EXP-7 of the test plan (section 8.2): what administration costs and what one node serves. Both run on the processes of the service (``livecluster``), with real sockets and signed requests, and report numbers
 without a threshold of pass or fail, as the plan says.
 
 EXP-6. A client sends 1000 writes to the leader over the administrative HTTP endpoint with 1, 4 and 16 in flight. Reported: accepted writes per second and
@@ -11,10 +11,11 @@ thing that must hold. A REFUSED that sheds load has no question section on purpo
 """
 from __future__ import annotations
 
-import http.client
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -33,30 +34,38 @@ def _name(text):
     return parse_name(text)[0]
 
 
+def _group(nodes: int):
+    """A started group of the processes of the service, with its files in a directory of its own. Returns ``(cluster, directory)``; the caller shuts
+    the cluster down and removes the directory (``_drop``). The standard library only: no Ray."""
+    from .livecluster import ProcessCluster
+
+    directory = tempfile.mkdtemp(prefix="p18-exp-")
+    try:
+        return ProcessCluster(nodes, cluster="exp", data_dir=directory).start(), directory
+    except Exception:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+
+
+def _drop(cluster, directory: str) -> None:
+    cluster.shutdown()
+    shutil.rmtree(directory, ignore_errors=True)
+
+
 # --- EXP-6 -------------------------------------------------------------------------------------------------------------
 
 
-def _write_over_http(port: int, op_id: str, k: int) -> tuple:
-    """One administrative write. Returns ``(seconds, accepted)``."""
-    body = json.dumps({"id": op_id, "op": {"kind": "put_rrset", "zone": ZONE, "name": "w%d" % k, "type": "A", "ttl": 60, "rdata": ["10.%d.%d.%d" % (k >> 16 & 255, k >> 8 & 255, k & 255)]}})
+def _write_over_http(client, op_id: str, k: int) -> tuple:
+    """One administrative write: a signed request over HTTP, as an administrator's. Returns ``(seconds, accepted)``."""
+    op = {"kind": "put_rrset", "zone": ZONE, "name": "w%d" % k, "type": "A", "ttl": 60, "rdata": ["10.%d.%d.%d" % (k >> 16 & 255, k >> 8 & 255, k & 255)]}
     started = time.monotonic()
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-        conn.request("POST", "/v1/ops", body, {"Content-Type": "application/json"})
-        response = conn.getresponse()
-        data = json.loads(response.read() or b"{}")
-        conn.close()
-        accepted = response.status == 200 and data.get("status") == "accepted"
-    except (OSError, ValueError):
-        accepted = False
-    return time.monotonic() - started, accepted
+    answer, _ = client.submit(op_id, op)
+    return time.monotonic() - started, answer is not None and answer.status == 200 and answer.body.get("status") == "accepted"
 
 
 def exp6_once(writes: int, inflight: tuple, nodes: int = 3) -> list:
     """One run: a fresh group, and ``writes`` writes at each number of requests in flight. Returns a row per number in flight."""
-    from .cluster import RayCluster
-
-    cluster = RayCluster(nodes, admin=True, raft_config=None).start()
+    cluster, directory = _group(nodes)
     try:
         leader = cluster.wait_for_leader(40)
         assert leader is not None and cluster.wait_until(cluster.all_fresh, 30), "no stable group"
@@ -64,11 +73,11 @@ def exp6_once(writes: int, inflight: tuple, nodes: int = 3) -> list:
         soa = SOA(_name("ns1." + ZONE), _name("hostmaster." + ZONE), 0, 3600, 600, 86400, 60)
         created = cluster.admin(leader, ops.make_create_zone(zone, soa, 300, [_name("ns1." + ZONE)], 300)[0], "zone")
         assert created.status == "accepted", created
-        port, rows, counter = cluster.admin_port(leader), [], [0]
+        client, rows, counter = cluster.client(leader, timeout=15), [], [0]
         for n in inflight:
             def task(_):
                 counter[0] += 1
-                return _write_over_http(port, "e6-%d" % counter[0], counter[0])
+                return _write_over_http(client, "e6-%d" % counter[0], counter[0])
 
             began = time.monotonic()
             with ThreadPoolExecutor(max_workers=n) as pool:
@@ -78,7 +87,7 @@ def exp6_once(writes: int, inflight: tuple, nodes: int = 3) -> list:
             rows.append({"inflight": n, "writes": writes, "accepted": len(ok), "per_second": len(ok) / elapsed, "latency_ms": percentiles([s * 1000 for s in ok])})
         return rows
     finally:
-        cluster.shutdown()
+        _drop(cluster, directory)
 
 
 def exp6(runs: int = 3, writes: int = 1000, inflight=(1, 4, 16), progress=print) -> dict:
@@ -162,11 +171,9 @@ def rate_probe(port: int, rate: int, seconds: float, name: str = "www." + ZONE) 
 
 
 def exp7(rates=(500, 1000, 2000, 4000, 8000, 16000), seconds: int = 10, runs: int = 1, progress=print) -> dict:
-    from .cluster import RayCluster
-
     rows = []
     for k in range(runs):
-        cluster = RayCluster(1).start()
+        cluster, directory = _group(1)
         try:
             leader = cluster.wait_for_leader(40)
             assert leader is not None and cluster.wait_until(cluster.all_fresh, 30), "no node"
@@ -181,7 +188,7 @@ def exp7(rates=(500, 1000, 2000, 4000, 8000, 16000), seconds: int = 10, runs: in
                 rows.append(got)
                 progress("exp7 run %d rate %d: achieved %.0f, answered %.1f%%, p99 %s ms" % (k + 1, rate, got["achieved_rate"], 100.0 * got["received"] / max(1, got["sent"]), got["p99_ms"]))
         finally:
-            cluster.shutdown()
+            _drop(cluster, directory)
     return {"experiment": "EXP-7", "question": "What does one node serve?", "level": 3, "seconds": seconds, "rows": [{**r, "pass": r["malformed"] == 0} for r in rows]}
 
 

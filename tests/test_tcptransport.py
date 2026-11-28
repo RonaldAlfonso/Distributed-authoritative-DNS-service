@@ -98,19 +98,62 @@ class TransportTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: received.count() == 1))
         self.assertEqual(received.frames, [b"found"])
 
-    def test_a_peer_that_restarts_is_reached_again_after_one_lost_frame(self):
+    def test_the_first_frame_after_a_peer_restarts_is_not_lost(self):
+        # Found by the failure scenarios on real processes: a connection the peer closed was still used for the next frame, which was lost, and an election
+        # reply is such a frame: the election waited for a whole timeout.
         self.transport.send("n2", b"one")
         self.assertTrue(wait_for(lambda: self.received.count() == 1))
         self.server.stop()
+        time.sleep(0.1)  # the close reaches the sender
         received = Receiver()
         server = PeerServer("127.0.0.1", self.port, received)
         server.start()
         self.addCleanup(server.stop)
-        deadline = time.monotonic() + 5
-        while received.count() == 0 and time.monotonic() < deadline:
-            self.transport.send("n2", b"again")
-            time.sleep(0.1)
-        self.assertGreaterEqual(received.count(), 1, "frames get through again once the peer is back")
+        self.transport.send("n2", b"first after the restart")  # one send, no retry loop
+        self.assertTrue(wait_for(lambda: received.count() == 1, 2), "the frame was lost")
+        self.assertEqual(received.frames, [b"first after the restart"])
+        self.assertEqual(self.transport.stats()["connects"], 2)
+
+    def test_a_peer_that_restarts_many_times_loses_no_frame_that_is_sent_after_it_is_back(self):
+        got, current = [], self.server
+        received = self.received
+        for round_ in range(5):
+            if round_:
+                current.stop()  # the peer process ends: its connections close
+                time.sleep(0.05)
+                received = Receiver()
+                current = PeerServer("127.0.0.1", self.port, received)  # and a new one starts on the same port
+                current.start()
+                self.addCleanup(current.stop)
+            self.transport.send("n2", b"round %d" % round_)
+            self.assertTrue(wait_for(lambda: received.count() == 1, 2), "round %d lost its frame" % round_)
+            got.append(received.frames[0])
+        self.assertEqual(got, [b"round %d" % k for k in range(5)])
+
+    def test_an_idle_connection_is_usable_only_while_the_peer_keeps_it_open(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        client = socket.create_connection(listener.getsockname())
+        self.addCleanup(client.close)
+        peer, _ = listener.accept()
+        self.assertTrue(TcpTransport._usable(client))
+        peer.close()
+        time.sleep(0.05)
+        self.assertFalse(TcpTransport._usable(client))
+        self.assertFalse(TcpTransport._usable(socket.socket()), "a socket that is not connected is not usable")
+
+    def test_a_peer_that_stays_down_costs_one_dropped_frame_and_the_retry_interval_still_holds(self):
+        self.transport.send("n2", b"one")
+        self.assertTrue(wait_for(lambda: self.received.count() == 1))
+        self.server.stop()
+        time.sleep(0.1)
+        self.transport.send("n2", b"nobody home")
+        self.assertEqual(self.transport.stats()["dropped"], 1)
+        errors = self.transport.stats()["connect_errors"]
+        self.transport.send("n2", b"still nobody")
+        self.assertEqual(self.transport.stats()["connect_errors"], errors, "no new try inside the retry interval")
 
     def test_a_length_above_the_limit_closes_the_connection_and_a_new_one_still_works(self):
         with socket.create_connection(("127.0.0.1", self.port)) as raw:

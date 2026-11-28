@@ -62,15 +62,18 @@
       "check": "invariants"
     },
     {
-      "check": "outcome",
-      "id": "admin-a",
-      "status": "accepted"
-    },
-    {
-      "check": "outcome",
-      "id": "admin-b",
-      "status": "rejected",
-      "code": "cname_conflict"
+      "check": "exclusive",
+      "ids": [
+        "admin-a",
+        "admin-b"
+      ],
+      "winner": {
+        "status": "accepted"
+      },
+      "loser": {
+        "status": "rejected",
+        "code": "cname_conflict"
+      }
     },
     {
       "check": "outcome",

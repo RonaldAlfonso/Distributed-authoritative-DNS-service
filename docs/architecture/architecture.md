@@ -24,7 +24,7 @@ This document fixes the modules, the interfaces between them, the messages betwe
 | AD2 | **Persistence is in the first delivery.** A Ray actor that dies restarts with empty state [measured: prototype results], so the disk is the only memory of a node | D3 |
 | AD3 | **One node is one process with one thread that owns the core.** Every other thread only does input and output, and reads an immutable published view (section 2.2) | Rule P9 |
 | AD4 | **Queries do not enter the core's thread.** They are answered from the published view, so a slow disk or an election never blocks DNS (R3.12) | |
-| AD5 | **Inter-node transport in the first delivery is Ray actor calls** that carry our own frames, behind the transport port. The fault injector is a wrapper around that port | D2. Refines P10 |
+| AD5 | **Inter-node transport in the first delivery is Ray actor calls** that carry our own frames, behind the transport port. The fault injector is a wrapper around that port. **The deployed service uses TCP instead** (`adapters/tcptransport.py`, standard library only), behind the same port, in one container per node; Ray is the transport of the test harness at level 3 | D2. Refines P10 |
 | AD6 | **Messages are a binary envelope with a canonical JSON body**, with field names that are never reused or repurposed (section 4) | P2, P4 |
 | AD7 | **A node publishes `fresh_until` and `last_current`** and every query derives its regime from the clock (section 3.3). This replaces the `is_fresh(now)` method of the spike | |
 
@@ -67,7 +67,8 @@ Dependencies point down. The portable core imports only the standard library and
 | `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` and `ports/filestore.py` done |
 | `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator. Nodes keep their state with the store on `MemFileStore`, and a crash is a power cut | Done (spike) |
 | `adapters/storage_mem.py` | | `FileStore` in memory that knows what a crash keeps, for tests and the simulator | Done |
-| `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
+| `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4. The test harness of level 3 | Layer L3 |
+| `adapters/tcptransport.py`, `server.py`, `deploy.py`, `Dockerfile`, `control.py`, `livecluster.py`, `scenario_live.py`, `scenario_process.py` | A2, A3, T3 | The deployed service: the `Transport` over TCP with length-prefixed frames, one node as a process (`python -m p18.adapters.server`), and the launcher that starts a group as plain Docker containers on one network. Standard library only; [operations](../operations.md). `control.py` is the channel a node has only when started for tests (`--faults`): faults, status and DNS observation. `livecluster.py` drives a group of such processes, and `scenario_live.py` runs the scenario files on it at level 3 | Done |
 | `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1), `storage_fs.py` done (WP2.2), `admin_http.py` done (#54) and takes signed requests with a key file (WP5.2); `observability.py` in layer L5 |
 | `adapters/admin_client.py`, `admin_keys.py` | A4 | The signing client, which checks every answer signature, and the tool that makes and removes keys (DS-03 8.2, 8.3) | Done (WP5.2) |
 | `adapters/audit_log.py`, `audit_check.py` | A4 | The node's audit file, flushed before each answer, and the tool that checks its chain (DS-03 8.5) | Done (WP5.3) |

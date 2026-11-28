@@ -1,12 +1,12 @@
 """The experiments of TS-01 section 8.2 that the scenario runners can carry out: EXP-1, EXP-2, EXP-4 and EXP-5.
 
-Each experiment builds scenario objects, runs them on the simulator (level 2) or on Ray (level 3), reads numbers from the history of every run
+Each experiment builds scenario objects, runs them on the simulator (level 2) or on real nodes (level 3: the processes of the service, or Ray), reads numbers from the history of every run
 (``core/scenario_metrics``) and puts the runs together in a table with the pass threshold of the plan. Nothing is hidden: a run that broke an
 invariant or a check is counted and named.
 
     PYTHONPATH=src python3 -m p18.adapters.experiments exp4 --level 2 --runs 300
     PYTHONPATH=src python3 -m p18.adapters.experiments exp1 --level 2 --runs 20 --nodes 3,5 --duration 120
-    RAY_TMPDIR=/tmp/rt PYTHONPATH=src <python with ray> -m p18.adapters.experiments exp2 --level 3 --runs 5 --append docs/testing/results.md
+    PYTHONPATH=src python3 -m p18.adapters.experiments exp2 --level 3 --runs 5 --append docs/testing/results.md     # real processes; --backend ray for the older harness
 
 ``--out DIR`` writes ``result.json`` there. ``--append FILE`` adds the result to a results file as a new section with its date, commit and
 conditions: results are never replaced (test plan 8.3).
@@ -52,14 +52,21 @@ MAJORITY = {  # the nodes on the side that has the majority (or all that stay up
 # --- running one scenario ---------------------------------------------------------------------------------------------
 
 
+BACKEND = "process"  # what level 3 runs on: the processes of the service, or ``ray`` (the older harness)
+
+
 def run_one(obj: dict, level: int):
     """Run a scenario object at a level and return its report (with ``report.history``)."""
     scenario, error = parse_scenario(obj)
     assert error is None, "%s: %s" % (obj.get("name"), error)
-    if level == 3:
+    if level == 3 and BACKEND == "ray":
         from .scenario_ray import run_scenario_ray
 
         return run_scenario_ray(scenario)
+    if level == 3:
+        from .scenario_process import run_scenario_process
+
+        return run_scenario_process(scenario)
     from .scenario_sim import run_scenario
 
     return run_scenario(scenario)
@@ -283,7 +290,7 @@ def _fmt(p: dict) -> str:
 
 def markdown(result: dict, conditions: dict) -> str:
     """A section for the results file: a table, the conditions and the commit (test plan 8.3)."""
-    head = "### %s on %s, %s\n\n" % (result["experiment"], "Ray" if result["level"] == 3 else "the simulator", conditions["when"][:10])
+    head = "### %s on %s, %s\n\n" % (result["experiment"], ("Ray" if BACKEND == "ray" else "the processes of the service") if result["level"] == 3 else "the simulator", conditions["when"][:10])
     name = result["experiment"]
     if name == "EXP-1":
         lines = ["| Nodes | Load | Runs | Changes seen | Never visible | Per node p50 / p95 / p99 / max (ms) | Visible on every node p50 / p95 / p99 / max (ms) | Limit p99 | Pass |", "|---|---|---|---|---|---|---|---|---|"]
@@ -332,7 +339,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("experiment", choices=("exp1", "exp2", "exp3", "exp4", "exp5", "exp6", "exp7"))
     parser.add_argument("--level", type=int, choices=(2, 3), default=2)
-    parser.add_argument("--runs", type=int, default=5, help="runs per row: seeds on the simulator, repeats on Ray")
+    parser.add_argument("--backend", choices=("process", "ray"), default="process", help="what level 3 runs on: the processes of the service (default) or Ray actors")
+    parser.add_argument("--runs", type=int, default=5, help="runs per row: seeds on the simulator, repeats at level 3")
     parser.add_argument("--nodes", default="3,5", help="group sizes for exp1 and exp4")
     parser.add_argument("--duration", type=int, default=30, help="seconds of each run of exp1 (the plan says 120)")
     parser.add_argument("--entries", default="100,1000,10000", help="sizes of the log for exp3")
@@ -345,6 +353,8 @@ def main(argv=None) -> int:
     parser.add_argument("--out", help="write result.json in this directory")
     parser.add_argument("--append", help="add the result to this results file")
     args = parser.parse_args(argv)
+    global BACKEND
+    BACKEND = args.backend
     if args.experiment in ("exp6", "exp7"):
         args.level = 3  # real sockets and real processes: there is nothing to measure on the simulator
     sizes = tuple(int(x) for x in args.nodes.split(","))
