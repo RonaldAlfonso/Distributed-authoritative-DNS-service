@@ -377,5 +377,23 @@ class ShutdownTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: threading.active_count() <= before - 6, 5.0), "threads are still running after stop")
 
 
+
+
+class BootNumberTest(unittest.TestCase):
+    def test_a_restart_on_a_host_whose_clock_is_behind_still_gets_a_newer_boot_number(self):
+        """Peers drop the frames of an incarnation older than the newest they know. The number is a wall-clock time, and a clock that is behind the one the
+        node wrote into its hint before it stopped gave a new incarnation a number that looked old."""
+        from p18.core.store import Hint
+
+        files = MemFileStore()
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=5_000, raft=FAST)
+        first = NodeRuntime.recover(config, files, LocalNet().transport("n0"))
+        first._core.storage.save_hint(Hint(9_000_000, 0))  # what the first incarnation wrote while it ran: a wall time of 9 000 s
+        again = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=7_000, raft=FAST), files, LocalNet().transport("n0"))  # a clock 8 993 s behind
+        self.assertEqual(again.config.boot_ms, 9_000_001)
+        later = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=20_000_000, raft=FAST), files, LocalNet().transport("n0"))
+        self.assertEqual(later.config.boot_ms, 20_000_000, "a clock that is right is left alone")
+
+
 if __name__ == "__main__":
     unittest.main()

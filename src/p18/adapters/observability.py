@@ -102,7 +102,12 @@ def collect(runtime, wall_ms=None) -> dict | None:
         return None
     import time
 
-    return shape(status, runtime.stats(), int(time.time() * 1000) if wall_ms is None else wall_ms)
+    now = int(time.time() * 1000) if wall_ms is None else wall_ms
+    stats = runtime.stats()
+    if status.get("stopped") is not None:  # the node has stopped: no core to read, but what the process still knows says why
+        return {"schema": SCHEMA, "node": status["node"], "time_ms": now, "boot_ms": stats.get("boot_ms"), "role": None, "regime": status["regime"],
+                "stopped": status["stopped"], "dns": stats.get("dns", {}), "queues": stats.get("queues", {}), "admin_http": stats.get("admin_http", {})}
+    return shape(status, stats, now)
 
 
 # --- from the event files of a run ---------------------------------------------------------------------------------------

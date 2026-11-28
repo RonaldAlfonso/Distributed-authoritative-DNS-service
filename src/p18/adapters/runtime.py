@@ -20,13 +20,16 @@ The runtime knows nothing about Ray: it needs a ``Transport`` and, for restarts,
 from __future__ import annotations
 
 import collections
+import dataclasses
 import queue
 import random
 import threading
+import traceback
 import time
 from concurrent.futures import Future
 
 from p18.core import node as nodemod, store as storemod
+from p18.core.store import Snapshot, encode_snapshot
 from p18.core.names import Name
 from p18.core.resolver import resolve
 from p18.core.view import regime
@@ -39,6 +42,7 @@ from .faults import corrupt_record
 
 FRAME_APPEND_ENTRIES = 5
 _ADMIN_QUEUE = 256
+_WAKE = object()  # put in the inbox to take the loop out of its wait: a request for the loop is in another queue and would wait for the next tick
 
 
 class RecoveryError(Exception):
@@ -174,6 +178,12 @@ class NodeRuntime:
         if problem is not None:
             raise RecoveryError(problem)
         restored, state = rebuilt
+        if recovered.last_current_ms is not None and config.boot_ms <= recovered.last_current_ms:
+            # The peers drop the frames of an incarnation older than the one they know, and they tell incarnations apart by this number, taken from the
+            # wall clock. A host whose clock is behind what the node wrote before it stopped would start with a number the peers take for an old
+            # incarnation, and every frame it sent would be dropped while it kept answering as if all were well. The hint holds a wall time that
+            # the previous incarnation reached, so this one starts after it.
+            config = dataclasses.replace(config, boot_ms=recovered.last_current_ms + 1)
         options.setdefault("audit_files", files)  # the audit file goes on the same disk as the store
         runtime = cls(config, recovered.store, transport, restored=restored, state=state, last_current_ms=recovered.last_current_ms, **options)
         runtime._files = files
@@ -201,12 +211,9 @@ class NodeRuntime:
             self._admin_http.stop()
         if self._dns is not None:
             self._dns.stop()
+        self._wake()
         self._thread.join(timeout=2.0)
-        with self._lock:
-            pending, self._futures = list(self._futures.values()), {}
-        for future in pending:
-            if not future.done():
-                future.set_result(None)
+        self._fail_pending()
 
     @property
     def view(self):
@@ -223,7 +230,7 @@ class NodeRuntime:
     def stats(self) -> dict:
         out = dict(self._stats)
         out["boot_ms"] = self.config.boot_ms  # a changed value means the process was restarted
-        out["node"] = {nodemod._counter_name(k): v for k, v in self._core.counters.items()}
+        out["node"] = {nodemod._counter_name(k): v for k, v in tuple(self._core.counters.items())}  # the loop adds counters while this reads them
         if self._dns is not None:
             out["dns"] = self._dns.stats()
             out["dns"]["queue_now"] = self._dns.queue_size()
@@ -245,6 +252,9 @@ class NodeRuntime:
         The frame is stamped with the time it arrived. The loop may take it much later (the process was paused, or the inbox was full of
         work) and a heartbeat that waited that long must not count as one that has just been heard: the lease of a follower runs from
         the arrival (see ``_handle_frame``)."""
+        if self.stopped_reason is not None:  # nobody is reading the inbox any more
+            self._stats["inbox_dropped_stopped"] += 1
+            return
         try:
             self._inbox.put_nowait((self._clock(), frame))
             depth = self._inbox.qsize()
@@ -255,6 +265,8 @@ class NodeRuntime:
 
     def admin(self, op, op_id: str, principal: str = "admin", timeout: float = 10.0) -> nodemod.AdminOutcome:
         """Submit an operation and wait for its outcome. Blocks the caller, never the loop."""
+        if self.stopped_reason is not None:  # nothing was taken: the answer is the refusal of DS-03 7.1, and it is immediate
+            return nodemod.AdminOutcome("refused", "not_ready", detail="the node has stopped: %s" % self.stopped_reason)
         future, req_id = self._new_future()
         request = nodemod.AdminRequest(0.0, req_id, principal, op_id, op, self._wall())
         try:
@@ -263,12 +275,14 @@ class NodeRuntime:
             self._drop_future(req_id)
             self._stats["admin_rate_limited"] += 1  # the answer is explicit and the queue stays at its bound
             return nodemod.AdminOutcome("refused", "rate_limited")
+        self._wake()
         try:
             outcome = future.result(timeout=timeout)
         except Exception:
             self._drop_future(req_id)
             return nodemod.AdminOutcome("unknown", "unknown", detail="no answer in time")
-        return outcome if outcome is not None else nodemod.AdminOutcome("unknown", "unknown", detail="the node stopped")
+        # The request was queued when the node stopped: it may have been appended and committed, so it is unknown and the ID resolves it.
+        return outcome if outcome is not None else nodemod.AdminOutcome("unknown", "unknown", detail="the node stopped: %s" % self.stopped_reason)
 
     def read(self, what: str = "status", zone: Name | None = None, timeout: float = 5.0, op_id: str | None = None):
         if self.stopped_reason is not None:  # the loop has ended: the status view still says why (DS-03 6.5, R7)
@@ -282,6 +296,7 @@ class NodeRuntime:
         except queue.Full:
             self._drop_future(req_id)
             return None
+        self._wake()
         try:
             return future.result(timeout=timeout)
         except Exception:
@@ -314,6 +329,7 @@ class NodeRuntime:
         except queue.Full:
             self._drop_future(req_id)
             return "the node is busy"
+        self._wake()
         try:
             return future.result(timeout=timeout)
         except Exception:
@@ -322,7 +338,38 @@ class NodeRuntime:
 
     # --- the loop ----------------------------------------------------------------------------
 
+    def _wake(self) -> None:
+        """Take the loop out of its wait for a frame, so that a request put in the other queue is taken now and not at the next tick. A full
+        inbox needs no wake: the loop is busy and will look at the other queue when it has emptied it."""
+        try:
+            self._inbox.put_nowait((0.0, _WAKE))
+        except queue.Full:
+            pass
+
     def _run(self) -> None:
+        """The thread of the node. Nothing may end it without a word: the node that stops says why, the status view answers, and what was waiting
+        for the loop is told (DS-03 6.5, R7)."""
+        try:
+            self._loop()
+        except Exception as failure:  # a defect outside what the core guards: the loop is gone, and so is the node, so say it
+            self._fatal(failure)
+
+    def _fatal(self, failure: BaseException) -> None:
+        reason = "internal error: %s: %s" % (type(failure).__name__, failure)
+        self.stopped_reason = reason
+        self._stop.set()
+        self._sink.log({"event": "stop", "node": self.config.node_id, "reason": reason, "trace": traceback.format_exc(limit=8)[-1500:]})
+        self._fail_pending()
+
+    def _fail_pending(self) -> None:
+        """Complete every future that is waiting for the loop, with None: the callers read it as 'the node stopped'."""
+        with self._lock:
+            pending, self._futures = list(self._futures.values()), {}
+        for future in pending:
+            if not future.done():
+                future.set_result(None)
+
+    def _loop(self) -> None:
         next_tick = self._clock()
         while not self._stop.is_set():
             if self.faults is not None and self.faults.paused:
@@ -351,6 +398,10 @@ class NodeRuntime:
                 if isinstance(request, _Call):
                     self._answer_call(request)
                     continue
+                if isinstance(request, nodemod.SnapshotPrepared):
+                    self._last_now = max(self._last_now, now)
+                    self._do(self._core.handle(nodemod.SnapshotPrepared(now, request.index, request.term, request.data, request.error)))
+                    continue
                 self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(_with_time(request, now)))
             now = self._clock()
@@ -362,6 +413,8 @@ class NodeRuntime:
     def _handle_frame(self, item) -> None:
         """Hand a frame to the core with the time it arrived, but never earlier than the last event the core saw: its clock does not go back."""
         arrived, frame = item
+        if frame is _WAKE:
+            return
         now = self._last_now = max(arrived, self._last_now)
         self._do(self._core.handle(nodemod.Frame(now, frame)))
 
@@ -389,9 +442,28 @@ class NodeRuntime:
                     future = self._futures.pop(action.req_id, None)
                 if future is not None and not future.done():
                     future.set_result(payload)
+            elif isinstance(action, nodemod.PrepareSnapshot):
+                threading.Thread(target=self._prepare_snapshot, args=(action,), name="p18-snapshot-%d" % action.index, daemon=True).start()
             elif isinstance(action, nodemod.Stop):
                 self.stopped_reason = action.reason
                 self._stop.set()
+                self._fail_pending()
+
+    def _prepare_snapshot(self, action) -> None:
+        """Encode a snapshot off the loop and give it back to the loop to write (see ``nodemod.PrepareSnapshot``). Only the capture is read here, and
+        it is immutable: nothing the loop owns is touched."""
+        try:
+            data, error = encode_snapshot(Snapshot(action.index, action.term, action.capture.body()))
+            event = nodemod.SnapshotPrepared(0.0, action.index, action.term, data, None if error is None else str(error))
+        except Exception as failure:  # noqa: BLE001 the loop must be told whatever went wrong, so that it stops and says why
+            event = nodemod.SnapshotPrepared(0.0, action.index, action.term, None, "%s: %s" % (type(failure).__name__, failure))
+        while not self._stop.is_set():
+            try:
+                self._admin_inbox.put(event, timeout=0.5)
+                self._wake()
+                return
+            except queue.Full:
+                continue
 
     # --- small helpers -----------------------------------------------------------------------
 
