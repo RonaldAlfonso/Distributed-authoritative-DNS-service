@@ -175,23 +175,34 @@ def _resolve_name(token: str, origin: Name | None, line: int) -> Name:
     return joined
 
 
+MAX_NUMBER_DIGITS = 20  # no number of this format needs more; the limit keeps ``int`` away from strings of thousands of digits, which it refuses by raising
+
+
+def _decimal(token: str) -> bool:
+    return token.isascii() and token.isdigit() and len(token) <= MAX_NUMBER_DIGITS
+
+
 def _parse_ttl(token: str) -> int | None:
     """Seconds, or the units form of BIND. None if the token is not a time."""
-    if token.isascii() and token.isdigit():
+    if _decimal(token):
         return int(token)
-    if _TTL_WITH_UNITS.fullmatch(token):
+    if len(token) <= 4 * MAX_NUMBER_DIGITS and _TTL_WITH_UNITS.fullmatch(token) and all(len(num) <= MAX_NUMBER_DIGITS for num in re.findall(r"\d+", token)):
         return sum(int(num) * _TTL_UNITS[unit.lower()] for num, unit in re.findall(r"(\d+)([smhdwSMHDW])", token))
     return None
 
 
 def _number(token: str, upper: int, what: str, line: int, units: bool = False) -> int:
-    value = _parse_ttl(token) if units else (int(token) if token.isascii() and token.isdigit() else None)
+    value = _parse_ttl(token) if units else (int(token) if _decimal(token) else None)
     if value is None or value > upper:
         raise _syntax(line, "bad %s %r" % (what, token))
     return value
 
 
 def _unescape(raw: str, line: int) -> bytes:
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate
+        raise _syntax(line, "a character that cannot be encoded as UTF-8") from None
     out = bytearray()
     i = 0
     n = len(raw)

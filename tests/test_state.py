@@ -38,6 +38,10 @@ def delete(name, rtype, zone=ZONE, if_version=None):
     return ok(ops.make_delete_rrset(zone, ok(ops.make_delete(n(name), rtype)), if_version))
 
 
+def delete_item(name, rtype):
+    return ok(ops.make_delete(n(name), rtype))
+
+
 def put_item(name, rtype, ttl, *rdata):
     return ok(ops.make_put(n(name), rtype, ttl, rdata))
 
@@ -193,6 +197,23 @@ class BatchTest(unittest.TestCase):
     def batch(self, *items, if_version=None):
         return ok(ops.make_batch(ZONE, items, if_version))
 
+    def test_the_apex_rules_hold_for_the_zone_a_batch_ends_with_not_for_the_steps(self):
+        """A batch is one change and nobody sees the zone in between, so replacing the NS records by deleting them and putting new ones is the same
+        as a replace. What a batch must not do is end with a zone that has no NS or no SOA."""
+        ns2 = NameData(n("ns2.example.com."))
+        replaced = self.m.run(self.batch(delete_item("example.com.", TYPE_NS), put_item("example.com.", TYPE_NS, 300, ns2)))
+        self.assertEqual((replaced.accepted, replaced.code), (True, "applied"))
+        self.assertEqual(self.m.zone().rrset(n("example.com."), TYPE_NS).rdata, (ns2,))
+        before = self.m.zone()
+        for label, items, code in (("no NS left", [delete_item("example.com.", TYPE_NS)], "last_apex_ns"),
+                                   ("no SOA left", [delete_item("example.com.", TYPE_SOA)], "soa_invalid")):
+            with self.subTest(label):
+                outcome = self.m.run(self.batch(*items))
+                self.assertEqual((outcome.accepted, outcome.code), (False, code))
+                self.assertIs(self.m.zone(), before)
+        single = self.m.run(delete("example.com.", TYPE_NS))  # one delete is its own final state
+        self.assertEqual(single.code, "last_apex_ns")
+
     def test_a_batch_changes_the_zone_once(self):
         outcome = self.m.run(self.batch(put_item("a.example.com.", TYPE_A, 300, a("10.0.0.1")), put_item("b.example.com.", TYPE_A, 300, a("10.0.0.2")), put_item("t.example.com.", TYPE_TXT, 60, TXT((b"x",)))))
         self.assertEqual((outcome.code, outcome.version), ("applied", 2))
@@ -227,6 +248,41 @@ class BatchTest(unittest.TestCase):
 
     def test_batch_if_version(self):
         self.assertEqual(self.m.run(self.batch(put_item("a.example.com.", TYPE_A, 300, a("10.0.0.1")), if_version=99)).code, "version_mismatch")
+
+
+class ApplyIsTotalTest(unittest.TestCase):
+    """A committed entry must never stop a node: it would stop them all, and the restart would replay it."""
+
+    def test_a_defect_in_apply_becomes_a_rejection_the_same_on_every_node(self):
+        from unittest import mock
+
+        from p18.core import state as statemod
+
+        states = []
+        for _ in range(2):
+            m = Machine()
+            m.run(create())
+            before = (m.zone(), zone_hash_hex(m.zone()))
+            with mock.patch.object(statemod, "_put", side_effect=OverflowError("int too big to convert")):
+                outcome = m.run(put("www.example.com.", TYPE_A, 300, a("10.0.0.1")), op_id="poison")
+            self.assertEqual((outcome.accepted, outcome.code), (False, "internal_error"))
+            self.assertIn("OverflowError", outcome.detail)
+            self.assertIs(m.zone(), before[0])  # nothing changed
+            self.assertEqual(m.run(put("ok.example.com.", TYPE_A, 300, a("10.0.0.2"))).code, "applied")  # and the next entry applies
+            states.append(m.state.snapshot_body())
+        self.assertEqual(states[0], states[1])  # the same on both, so the snapshots are byte for byte equal
+
+    def test_what_depends_on_the_machine_is_not_hidden(self):
+        from unittest import mock
+
+        from p18.core import state as statemod
+
+        m = Machine()
+        m.run(create())
+        for failure in (MemoryError, RecursionError):
+            with self.subTest(failure.__name__), mock.patch.object(statemod, "_put", side_effect=failure()):
+                with self.assertRaises(failure):
+                    m.run(put("www.example.com.", TYPE_A, 300, a("10.0.0.1")))
 
 
 class DeduplicationTest(unittest.TestCase):
@@ -269,26 +325,42 @@ class DeduplicationTest(unittest.TestCase):
         self.m.run(one, op_id="req-1")
         self.assertTrue(self.m.run(two, op_id="req-1").duplicate)
 
-    def test_old_ids_are_forgotten_by_the_time_in_the_log(self):
-        m = Machine(retain_ms=1000)
-        m.run(create(), op_id="c", at=100)
-        m.run(put("a.example.com.", TYPE_A, 300, a("10.0.0.1")), op_id="a", at=200)
-        self.assertEqual(m.state.dedup_size(), 2)
-        m.run(put("b.example.com.", TYPE_A, 300, a("10.0.0.2")), op_id="b", at=5000)  # clock_hi moves to 5000
-        self.assertEqual(m.state.dedup_size(), 1)
-        self.assertIsNone(m.state.lookup("a"))
-        self.assertEqual(m.state.clock_hi, 5000)
-        m.run(put("c.example.com.", TYPE_A, 300, a("10.0.0.3")), op_id="c2", at=10)  # a leader with a slow clock
-        self.assertEqual(m.state.clock_hi, 5000)  # never goes back
+    def test_the_oldest_ids_are_forgotten_by_log_order_past_the_cap(self):
+        m = Machine(cap=3)
+        m.run(create(), op_id="c")
+        for i in range(3):
+            m.run(put("h%d.example.com." % i, TYPE_A, 300, a("10.0.0.%d" % (i + 1))), op_id="h%d" % i)
+        self.assertEqual(m.state.dedup_size(), 3)
+        self.assertIsNone(m.state.lookup("c"))  # the oldest went
+        self.assertIsNotNone(m.state.lookup("h0"))
 
     def test_a_forgotten_id_is_a_new_operation(self):
-        m = Machine(retain_ms=1000)
-        m.run(create(), op_id="c", at=100)
+        m = Machine(cap=2)
+        m.run(create(), op_id="c")
         op = put("a.example.com.", TYPE_A, 300, a("10.0.0.1"))
-        m.run(op, op_id="a", at=200)
-        m.run(put("z.example.com.", TYPE_A, 300, a("10.0.0.9")), op_id="z", at=9000)
-        again = m.run(op, op_id="a", at=9100)
+        m.run(op, op_id="a")
+        m.run(put("z.example.com.", TYPE_A, 300, a("10.0.0.9")), op_id="z")
+        m.run(put("y.example.com.", TYPE_A, 300, a("10.0.0.8")), op_id="y")
+        again = m.run(op, op_id="a")
         self.assertEqual((again.duplicate, again.code), (False, "no_change"))  # applied afresh: the record set is the same
+
+    def test_no_clock_decides_what_is_remembered(self):
+        """One entry stamped by a leader whose clock is two days ahead, or at epoch zero, must not make the table forget what a correct clock
+        stamped: the retry of an operation that was applied has to get its first outcome and not run again."""
+        day = 24 * 3600 * 1000
+        for label, wrong in (("two days ahead", 1000 + 2 * day), ("epoch zero", 0), ("a year ahead", 1000 + 365 * day)):
+            with self.subTest(label):
+                m = Machine()
+                m.run(create(), op_id="create-1", at=1000)
+                x = put("www.example.com.", TYPE_A, 300, a("10.0.0.1"))
+                first = m.run(x, op_id="x", at=1000)
+                m.run(put("www.example.com.", TYPE_A, 300, a("10.0.0.2")), op_id="y", at=1000)
+                m.run(put("other.example.com.", TYPE_A, 300, a("10.0.0.3")), op_id="skewed", at=wrong)  # the entry from the wrong clock
+                m.run(put("more.example.com.", TYPE_A, 300, a("10.0.0.4")), op_id="after", at=1000)
+                again = m.run(x, op_id="x", at=1000)  # the client's retry of the first operation
+                self.assertTrue(again.duplicate, "the retry was applied a second time")
+                self.assertEqual((again.code, again.index), (first.code, first.index))
+                self.assertEqual(m.zone().rrset(n("www.example.com."), TYPE_A).rdata, (a("10.0.0.2"),))  # and did not revert the later change
 
 
 class EntryAndOrderTest(unittest.TestCase):

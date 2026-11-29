@@ -531,15 +531,75 @@ class RecoverTest(unittest.TestCase):
         self.assertIsNone(recovered.snapshot)
         self.assertEqual((recovered.restored.applied, len(recovered.notes)), (0, 2))
 
-    def test_a_snapshot_that_does_not_match_the_log_is_skipped(self):
-        for snapshot, path in ((Snapshot(8, 1, b"{}"), snapshot_path(8)),  # entry 8 has term 2
-                               (Snapshot(4, 1, b"{}"), snapshot_path(9))):  # named after another entry
-            with self.subTest(snapshot=snapshot, path=path):
-                self.files.replace(path, snapshot_bytes(snapshot))
-                recovered = self.recovered()
-                self.assertIsNone(recovered.snapshot)
-                self.assertTrue(recovered.notes[0].startswith("skipped " + path))
-                self.files.remove(path)
+    def test_a_snapshot_named_after_another_entry_is_skipped(self):
+        self.files.replace(snapshot_path(9), snapshot_bytes(Snapshot(4, 1, b"{}")))  # named after another entry
+        recovered = self.recovered()
+        self.assertIsNone(recovered.snapshot)
+        self.assertTrue(recovered.notes[0].startswith("skipped " + snapshot_path(9)))
+
+    def test_a_snapshot_that_disagrees_with_the_log_means_an_installation_was_cut(self):
+        """A node never disagrees with its own snapshot (it holds applied entries, and those are not replaced). A whole snapshot with another
+        term at its entry is one received from the leader, written before the old log was removed: the log is what is left of the old one."""
+        self.files.replace(snapshot_path(8), snapshot_bytes(Snapshot(8, 1, b'{"at":8}')))  # entry 8 has term 2 in the log
+        recovered = self.recovered()
+        self.assertEqual(recovered.snapshot, Snapshot(8, 1, b'{"at":8}'))
+        self.assertEqual((recovered.restored.log, recovered.restored.base, recovered.restored.base_term, recovered.restored.applied), ((), 8, 1, 8))
+        self.assertTrue(any("interrupted" in note for note in recovered.notes))
+        self.assertEqual(self.files.list("log/"), [])
+        self.assertEqual(self.recovered().notes, (), "the repair is complete: the next start has nothing to note")
+
+    def test_a_crash_in_the_middle_of_installing_a_snapshot_over_a_divergent_log_recovers(self):
+        """The case that used to stop the node with `damaged_snapshot` on a disk that was not damaged: many segments, the snapshot durable, and the
+        oldest segments already removed, so that what is left starts at an entry after the first and does not agree with the snapshot."""
+        files = MemFileStore()
+        store, _ = open_store(files)
+        store.save_hard_state(9, "n1")
+        store.replace_log_suffix(1, ops(40, term=1))
+        self.assertGreater(len(files.list("log/")), 3, "the test needs several segments")
+        store.save_snapshot(Snapshot(25, 9, b'{"at":25}'))
+        for path in files.list("log/")[:3]:  # the installation removed the oldest segments, and the power went
+            files.remove(path)
+        recovered = recovered_from(files)
+        self.assertEqual(recovered.snapshot, Snapshot(25, 9, b'{"at":25}'))
+        self.assertEqual((recovered.restored.base, recovered.restored.log, recovered.restored.applied), (25, (), 25))
+
+    def test_a_damaged_snapshot_that_the_log_cannot_replace_stops_the_node(self):
+        """A follower that installed a snapshot at 5000 has no log behind it. If that file is damaged, starting blank would keep its term and its
+        vote and forget 5000 applied entries; with an older snapshot present it would silently go back to that one."""
+        files = MemFileStore()
+        store, _ = open_store(files)
+        store.save_hard_state(3, "n2")
+        store.install_snapshot(Snapshot(5000, 3, b'{"at":5000}'))
+        files.replace(snapshot_path(5000), flip(files.read(snapshot_path(5000)), 30))
+        self.assertEqual(open_error(files), "damaged_snapshot")
+
+    def test_an_older_snapshot_does_not_hide_the_loss_of_the_newest(self):
+        files = MemFileStore()
+        store, _ = open_store(files)
+        store.save_hard_state(3, "n2")
+        store.save_snapshot(Snapshot(40, 3, b'{"at":40}'))
+        store.install_snapshot(Snapshot(5000, 3, b'{"at":5000}'))
+        files.replace(snapshot_path(5000), b"")
+        self.assertEqual(open_error(files), "damaged_snapshot")
+
+    def test_a_damaged_newest_snapshot_is_skipped_when_the_log_still_reaches_it(self):
+        self.store.save_snapshot(Snapshot(4, 1, b'{"at":4}'))
+        self.store.save_snapshot(Snapshot(8, 2, b'{"at":8}'))
+        self.files.replace(snapshot_path(8), b"")
+        self.assertEqual(self.recovered().snapshot, Snapshot(4, 1, b'{"at":4}'))  # the log ends at 10: nothing is missing
+
+    def test_installing_a_snapshot_removes_the_log_newest_first(self):
+        """A crash at any point of the removal then leaves a log without a gap, behind a snapshot that is ahead of it."""
+        files = MemFileStore()
+        store, _ = open_store(files)
+        store.save_hard_state(1, None)
+        store.replace_log_suffix(1, ops(40, term=1))
+        order = []
+        real = files.remove
+        files.remove = lambda path: (order.append(path), real(path))[1]
+        store.install_snapshot(Snapshot(25, 9, b'{"at":25}'))
+        logs = [path for path in order if path.startswith("log/")]
+        self.assertEqual(logs, sorted(logs, reverse=True))
 
     def test_a_snapshot_ahead_of_the_whole_log_is_taken_and_the_log_is_dropped(self):
         """A snapshot installed from the leader is written before the old log is removed, so a crash in between leaves this."""
@@ -553,12 +613,33 @@ class RecoverTest(unittest.TestCase):
 
     def test_applied_is_the_snapshot_or_the_committed_entries_of_the_hint(self):
         self.store.save_snapshot(Snapshot(4, 1, b"{}"))
-        for commit, applied in ((7, 7), (2, 4), (0, 4), (50, 10)):
+        for commit, applied in ((7, 7), (2, 4), (0, 4), (10, 10)):
             with self.subTest(commit=commit):
                 self.store.save_hint(Hint(1000, commit))
                 recovered = self.recovered()
                 self.assertEqual((recovered.restored.applied, recovered.last_current_ms), (applied, 1000))
-        self.assertEqual(recovered.notes, ("the hint says entry 50 is committed, but the log ends at 10",))
+                self.assertEqual(recovered.notes, ())
+
+    def test_a_node_whose_log_ends_before_its_commit_hint_does_not_start(self):
+        """The hint only covers entries that were on the disk, and the node acknowledged them. Missing ones were part of a majority, and a node that
+        votes without them can elect a leader that does not have them."""
+        self.store.save_hint(Hint(1000, 50))
+        before = files_of(self.files)
+        self.assertEqual(open_error(self.files), "damaged_log")
+        self.assertEqual(files_of(self.files), before, "a node that stops leaves its files as they were")
+
+    def test_the_log_shortened_below_the_hint_is_refused_and_a_torn_tail_above_it_is_not(self):
+        self.store.save_hint(Hint(1000, 8))
+        path = self.files.list("log/")[-1]
+        data = self.files.read(path)
+        self.files.truncate(path, len(data) - 5)  # the last entry cut short: entry 10, above the hint
+        self.assertEqual(self.recovered().restored.applied, 8)
+        self.store, _ = open_store(self.files)
+        for entry_path in reversed(self.files.list("log/")):  # now remove entries down to below the hint
+            self.files.remove(entry_path)
+            if len(self.files.list("log/")) < 2:
+                break
+        self.assertEqual(open_error(self.files), "damaged_log")
 
     def test_without_a_good_hint_the_node_starts_expired_and_replays_nothing(self):
         recovered = self.recovered()

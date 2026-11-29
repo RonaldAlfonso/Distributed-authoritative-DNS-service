@@ -7,7 +7,9 @@ these forms.
 """
 from __future__ import annotations
 
-from .codec import MX, SOA, NameData, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_SOA, encode_rdata
+import hashlib
+
+from .codec import CLASS_IN, MX, SOA, NameData, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_SOA, encode_rdata
 from .names import Name, fold
 
 
@@ -42,3 +44,24 @@ def canonical_rdata(rtype: int, rdata: object) -> bytes:
     if error is not None:
         raise ValueError(error)  # a caller bug: the value was not validated
     return data
+
+
+RRSET_MAGIC = b"P18-RS1"
+DIGEST_MODULUS = 1 << 256
+
+
+def rrset_digest(name: Name, rtype: int, ttl: int, rdata) -> int:
+    """The digest of one record set as a 256-bit integer, so that the digests of a whole zone can be added.
+
+    SHA-256 over the owner name (wire form, lower case), type, class IN, TTL and number of values, then each value as
+    its canonical RDATA with a four-octet length, the values ordered as unsigned byte strings. It depends on the set
+    alone, so a zone keeps the sum of the digests of its sets and a change costs two digests (docs/design/
+    data-persistence-security.md section 5.2).
+    """
+    digest = hashlib.sha256()
+    digest.update(RRSET_MAGIC)
+    digest.update(wire_name_lower(name))
+    digest.update(rtype.to_bytes(2, "big") + CLASS_IN.to_bytes(2, "big") + ttl.to_bytes(4, "big") + len(rdata).to_bytes(4, "big"))
+    for value in sorted(canonical_rdata(rtype, rd) for rd in rdata):
+        digest.update(len(value).to_bytes(4, "big") + value)
+    return int.from_bytes(digest.digest(), "big")

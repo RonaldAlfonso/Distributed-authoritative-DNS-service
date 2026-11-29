@@ -37,6 +37,8 @@ from .codec import (
     TYPE_SOA,
     TYPE_TXT,
 )
+from .codec import encode_rdata
+from .dnscanon import DIGEST_MODULUS, rrset_digest
 from .names import Name
 
 # Record types a zone may hold. PTR and the rest are out of scope (RQ-01 section 5).
@@ -45,6 +47,10 @@ SUPPORTED_TYPES = (TYPE_A, TYPE_NS, TYPE_CNAME, TYPE_SOA, TYPE_MX, TYPE_TXT, TYP
 # Limits [proposal of DS-03 section 2.3].
 MAX_RECORDS_PER_ZONE = 10_000
 MAX_VALUES_PER_RRSET = 64
+# What every consumer of a zone can carry: the octets of rdata in one record set. A record is limited to 65 535 octets by the
+# 16-bit RDLENGTH, and a reply to 65 535 by its TCP length prefix. This bound keeps one set far inside both, so that
+# anything the apply function accepts can be hashed, snapshotted and answered (DS-03 section 2.3).
+MAX_RRSET_RDATA_OCTETS = 16_384
 
 MAX_TTL = 2**31 - 1  # RFC 2181 section 8
 _U16 = 0xFFFF
@@ -121,10 +127,17 @@ def _check_rrset(rrset: RRset) -> ZoneError | None:
     if rrset.rtype in (TYPE_CNAME, TYPE_SOA) and len(rrset.rdata) != 1:
         code = "cname_conflict" if rrset.rtype == TYPE_CNAME else "soa_invalid"
         return ZoneError(code, "%s: exactly one value is allowed" % where)
+    octets = 0
     for rd in rrset.rdata:
         problem = _check_rdata(rrset.rtype, rd)
         if problem:
             return ZoneError("invalid_rdata", "%s: %s" % (where, problem))
+        wire, problem = encode_rdata(rrset.rtype, rd)
+        if problem:
+            return ZoneError("invalid_rdata", "%s: %s" % (where, problem))
+        octets += len(wire)
+    if octets > MAX_RRSET_RDATA_OCTETS:
+        return ZoneError("limit_exceeded", "%s: %d octets of rdata, more than %d" % (where, octets, MAX_RRSET_RDATA_OCTETS))
     return None
 
 
@@ -147,7 +160,19 @@ def _placement_error(apex: Name, rs: RRset) -> ZoneError | None:
         return ZoneError("wildcard_name", "%s: wildcard owner names are not supported" % rs.name.to_text())
     if rs.rtype == TYPE_NS and rs.name != apex:
         return ZoneError("ns_below_apex", "%s: delegations are not supported" % rs.name.to_text())
+    if rs.rtype == TYPE_SOA and rs.name != apex:  # a zone has one SOA, at its apex (R1.5): another one is a record the zone file cannot be read back with
+        return ZoneError("soa_invalid", "%s: the SOA belongs to the apex" % rs.name.to_text())
     return None
+
+
+def _above(apex: Name, owner: Name) -> set:
+    """The names above an owner, up to and including the apex (RFC 8020: they exist, with no data)."""
+    found = set()
+    node = owner
+    while node != apex and node.key:
+        node = node.parent()
+        found.add(node)
+    return found
 
 
 def _name_error(apex: Name, name: Name, types: dict) -> ZoneError | None:
@@ -163,18 +188,29 @@ def _name_error(apex: Name, name: Name, types: dict) -> ZoneError | None:
 class Zone:
     """An immutable zone. Build with make_zone; change with with_rrset, without_rrset, with_version."""
 
-    __slots__ = ("apex", "version", "_by_name", "_count", "_names")
+    __slots__ = ("apex", "version", "_by_name", "_count", "_names", "_sets", "_sum")
 
-    def __init__(self, apex: Name, version: int, by_name: dict, count: int) -> None:
+    def __init__(self, apex: Name, version: int, by_name: dict, count: int, sets: int, digest_sum: int, names: frozenset | None = None) -> None:
         self.apex = apex
         self.version = version
         self._by_name = by_name
         self._count = count
-        self._names: frozenset | None = None
+        self._sets = sets  # record sets
+        self._sum = digest_sum  # the digests of the record sets, added modulo 2^256 (zonehash.py)
+        self._names: frozenset | None = names  # the names above an owner, built when first needed and kept from one version to the next
 
     @property
     def record_count(self) -> int:
         return self._count
+
+    @property
+    def rrset_count(self) -> int:
+        return self._sets
+
+    @property
+    def digest_sum(self) -> int:
+        """The sum of the digests of the record sets: what the zone hash is made of, kept up to date by every change."""
+        return self._sum
 
     @property
     def soa(self) -> RRset:
@@ -199,15 +235,12 @@ class Zone:
         if names is None:
             found = set()
             for owner in self._by_name:
-                node = owner
-                while node != self.apex and node.key:
-                    node = node.parent()
-                    found.add(node)
+                found |= _above(self.apex, owner)
             names = self._names = frozenset(found)
         return name in names
 
     def with_version(self, version: int) -> Zone:
-        return Zone(self.apex, version, self._by_name, self._count)
+        return Zone(self.apex, version, self._by_name, self._count, self._sets, self._sum, self._names)
 
     def with_rrset(self, rrset: RRset) -> tuple[Zone | None, ZoneError | None]:
         """Add the record set or replace the one with the same owner and type.
@@ -231,31 +264,52 @@ class Zone:
             return None, error
         by_name = dict(self._by_name)
         by_name[rrset.name] = types
-        return Zone(self.apex, self.version, by_name, count), None
+        total = self._sum + rrset_digest(rrset.name, rrset.rtype, rrset.ttl, rrset.rdata)
+        if replaced is not None:
+            total -= rrset_digest(replaced.name, replaced.rtype, replaced.ttl, replaced.rdata)
+        names = self._names
+        if names is not None and rrset.name not in self._by_name:
+            names = names | _above(self.apex, rrset.name)  # a new owner adds the names above it, and nothing else changes
+        return Zone(self.apex, self.version, by_name, count, self._sets + (0 if replaced is not None else 1), total % DIGEST_MODULUS, names), None
 
-    def without_rrset(self, name: Name, rtype: int) -> tuple[Zone | None, ZoneError | None]:
-        """Remove a record set. The result must still be a valid zone."""
+    def apex_error(self) -> ZoneError | None:
+        """The rules about the apex, which a finished change must satisfy: it has its SOA and at least one NS."""
+        apex_types = self._by_name.get(self.apex, {})
+        if TYPE_SOA not in apex_types:
+            return ZoneError("soa_invalid", "the apex has no SOA record")
+        if TYPE_NS not in apex_types:
+            return ZoneError("last_apex_ns", "the apex has no NS record")
+        return None
+
+    def without_rrset(self, name: Name, rtype: int, transient: bool = False) -> tuple[Zone | None, ZoneError | None]:
+        """Remove a record set. The result must still be a valid zone, unless ``transient``: a step of a batch, whose invariants are those of the
+        zone it ends with (``apex_error``), because nobody sees the zone in between."""
         old_types = self._by_name.get(name, {})
         removed = old_types.get(rtype)
         if removed is None:
             return None, ZoneError("no_such_rrset", "%s type %d" % (name.to_text(), rtype))
-        if name == self.apex and rtype == TYPE_SOA:
+        if not transient and name == self.apex and rtype == TYPE_SOA:
             return None, ZoneError("soa_invalid", "the apex has no SOA record")
-        if name == self.apex and rtype == TYPE_NS:
+        if not transient and name == self.apex and rtype == TYPE_NS:
             return None, ZoneError("last_apex_ns", "the apex has no NS record")
         types = {t: rs for t, rs in old_types.items() if t != rtype}
         by_name = dict(self._by_name)
+        names = self._names
         if types:
             by_name[name] = types
         else:
             del by_name[name]
-        return Zone(self.apex, self.version, by_name, self._count - len(removed.rdata)), None
+            names = None  # a name above it may be needed by another owner: counted again when a query asks
+        total = (self._sum - rrset_digest(removed.name, removed.rtype, removed.ttl, removed.rdata)) % DIGEST_MODULUS
+        return Zone(self.apex, self.version, by_name, self._count - len(removed.rdata), self._sets - 1, total, names), None
 
 
 def make_zone(apex: Name, rrsets, version: int = 0) -> tuple[Zone | None, ZoneError | None]:
     """Check every validity rule and build a zone from record sets."""
     by_name: dict[Name, dict[int, RRset]] = {}
     count = 0
+    sets = 0
+    total = 0
     for rs in rrsets:
         error = _check_rrset(rs)
         if error:
@@ -268,6 +322,8 @@ def make_zone(apex: Name, rrsets, version: int = 0) -> tuple[Zone | None, ZoneEr
             return None, ZoneError("duplicate_rrset", "%s type %d" % (rs.name.to_text(), rs.rtype))
         types[rs.rtype] = rs
         count += len(rs.rdata)
+        sets += 1
+        total += rrset_digest(rs.name, rs.rtype, rs.ttl, rs.rdata)
         if count > MAX_RECORDS_PER_ZONE:
             return None, ZoneError("limit_exceeded", "more than %d records in a zone" % MAX_RECORDS_PER_ZONE)
     for name, types in by_name.items():
@@ -279,4 +335,4 @@ def make_zone(apex: Name, rrsets, version: int = 0) -> tuple[Zone | None, ZoneEr
         return None, ZoneError("soa_invalid", "the apex has no SOA record")
     if TYPE_NS not in apex_types:
         return None, ZoneError("last_apex_ns", "the apex has no NS record")
-    return Zone(apex, version, by_name, count), None
+    return Zone(apex, version, by_name, count, sets, total % DIGEST_MODULUS), None

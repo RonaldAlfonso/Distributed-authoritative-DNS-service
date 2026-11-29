@@ -25,7 +25,7 @@ def ok(result):
 
 
 def restore(data):
-    state, error = ReplicatedState.from_snapshot(data, retain_ms=4000, cap=40)
+    state, error = ReplicatedState.from_snapshot(data, cap=40)
     assert error is None, error
     return state
 
@@ -101,16 +101,17 @@ class SnapshotRoundTripTest(unittest.TestCase):
         other = ok(ops.make_put_rrset(zone, ok(ops.make_put(n("www.example.com."), TYPE_A, 60, [A(b"\x0a\x00\x00\x02")]))))
         self.assertEqual(reborn.apply(4, 1, ok(make_operation_command("req-1", "admin", 400, other))).code, "id_reused")
 
-    def test_the_time_rule_of_the_table_continues_after_a_restore(self):
-        state = ReplicatedState(retain_ms=1000)
+    def test_the_cap_of_the_table_continues_after_a_restore(self):
+        state = ReplicatedState(cap=2)
         zone = n("example.com.")
         create = ok(ops.make_create_zone(zone, SOA(n("ns1.example.com."), n("a.example.com."), 1, 1, 1, 1, 1), 300, [n("ns1.example.com.")], 300))
         state.apply(1, 1, ok(make_operation_command("old", "admin", 100, create)))
-        reborn, error = ReplicatedState.from_snapshot(state.snapshot_body(), retain_ms=1000)
+        state.apply(2, 1, ok(make_operation_command("mid", "admin", 100, ok(ops.make_put_rrset(zone, ok(ops.make_put(n("a.example.com."), TYPE_A, 60, [A(b"\x0a\x00\x00\x01")])))))))
+        reborn, error = ReplicatedState.from_snapshot(state.snapshot_body(), cap=2)
         self.assertIsNone(error)
-        reborn.apply(2, 1, ok(make_operation_command("new", "admin", 9000, ok(ops.make_delete_zone(zone)))))
-        self.assertIsNone(reborn.lookup("old"))  # clock_hi came with the snapshot, so the old ID is forgotten on schedule
-        self.assertEqual(reborn.clock_hi, 9000)
+        reborn.apply(3, 1, ok(make_operation_command("new", "admin", 100, ok(ops.make_delete_zone(zone)))))
+        self.assertIsNone(reborn.lookup("old"))  # forgotten by log order, as it would have been on the node that never restarted
+        self.assertIsNotNone(reborn.lookup("mid"))
 
 
 class DamagedSnapshotTest(unittest.TestCase):
@@ -133,9 +134,9 @@ class DamagedSnapshotTest(unittest.TestCase):
     def test_each_kind_of_damage_is_refused_with_a_reason(self):
         first = lambda b: b["zones"][0]
         cases = {
-            "a field is missing": lambda b: b.pop("clock_hi"),
+            "a field is missing": lambda b: b.pop("last_applied"),
             "an unknown field": lambda b: b.update(extra=1),
-            "another version": lambda b: b.update(version=2),
+            "another version": lambda b: b.update(version=3),
             "negative last_applied": lambda b: b.update(last_applied=-1),
             "last_applied text": lambda b: b.update(last_applied="9"),
             "zones not a list": lambda b: b.update(zones={}),
@@ -175,14 +176,14 @@ class DamagedSnapshotTest(unittest.TestCase):
         ns = ok(make_rrset(apex, TYPE_NS, 300, (NameData(n("ns1.example.com.")),)))
         zone = ok(make_zone(apex, [soa, ns], 5))
         entry = lambda rs: {"name": rs.name.to_text(), "type": rs.rtype, "ttl": rs.ttl, "rdata": [ops.rdata_to_hex(rs.rtype, v) for v in rs.rdata]}
-        body = {"version": 1, "last_applied": 5, "clock_hi": 0, "dedup": [],
+        body = {"version": 2, "last_applied": 5, "dedup": [],
                 "zones": [{"zone": "example.com.", "version": 5, "hash": zone_hash_hex(zone), "rrsets": [entry(ns), entry(soa)]}]}
         state, error = ReplicatedState.from_snapshot(canonical.encode_json(body)[0])
         self.assertIsNone(state)
         self.assertIn("serial", error)
 
     def test_too_many_zones_are_refused(self):
-        body = {"version": 1, "last_applied": 5, "clock_hi": 0, "zones": [], "dedup": []}
+        body = {"version": 2, "last_applied": 5, "zones": [], "dedup": []}
         zone = self.body()["zones"][0]
         body["zones"] = [dict(zone, zone="z%d.test." % i) for i in range(3)]
         data = canonical.encode_json(body)[0]
@@ -199,7 +200,7 @@ class DamagedSnapshotTest(unittest.TestCase):
             damaged = bytearray(data)
             for _ in range(rng.randrange(1, 4)):
                 damaged[rng.randrange(len(damaged))] = rng.randrange(32, 127)
-            state, error = ReplicatedState.from_snapshot(bytes(damaged), retain_ms=4000, cap=40)
+            state, error = ReplicatedState.from_snapshot(bytes(damaged), cap=40)
             self.assertTrue((state is None) != (error is None))
             if state is not None:
                 accepted += 1

@@ -581,5 +581,182 @@ class StopTest(unittest.TestCase):
         self.assertEqual(core.handle(nodemod.Tick(1.0)), [])
 
 
+class UnappliedAfterCompactionTest(unittest.TestCase):
+    """The check for an ID that is in the log but not applied yet read the log with an index that did not count the compacted entries."""
+
+    def leader_without_a_majority(self, **options):
+        sim = NodeSim(3, seed=1, **options)
+        settle(sim)
+        leader = sim.leader()
+        self.assertEqual(submit(sim, leader, create(), "mk").status, "accepted")
+        for i in range(12):
+            submit(sim, leader, put("w%d.example.com." % i, TYPE_A, 60, a("10.0.0.%d" % (i + 1))), "w%d" % i)
+        sim.partition([[leader], [i for i in sim.ids if i != leader]])
+        return sim, leader
+
+    def copies(self, sim, leader, op_id):
+        return sum(1 for e in sim.nodes[leader].raft.log if e.command and ('"%s"' % op_id).encode() in e.command)
+
+    def test_a_retry_of_an_entry_in_the_log_is_not_appended_again_with_a_compacted_log(self):
+        for label, options in (("no compaction", {}), ("compacted", {"snapshot_every": 5, "log_keep": 3})):
+            with self.subTest(label):
+                sim, leader = self.leader_without_a_majority(**options)
+                if options:
+                    self.assertGreater(sim.nodes[leader].raft.base, 0, "the log was not compacted: the test proves nothing")
+                op = put("x.example.com.", TYPE_A, 60, a("10.9.9.9"))
+                first = sim.admin(leader, op, "dup1")
+                sim.run_for(50)
+                again = sim.admin(leader, op, "dup1")
+                sim.run_for(50)
+                self.assertEqual(self.copies(sim, leader, "dup1"), 1, "the retry was appended again")
+                self.assertEqual(sim.outcomes(again)[-1].status, "unknown")
+                other = sim.admin(leader, put("x.example.com.", TYPE_A, 60, a("10.1.1.1")), "dup1")
+                sim.run_for(50)
+                self.assertEqual(self.copies(sim, leader, "dup1"), 1, "the same ID with other content was appended")
+                self.assertEqual((sim.outcomes(other)[-1].status, sim.outcomes(other)[-1].code), ("refused", "id_reused"))
+
+
+
+
+class ConfigurationTest(unittest.TestCase):
+    """A configuration that breaks the protocol is refused at the start, and one that only misses the advice of DS-02 is reported."""
+
+    def core(self, **changes):
+        import dataclasses
+
+        from p18.adapters.storage_mem import MemFileStore
+        from p18.core.store import recover, Meta
+
+        config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=dataclasses.replace(raft.Config(), **changes))
+        recovered, _ = recover(MemFileStore(), Meta("n0", "sim"))
+        return nodemod.NodeCore(config, recovered.store, lambda lo, hi: lo)
+
+    def test_the_defaults_are_accepted_with_no_advice(self):
+        self.assertEqual(raft.Config().problems(), [])
+        self.assertEqual(raft.Config().advice(), [])
+        self.core()
+
+    def test_what_breaks_the_protocol_is_refused(self):
+        for label, changes in (("a lease that outlives the wait for an election", {"lease_ms": 900}),
+                               ("a leader that steps down too late", {"stepdown_ms": 800}),
+                               ("a frame that cannot carry the batch", {"max_batch": 65}),
+                               ("a timer of zero", {"heartbeat_ms": 0}),
+                               ("election timeouts the wrong way round", {"election_min_ms": 2000, "election_max_ms": 1000})):
+            with self.subTest(label), self.assertRaises(ValueError) as caught:
+                self.core(**changes)
+            self.assertIn("invalid configuration", str(caught.exception))
+
+    def test_a_follower_cannot_be_stuck_behind_a_batch_the_frame_cannot_carry(self):
+        """With max_batch 100 the leader built frames the encoder refused, and a follower stayed at entry 1 while the leader went on."""
+        self.assertTrue(raft.Config(max_batch=64).problems() == [] and raft.Config(max_batch=100).problems() == [])
+        with self.assertRaises(ValueError):
+            self.core(max_batch=100)
+
+    def test_what_only_misses_the_advice_runs_and_is_reported(self):
+        config = raft.Config(heartbeat_ms=100, election_min_ms=500, election_max_ms=1000, lease_ms=150, stepdown_ms=150, stale_window_ms=1000)
+        self.assertEqual(config.problems(), [])
+        self.assertEqual(len(config.advice()), 3)
+
+
+class ReorderedHeartbeatTest(unittest.TestCase):
+    def test_an_older_heartbeat_that_says_not_ready_does_not_turn_a_fresh_follower_stale(self):
+        """A heartbeat from the start of the term, delayed past newer ones, says the leader is not ready. It must change nothing."""
+        from p18.core import msg
+
+        sim = NodeSim(3, seed=4, dup=0.0)
+        settle(sim)
+        leader = sim.leader()
+        follower = [i for i in sim.ids if i != leader][0]
+        core = sim.nodes[follower]
+        self.assertEqual(regime(sim.views[follower], sim.local(follower)).value, "fresh")
+        boot, seq = core.tracker._latest[leader]
+        r = core.raft
+        old = msg.AppendEntries(r.term, leader, r.last_index(), r._term_at(r.last_index()), (), r.commit_index, False, 1, ())
+        frame, error = msg.encode_frame(old, sim.cluster, leader, boot, seq - 5, None)
+        self.assertIsNone(error)
+        sim._do(follower, core.handle(nodemod.Frame(sim.local(follower), frame)))
+        self.assertTrue(core.raft.leader_ready)
+        self.assertEqual(regime(sim.views[follower], sim.local(follower)).value, "fresh")
+        self.assertEqual(core.counters[("heartbeat_not_newer", ())], 1)
+
+
+class SnapshotOffTheLoopTest(unittest.TestCase):
+    """Encoding a snapshot grows with the state and stopped the loop for as long; the core asks the runtime to do it and writes the files when the
+    answer comes."""
+
+    def single(self, **options):
+        from p18.adapters.storage_mem import MemFileStore
+        from p18.core.store import Meta, recover
+
+        config = nodemod.NodeConfig("sim", "n0", (), boot_ms=1, raft=raft.Config(heartbeat_ms=10, election_min_ms=100, election_max_ms=200, lease_ms=30, stepdown_ms=30), **options)
+        recovered, _ = recover(MemFileStore(), Meta("n0", "sim"))
+        core = nodemod.NodeCore(config, recovered.store, lambda lo, hi: lo)
+        self.now = 0.0
+        actions = core.start(self.now, 1_700_000_000_000)
+        for _ in range(100):  # a group of one elects itself
+            self.now += 20.0
+            actions += core.handle(nodemod.Tick(self.now, 1_700_000_000_000 + self.now))
+            if core.raft.role == raft.LEADER and core.raft.commit_index >= core.raft.term_start_index:
+                break
+        return core, recovered.store
+
+    def submit(self, core, op, op_id):
+        self.now += 1.0
+        return core.handle(nodemod.AdminRequest(self.now, op_id, "admin", op_id, op, 1_700_000_000_000))
+
+    def test_the_core_asks_for_the_snapshot_and_writes_it_when_the_answer_comes(self):
+        from p18.core.store import Snapshot, encode_snapshot
+
+        core, store = self.single(snapshot_every=3, log_keep=1)
+        requests = []
+        for i, op in enumerate([create()] + [put("w%d.example.com." % i, TYPE_A, 60, a("10.0.0.%d" % (i + 1))) for i in range(5)]):
+            requests += [x for x in self.submit(core, op, "op%d" % i) if isinstance(x, nodemod.PrepareSnapshot)]
+        self.assertEqual(len(requests), 1, "one snapshot at a time: a second is not asked for while the first is being made")
+        request = requests[0]
+        self.assertEqual(store.snapshot_indexes(), [], "nothing was written when the snapshot was asked for")
+        self.assertEqual(core.counters.get(("snapshot_taken", ()), 0), 0)
+        data, error = encode_snapshot(Snapshot(request.index, request.term, request.capture.body()))
+        self.assertIsNone(error)
+        self.now += 1.0
+        core.handle(nodemod.SnapshotPrepared(self.now, request.index, request.term, data))
+        self.assertEqual(store.snapshot_indexes(), [request.index])
+        self.assertEqual(core.counters[("snapshot_taken", ())], 1)
+        self.assertGreater(core.raft.base, 0, "the log behind the snapshot was dropped")
+
+    def test_the_capture_is_not_changed_by_what_the_node_applies_next(self):
+        core, _ = self.single(snapshot_every=2, log_keep=1)
+        requests = []
+        for i, op in enumerate([create(), put("a.example.com.", TYPE_A, 60, a("10.0.0.1"))]):
+            requests += [x for x in self.submit(core, op, "pre%d" % i) if isinstance(x, nodemod.PrepareSnapshot)]
+        self.assertTrue(requests)
+        before = requests[0].capture.body()
+        self.submit(core, put("b.example.com.", TYPE_A, 60, a("10.0.0.2")), "later")  # the loop goes on while the snapshot is made
+        self.assertEqual(requests[0].capture.body(), before)
+
+    def test_an_answer_that_a_newer_snapshot_overtook_is_dropped(self):
+        from p18.core.store import Snapshot, encode_snapshot
+
+        core, store = self.single(snapshot_every=3, log_keep=1)
+        requests = []
+        for i, op in enumerate([create()] + [put("w%d.example.com." % i, TYPE_A, 60, a("10.0.0.%d" % (i + 1))) for i in range(3)]):
+            requests += [x for x in self.submit(core, op, "op%d" % i) if isinstance(x, nodemod.PrepareSnapshot)]
+        request = requests[0]
+        core._last_snapshot = request.index + 10  # a snapshot from the leader was installed meanwhile
+        data, _ = encode_snapshot(Snapshot(request.index, request.term, request.capture.body()))
+        core.handle(nodemod.SnapshotPrepared(self.now + 1, request.index, request.term, data))
+        self.assertEqual(store.snapshot_indexes(), [])
+        self.assertEqual(core.counters[("snapshot_outdated", ())], 1)
+
+    def test_a_snapshot_that_could_not_be_made_stops_the_node_with_the_reason(self):
+        core, _ = self.single(snapshot_every=3, log_keep=1)
+        actions = []
+        for i, op in enumerate([create()] + [put("w%d.example.com." % i, TYPE_A, 60, a("10.0.0.%d" % (i + 1))) for i in range(3)]):
+            actions += self.submit(core, op, "op%d" % i)
+        request = next(x for x in actions if isinstance(x, nodemod.PrepareSnapshot))
+        stops = [x for x in core.handle(nodemod.SnapshotPrepared(self.now + 1, request.index, request.term, None, "MemoryError: boom")) if isinstance(x, nodemod.Stop)]
+        self.assertEqual(len(stops), 1)
+        self.assertIn("boom", stops[0].reason)
+
+
 if __name__ == "__main__":
     unittest.main()

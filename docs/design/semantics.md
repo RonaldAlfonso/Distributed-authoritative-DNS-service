@@ -83,7 +83,7 @@ An operation is a **duplicate** when its operation ID equals that of an earlier 
 | Appended but not yet committed | Same ID | Unknown, retry later, or the outcome once committed |
 | Not appended anywhere | Same ID | Treated as a new operation |
 
-How long IDs are remembered is DS-03's. It must be at least W plus the longest time an administrator's client keeps retrying [inferred: D4 E1].
+How long IDs are remembered is DS-03's: the last 100 000 operations, by log order and with no clock. That must cover the operations the group can apply while an ID is still in use, which is the replay window of a signed request and the longest an administrator's client keeps retrying [inferred: D4 E1].
 
 ### 4.3 Visible
 

@@ -371,3 +371,56 @@ class RdataWireTest(unittest.TestCase):
             for rtype in (TYPE_A, TYPE_AAAA, TYPE_NS, TYPE_MX, TYPE_SOA, TYPE_TXT):
                 value, error = decode_rdata(rtype, data)
                 self.assertTrue((value is None) != (error is None))
+
+
+def chained_questions(count: int) -> bytes:
+    """``count`` questions. The first is the root name, and each of the others is a pointer to the name of the one before, so that the k-th has
+    to follow k - 1 pointers to be read."""
+    body = bytearray(b"\x00" + (1).to_bytes(2, "big") + (1).to_bytes(2, "big"))
+    previous = 12
+    for _ in range(count - 1):
+        here = 12 + len(body)
+        body += (0xC000 | previous).to_bytes(2, "big") + (1).to_bytes(2, "big") + (1).to_bytes(2, "big")
+        previous = here
+    return (1).to_bytes(2, "big") + bytes(2) + count.to_bytes(2, "big") + bytes(6) + bytes(body)
+
+
+class PointerBudgetTest(unittest.TestCase):
+    """A pointer to a pointer reads no label, so the limit on the length of a name does not count it. Without a bound, a packet of a few
+    thousand octets made the decoder do hundreds of thousands of hops."""
+
+    def test_a_few_levels_of_sharing_decode(self):
+        message, error = decode_message(chained_questions(8))  # the last one follows 7 pointers
+        self.assertIsNone(error)
+        self.assertEqual(len(message.questions), 8)
+        self.assertTrue(all(q.name.labels == () for q in message.questions))
+
+    def test_the_chain_that_made_one_packet_cost_900_queries_is_refused_at_once(self):
+        import time
+
+        wire = chained_questions(340)  # 57 630 hops if nothing stopped it, in 2 000 octets
+        started = time.perf_counter()
+        message, error = decode_message(wire)
+        spent = time.perf_counter() - started
+        self.assertIsNone(message)
+        self.assertIn("pointers", error)
+        self.assertLess(spent, 0.01, "decoding took %.1f ms" % (spent * 1000))
+
+    def test_the_bound_grows_with_the_number_of_names(self):
+        """The same depth of sharing is fine in a message with more names: the budget is for the message and not a fixed number."""
+        www = parse_name("www.example.com.")[0]
+        answers = tuple(ResourceRecord(parse_name("h%d.example.com." % i)[0], TYPE_A, CLASS_IN, 60, A(bytes([10, 0, 0, i % 250]))) for i in range(300))
+        wire, error = encode_message(Message(Header(id=1, qr=True), (Question(www, TYPE_A, CLASS_IN),), answers))
+        self.assertIsNone(error)
+        decoded, error = decode_message(wire)
+        self.assertIsNone(error)
+        self.assertEqual(len(decoded.answers), 300)
+
+    def test_an_honest_message_with_compressed_names_is_unaffected(self):
+        www, mail = parse_name("www.example.com.")[0], parse_name("mail.example.com.")[0]
+        answers = tuple(ResourceRecord(www, TYPE_A, CLASS_IN, 60, A(bytes([10, 0, 0, i]))) for i in range(40)) + (ResourceRecord(mail, TYPE_A, CLASS_IN, 60, A(b"\x0a\x00\x01\x01")),)
+        wire, error = encode_message(Message(Header(id=1, qr=True), (Question(www, TYPE_A, CLASS_IN),), answers))
+        self.assertIsNone(error)
+        decoded, error = decode_message(wire)
+        self.assertIsNone(error)
+        self.assertEqual(len(decoded.answers), 41)

@@ -102,7 +102,7 @@ def ok(result):
 def log_for(seed, count=ENTRIES):
     rng = random.Random(seed)
     gen = Generator(rng)
-    probe = ReplicatedState(retain_ms=4000, cap=40)  # only to know the versions a client would see
+    probe = ReplicatedState(cap=40)  # only to know the versions a client would see
     clock, log = 10_000, []
     for index in range(1, count + 1):
         clock = max(0, clock + rng.randrange(-300, 600))  # leaders with clocks that jump around
@@ -114,11 +114,11 @@ def log_for(seed, count=ENTRIES):
 
 
 def fresh():
-    return ReplicatedState(retain_ms=4000, cap=40)  # small limits so that eviction happens during the run
+    return ReplicatedState(cap=40)  # small limits so that eviction happens during the run
 
 
 def snapshot_of(state):
-    return (state.last_applied, state.clock_hi, state.digests(), state.dedup_items())
+    return (state.last_applied, state.digests(), state.dedup_items())
 
 
 def check_invariants(testcase, state):

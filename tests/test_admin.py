@@ -244,3 +244,24 @@ class AnswerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TextThatCannotBeParsedIsRefusedNotRaisedTest(unittest.TestCase):
+    """Every function that reads text promises ``(value, error)``. These inputs are legal JSON strings, and each of them used to raise an exception
+    that the endpoint turned into a 500 after authentication: a name with a lone surrogate, a TXT string with one, and numbers of thousands of digits."""
+
+    def test_each_is_a_malformed_request_and_none_raises(self):
+        digits = "9" * 4400
+        lone = chr(0xD800)  # JSON allows it in a string and UTF-8 cannot encode it
+        cases = {
+            "zone with a lone surrogate": {"kind": "delete_zone", "zone": lone + ".example."},
+            "owner with a lone surrogate": {"kind": "put_rrset", "zone": "example.com.", "name": lone, "type": "A", "ttl": 60, "rdata": ["10.0.0.1"]},
+            "TXT with a lone surrogate": {"kind": "put_rrset", "zone": "example.com.", "name": "a", "type": "TXT", "ttl": 60, "rdata": ['"' + lone + '"']},
+            "MX preference of thousands of digits": {"kind": "put_rrset", "zone": "example.com.", "name": "a", "type": "MX", "ttl": 60, "rdata": [digits + " mail"]},
+            "TTL of thousands of digits as text": {"kind": "put_rrset", "zone": "example.com.", "name": "a", "type": "A", "ttl": digits, "rdata": ["10.0.0.1"]},
+        }
+        for label, op in cases.items():
+            with self.subTest(label):
+                parsed, error = admin.parse_request({"id": "t1", "op": op})
+                self.assertIsNone(parsed)
+                self.assertIsInstance(error, str)

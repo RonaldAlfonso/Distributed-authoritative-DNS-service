@@ -304,5 +304,16 @@ class IncrementalEqualsFullTest(unittest.TestCase):
         self.assertEqual(zone.record_count, 3)
 
 
+class SoaPlacementTest(unittest.TestCase):
+    def test_an_soa_below_the_apex_is_refused_in_every_path(self):
+        """A zone has one SOA, at its apex. One below it was accepted, and the zone then could not be written out and read back."""
+        z = base()
+        stray = rs("sub.example.com.", TYPE_SOA, 60, SOA(n("a.example.com."), n("b.example.com."), 1, 1, 1, 1, 1))
+        _, error = z.with_rrset(stray)
+        self.assertEqual(error.code, "soa_invalid")
+        _, error = make_zone(n("example.com."), list(z.rrsets()) + [stray])
+        self.assertEqual(error.code, "soa_invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

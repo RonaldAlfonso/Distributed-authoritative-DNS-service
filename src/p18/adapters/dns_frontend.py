@@ -221,6 +221,7 @@ class DnsFrontend:
                 self._count("udp_queue_full")
                 reply = refused(data)
                 if reply is not None:
+                    self._count(("rcode", reply[3] & 0xF))  # it is an answer like any other, and R10.1 asks for the queries counted by RCODE
                     self._send(sock, reply, addr, source)
 
     def _udp_worker(self) -> None:
@@ -301,6 +302,9 @@ class DnsFrontend:
                 self._count("tcp_queries")
                 reply = self._answer(query, False)
                 if reply is None:
+                    return
+                if len(reply) > 0xFFFF:  # the resolver keeps replies under this; a reply that is not is a defect to count, never an exception that ends the thread
+                    self._count("tcp_reply_too_large")
                     return
                 conn.settimeout(self._tcp_idle_s)
                 conn.sendall(len(reply).to_bytes(2, "big") + reply)

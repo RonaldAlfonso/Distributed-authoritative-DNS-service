@@ -18,6 +18,9 @@ def fold(label: bytes) -> bytes:
     return bytes(b + 32 if 65 <= b <= 90 else b for b in label)
 
 
+_ESCAPED = frozenset(b'.\\;()"@$')
+
+
 class Name:
     """An immutable domain name. Build it with make_name or parse_name."""
 
@@ -49,7 +52,7 @@ class Name:
         for label in self.labels:
             out = []
             for b in label:
-                if b in (0x2E, 0x5C):
+                if b in _ESCAPED:  # the characters that mean something in a master file: a label, a comment, a group, a string, the origin, a directive
                     out.append("\\" + chr(b))
                 elif 0x21 <= b <= 0x7E:
                     out.append(chr(b))
@@ -102,6 +105,10 @@ def parse_name(text: str) -> tuple[Name | None, str | None]:
         return ROOT, None
     if text == "":
         return None, "empty name"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate, which JSON allows in a string and UTF-8 does not
+        return None, "a character that cannot be encoded as UTF-8"
     labels = []
     current = bytearray()
     i = 0

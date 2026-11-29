@@ -185,6 +185,9 @@ class UdpOverloadTest(FrontendCase):
         self.assertGreaterEqual(len(normal), 3)
         self.assertEqual(len(refused) + len(normal), 10)
         self.assertEqual(self.frontend.stats()["udp_queue_full"], len(refused))
+        rcodes = self.frontend.stats()["rcodes"]
+        self.assertEqual(rcodes.get(RCODE_REFUSED, 0), len(refused), "the answers shed by a full queue are not in the counts by RCODE")
+        self.assertEqual(sum(rcodes.values()), 10)
 
 
 class TcpTest(FrontendCase):

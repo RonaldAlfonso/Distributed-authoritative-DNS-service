@@ -12,8 +12,14 @@ once and is closed, so the load on whatever is behind the handler is at most ``w
 Before this the administrative endpoint made a thread for each request, and sixteen writers at once starved the loop of the node, which then
 lost its leadership (experiment EXP-6).
 
-**Time is bounded everywhere.** The head of a request must arrive whole within ``timeout`` seconds counted from the connection, not from each read
-(a client that sends a byte at a time is cut off the same), and so must the body, counted from the first read of it. A head over the limits of
+**A connection that sends nothing costs a place in a table, never a worker.** One thread (``_serve_io``) accepts connections and reads their heads without
+blocking, with a selector. Only a connection whose head has arrived whole is put in the queue for the workers. So connections that say nothing,
+or a byte at a time, wait in the table until ``head_timeout`` cuts them off, and the workers serve whoever has a request. The table holds at most
+``max_pending`` connections, of which one address may have ``max_per_address``: a connection beyond either gets 429 at once. Before this the head
+was read by the workers, and eight idle connections from one address stopped the interface for everyone.
+
+**Time is bounded everywhere.** The head of a request must arrive whole within ``head_timeout`` seconds counted from the connection, not from each
+read (a client that sends a byte at a time is cut off the same), and the body within ``timeout``, counted from the first read of it. A head over the limits of
 ``httpwire`` is answered with the status that says why and the connection closes; so does a handler that raises (500).
 
 The handler is given a ``Request``:
@@ -30,8 +36,10 @@ and returns a ``Response(status, headers, body)``.
 """
 from __future__ import annotations
 
+import errno
 import json
 import queue
+import selectors
 import socket
 import threading
 import time
@@ -42,6 +50,10 @@ from p18.core import httpwire
 WORKERS = 8
 QUEUE_SIZE = 32
 TIMEOUT_S = 10.0
+HEAD_TIMEOUT_S = 5.0  # a client that means to send a request sends its head at once; this is how long a connection may take to send it
+MAX_PENDING = 256  # connections that have not finished their head, all addresses together
+MAX_PER_ADDRESS = 32  # and of one address
+ACCEPT_BACKOFF_S = (0.05, 1.0)  # first and longest wait after an accept that failed
 LINGER_S = 0.25  # how long a connection that was answered without reading all of it may go on sending before it is closed
 LINGER_BYTES = 1 << 20
 
@@ -99,22 +111,27 @@ def _json(status: int, text: str) -> bytes:
 
 
 class HttpServer:
-    def __init__(self, host: str, port: int, handler, workers: int = WORKERS, queue_size: int = QUEUE_SIZE, timeout: float = TIMEOUT_S, overload=None) -> None:
-        """``overload()`` returns the ``Response`` for a connection that finds the queue full (default: 429, ``too many requests``)."""
-        if workers < 1 or queue_size < 1:
-            raise ValueError("workers and queue_size are at least 1")
+    def __init__(self, host: str, port: int, handler, workers: int = WORKERS, queue_size: int = QUEUE_SIZE, timeout: float = TIMEOUT_S, overload=None,
+                 max_per_address: int = MAX_PER_ADDRESS, max_pending: int = MAX_PENDING, head_timeout: float | None = None, refusal=None) -> None:
+        """``overload()`` returns the ``Response`` for a connection that finds the queue full or its address over its share (default: 429, ``too many
+        requests``). ``refusal(address, status, reason)`` is told of every request the server itself refuses, before the handler sees it: a head that is
+        malformed, too long or late, and a connection turned away. The handler never sees these, so this is how the owner can account for them."""
+        if workers < 1 or queue_size < 1 or max_per_address < 1 or max_pending < 1:
+            raise ValueError("workers, queue_size, max_per_address and max_pending are at least 1")
         self._handler, self._timeout = handler, timeout
+        self._head_timeout = min(timeout, HEAD_TIMEOUT_S) if head_timeout is None else head_timeout
+        self._max_per_address, self._max_pending, self._refusal = max_per_address, max_pending, refusal
         self._overload = overload or (lambda: Response(429, [("Content-Type", "application/json")], b'{"error": "too many requests"}\n'))
         self._listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._listener.bind((host, port))
         self._listener.listen(64)
-        self._listener.settimeout(0.1)  # so that the accept loop sees the stop signal
+        self._listener.setblocking(False)  # read by the io thread with a selector
         self._queue: queue.Queue = queue.Queue(maxsize=queue_size)
         self._stopping = threading.Event()
         self._lock = threading.Lock()
-        self._counts = {"served": 0, "overloaded": 0, "refused": 0, "timeouts": 0, "failed_handlers": 0, "in_flight": 0}
-        self._acceptor = threading.Thread(target=self._accept, name="p18-http-accept", daemon=True)
+        self._counts = {"served": 0, "overloaded": 0, "refused": 0, "timeouts": 0, "failed_handlers": 0, "in_flight": 0, "refused_per_address": 0, "accept_errors": 0, "pending": 0}
+        self._acceptor = threading.Thread(target=self._serve_io, name="p18-http-io", daemon=True)
         self._workers = [threading.Thread(target=self._work, name="p18-http-%d" % i, daemon=True) for i in range(workers)]
 
     @property
@@ -141,7 +158,7 @@ class HttpServer:
             except queue.Empty:
                 break
             if waiting is not None:  # None is the sign to a worker that it is time to end
-                self._close(waiting[0])
+                self._close(waiting[1])
         for _ in self._workers:
             try:
                 self._queue.put_nowait(None)
@@ -191,25 +208,130 @@ class HttpServer:
         except OSError:
             pass
 
-    def _accept(self) -> None:
-        while not self._stopping.is_set():
+    def _told_of(self, address, status: int, reason: str) -> None:
+        if self._refusal is not None:
+            try:
+                self._refusal(address, status, reason)
+            except Exception:  # accounting must never stop the server
+                self._count("failed_handlers")
+
+    def _turn_away(self, sock, address, counter: str, reason: str) -> None:
+        """Answer 429 at once and close, without waiting for the peer: this runs on the io thread."""
+        self._count(counter)
+        self._told_of(address, 429, reason)
+        response = self._overload()
+        try:
+            sock.settimeout(0.2)
+            sock.sendall(httpwire.encode_response(response.status, response.headers, response.body))
+        except OSError:
+            pass
+        self._close(sock)
+
+    def _serve_io(self) -> None:
+        """Accept connections and read their heads, all on this thread, until the server stops (see the module docstring)."""
+        selector = selectors.DefaultSelector()
+        selector.register(self._listener, selectors.EVENT_READ, None)
+        pending: dict = {}  # socket -> [address, accepted at, bytes of the head so far]
+        per_host: dict = {}
+        failures = 0
+        try:
+            while not self._stopping.is_set():
+                try:
+                    events = selector.select(0.1)
+                except OSError:
+                    events = []
+                for key, _ in events:
+                    if key.data is None:
+                        failures = self._accept_ready(selector, pending, per_host, failures)
+                    else:
+                        self._read_ready(selector, key.fileobj, pending, per_host)
+                now = time.monotonic()
+                for sock, entry in list(pending.items()):
+                    if now - entry[1] > self._head_timeout:  # the head did not come in time: one answer, and the place is free
+                        self._count("timeouts")
+                        self._leave(selector, sock, pending, per_host)
+                        self._hand_over(sock, entry[0], entry[1], None, None, httpwire.Problem(408, "the head did not arrive in time"))
+                with self._lock:
+                    self._counts["pending"] = len(pending)
+        finally:
+            for sock in list(pending):
+                self._close(sock)
+            selector.close()
+
+    def _accept_ready(self, selector, pending: dict, per_host: dict, failures: int) -> int:
+        """Take the connections that are waiting at the door. An accept that fails for a reason that will pass (no file descriptors left, a connection
+        reset before it was taken, no memory) is counted and tried again after a wait: this is the only door of the interface, and a thread that
+        ended on the first error would leave the node running with its port dead."""
+        for _ in range(64):
             try:
                 sock, address = self._listener.accept()
-            except socket.timeout:
+            except (BlockingIOError, socket.timeout):
+                return 0
+            except OSError as failure:
+                if self._stopping.is_set() or failure.errno in (errno.EBADF, errno.ENOTSOCK, errno.EINVAL):  # the listener was closed
+                    return failures
+                self._count("accept_errors")
+                first, longest = ACCEPT_BACKOFF_S
+                self._stopping.wait(min(longest, first * 2 ** min(failures, 8)))
+                return failures + 1
+            host = address[0]
+            if len(pending) >= self._max_pending or per_host.get(host, 0) >= self._max_per_address:
+                self._turn_away(sock, address[:2], "refused_per_address", "too many connections waiting to send a request")
                 continue
-            except OSError:
-                return
-            try:
-                self._queue.put_nowait((sock, address[:2]))
-            except queue.Full:
-                self._count("overloaded")
-                response = self._overload()
-                try:
-                    sock.settimeout(0.2)
-                    sock.sendall(httpwire.encode_response(response.status, response.headers, response.body))
-                except OSError:
-                    pass
-                self._close(sock)  # the accept thread must not wait for a peer, so no lingering here
+            sock.setblocking(False)
+            selector.register(sock, selectors.EVENT_READ, True)
+            pending[sock] = [address[:2], time.monotonic(), b""]
+            per_host[host] = per_host.get(host, 0) + 1
+        return 0
+
+    def _leave(self, selector, sock, pending: dict, per_host: dict) -> None:
+        entry = pending.pop(sock, None)
+        try:
+            selector.unregister(sock)
+        except (KeyError, ValueError, OSError):
+            pass
+        if entry is not None:
+            host = entry[0][0]
+            left = per_host.get(host, 0) - 1
+            if left > 0:
+                per_host[host] = left
+            else:
+                per_host.pop(host, None)
+
+    def _read_ready(self, selector, sock, pending: dict, per_host: dict) -> None:
+        entry = pending.get(sock)
+        if entry is None:
+            return
+        try:
+            chunk = sock.recv(4096)
+        except (BlockingIOError, socket.timeout):
+            return
+        except OSError:  # the peer reset
+            self._leave(selector, sock, pending, per_host)
+            self._close(sock)
+            return
+        if not chunk:  # the peer closed: before sending anything that is no request, and in the middle of a head it is a bad one
+            self._leave(selector, sock, pending, per_host)
+            if entry[2]:
+                self._hand_over(sock, entry[0], entry[1], None, None, httpwire.Problem(400, "the connection closed in the middle of the head"))
+            else:
+                self._close(sock)
+            return
+        entry[2] += chunk
+        end = httpwire.find_head_end(entry[2])
+        if end >= 0:
+            self._leave(selector, sock, pending, per_host)
+            self._hand_over(sock, entry[0], entry[1], entry[2][:end], entry[2][end:], None)
+        elif len(entry[2]) > httpwire.MAX_HEAD:
+            self._leave(selector, sock, pending, per_host)
+            self._hand_over(sock, entry[0], entry[1], None, None, httpwire.Problem(431, "the head is too long"))
+
+    def _hand_over(self, sock, address, accepted: float, head, rest, problem) -> None:
+        """Give a connection to the workers: its head, or what is wrong with it. A full queue gets 429 at once."""
+        try:
+            self._queue.put_nowait(("conn", sock, address, accepted, head, rest, problem))
+        except queue.Full:
+            self._turn_away(sock, address, "overloaded", "the queue is full")
 
     # --- a connection ------------------------------------------------------------------------
 
@@ -218,54 +340,29 @@ class HttpServer:
             item = self._queue.get()
             if item is None:
                 return
-            sock, address = item
+            _, sock, address, accepted, head, rest, problem = item
             self._count("in_flight")
             try:
-                self._connection(sock, address)
+                self._connection(sock, address, head, rest, problem)
             except Exception:  # a bug here must not end a worker: the pool would shrink with each one
                 self._count("failed_handlers")
             finally:
                 self._close(sock)
                 self._count("in_flight", -1)
 
-    def _read_head(self, sock):
-        """``(head, rest, None)`` when a whole head arrived within the time, ``(None, None, Problem)`` if it did not (or is too long), and
-        ``(None, None, None)`` if the peer closed before sending anything."""
-        deadline, buffer = time.monotonic() + self._timeout, b""
-        while True:
-            end = httpwire.find_head_end(buffer)
-            if end >= 0:
-                return buffer[:end], buffer[end:], None
-            if len(buffer) > httpwire.MAX_HEAD:
-                return None, None, httpwire.Problem(431, "the head is too long")
-            left = deadline - time.monotonic()
-            if left <= 0:
-                self._count("timeouts")
-                return None, None, httpwire.Problem(408, "the head did not arrive in time")
-            sock.settimeout(left)
-            try:
-                chunk = sock.recv(4096)
-            except socket.timeout:
-                self._count("timeouts")
-                return None, None, httpwire.Problem(408, "the head did not arrive in time")
-            except OSError:
-                return None, None, None
-            if not chunk:
-                return None, None, None if not buffer else httpwire.Problem(400, "the connection closed in the middle of the head")
-            buffer += chunk
-
-    def _connection(self, sock, address) -> None:
-        head, rest, problem = self._read_head(sock)
-        if head is None:
-            if problem is not None:
-                self._count("refused")
-                self._send(sock, _json(problem.status, problem.reason))
-                if problem.status != 408:  # a peer that stopped sending has nothing to swallow
-                    self._linger(sock)
+    def _connection(self, sock, address, head, rest, problem) -> None:
+        """Serve one connection: answer what is wrong with its head, or hand its request to the handler."""
+        if problem is not None:
+            self._count("refused")
+            self._told_of(address, problem.status, problem.reason)
+            self._send(sock, _json(problem.status, problem.reason))
+            if problem.status != 408:  # a peer that stopped sending has nothing to swallow
+                self._linger(sock)
             return
         parsed, problem = httpwire.parse_request_head(head)
         if parsed is None:
             self._count("refused")
+            self._told_of(address, problem.status, problem.reason)
             self._send(sock, _json(problem.status, problem.reason))
             self._linger(sock)
             return
