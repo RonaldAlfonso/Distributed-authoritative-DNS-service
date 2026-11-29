@@ -112,7 +112,7 @@ The inter-node transport in delivery 1 is either Ray remote calls carrying our `
 
 ## 3. What Ray gives us and what stays ours (delivery 1)
 
-All Ray rows are **[assumption]** until checked.
+Superseded by the [middleware dependency map](ray-dependency-map.md), which checks these rows against the code and the measurements. The table below is the draft it started from; its Ray rows were **[assumption]**.
 
 | Concern | Ray | Ours |
 |---------|-----|------|

@@ -1,0 +1,188 @@
+# Behavioral contract
+
+| Field | Value |
+|-------|-------|
+| Status | Draft for review. Phase 1 artifact 3 of the course ("behavioral/API contract"). Frozen at the exit gate of Phase 1 (section 9) |
+| Scope | What a client of the service can rely on, with no reference to Ray or to any other runtime |
+| Author | Camilo Humberto Pérez Fleita |
+| Reviewer | Pending |
+| Sources | This document gathers and does not replace: [requirements](../requirements/requirements-and-scope.md) (RQ-01), [semantics](../design/semantics.md) (DS-02), [data, persistence and security](../design/data-persistence-security.md) (DS-03), [ADR 0001](../adr/0001-replication-and-failure-model.md). Where they differ, they win and this document is wrong |
+
+The contract is written in terms of the problem: *answer a DNS query*, *create a zone*, *change a record set*, *ask what happened to an operation*, *ask why a node does not answer*. A client never names an actor, holds a reference to a remote object or depends on how the nodes are started. Section 8 lists the few places where the Phase 1 prototype goes beyond the contract and says that they are not part of it.
+
+## 1. The service in one paragraph
+
+An authoritative DNS service for a set of zones, run by a fixed group of 3 to 5 independent nodes. Every node answers queries for every zone from its own copy. An administrator changes zone data through one protected interface; a change is **accepted** once a majority of the nodes holds it durably, and becomes **visible** on each node when that node applies it. A node says, by what it answers and through its status view, whether it can vouch that its data is current.
+
+## 2. Clients and what they can do
+
+| Client | Operation | Interface | Section |
+|--------|-----------|-----------|---------|
+| Resolver or stub (any DNS client, for example `dig`) | Ask for a record set: A, AAAA, CNAME, MX, NS, TXT, SOA, and ANY | DNS over UDP and TCP, on every node | 3 |
+| Administrator | Create a zone, delete a zone, put a record set, delete a record set, apply a batch | HTTP and JSON, signed requests, on the leader | 4 |
+| Administrator | Read the outcome of an operation by its ID; read the list of zones and the content and version of one | HTTP and JSON, on any node | 4.4 |
+| Operator | Read the state of a node: role, regime, zone versions and zone states with their reasons; read its metrics | HTTP and JSON, on any node, in every state | 5 |
+
+## 3. DNS queries
+
+The node is an authoritative server only. It does not recurse (RA is never set; RD is ignored).
+
+- **Types.** A, AAAA, CNAME, MX, NS, TXT and SOA. A query of type ANY returns every record set of the name, and only the CNAME at a CNAME name. Other types are not stored.
+- **Transport.** UDP and TCP on the same port, with the answer on the same transport. Over UDP a response is limited to 512 bytes, or to the size the client announces with EDNS between 512 and 1232. If a whole record set does not fit, the answer has TC set and the client repeats over TCP.
+- **Minimal EDNS(0).** One OPT record is answered with one OPT of version 0; a second OPT is FORMERR; a version above 0 is BADVERS; unknown options and the DO bit are ignored.
+- **Names.** Compared without regard to case. The answer keeps the case the administrator wrote.
+- **Negative answers.** A name that does not exist is NXDOMAIN, and a name with no data of the type asked is NOERROR with no answers. Both carry the SOA of the zone in the authority section, with TTL equal to the lower of the SOA TTL and its MINIMUM.
+- **CNAME.** The CNAME and the records it leads to are returned when the target is in a hosted zone. A chain that loops or is too long is SERVFAIL.
+- **Additional section.** The addresses of the targets of NS and MX records, when the zone hosts them.
+- **Other input.** An opcode other than QUERY is NOTIMP. A class other than IN is REFUSED. A message that cannot be read is FORMERR when a response can still be built. Bytes from outside never stop the node.
+- **Overload.** When the node cannot take more, it answers REFUSED at once, without a question section, instead of letting a queue grow.
+
+### 3.1 What a node answers, by its state
+
+The answer depends on the **regime** of the node, which is part of the contract because a client sees it on the wire. The regimes and their transitions are in section 6.
+
+| Regime | Name exists with data (K1) | Name exists, no data of the type (K2) | Name does not exist (K3) | Name outside every hosted zone (K4) |
+|--------|---------------------------|----------------------------------------|--------------------------|--------------------------------------|
+| Starting | SERVFAIL, AA 0, extended error 14 | same | same | same |
+| Fresh | NOERROR, AA 1, the records | NOERROR, AA 1, SOA in authority | NXDOMAIN, AA 1, SOA in authority | REFUSED, AA 0, extended error 20 |
+| Stale | as Fresh | as Fresh | as Fresh | as Fresh |
+| Expired, or the zone is divergent | SERVFAIL, AA 0, extended error 24 | same | same | REFUSED (as the node's regime) |
+
+Extended errors (RFC 8914) are added only when the query carried an OPT record. A zone that a node has not applied yet looks like K4 on that node: REFUSED, for a bounded time.
+
+## 4. Administration
+
+### 4.1 Operations
+
+Every operation carries an **operation ID** chosen by the client (1 to 64 characters from `A-Z a-z 0-9 - _`; a UUID is the recommendation) and may carry `if_version`, a condition on the version of its zone.
+
+| Operation | Effect |
+|-----------|--------|
+| `create_zone` | A zone with its SOA and at least one apex NS record |
+| `delete_zone` | The zone and all its records |
+| `put_rrset` | Replaces the whole record set of a name and type; creates it if missing |
+| `delete_rrset` | Removes a record set |
+| `batch` | Up to 100 `put_rrset` and `delete_rrset` on one zone: all of them or none |
+
+An operation that would break a validity rule is **Rejected**, and the same on every node. The rules: a CNAME shares its name with no other data; the apex has no CNAME; the apex keeps its SOA and at least one NS; NS records only at the apex; no wildcard owner names; rdata must parse for its type; the zone must exist (or not, for `create_zone`); `if_version` must match; limits hold (64 zones, 10 000 records in a zone, 64 values and 16 384 octets of rdata in a set).
+
+The SOA serial is **derived** from the zone version, which is the log index of the last change. A serial sent by the administrator is ignored. It is the same on every node.
+
+### 4.2 Outcomes
+
+Each request gets exactly one of these.
+
+| Outcome | Meaning | HTTP | What the client may conclude |
+|---------|---------|------|------------------------------|
+| **Accepted** | Committed on a majority, applied, and the zone changed (`applied`) or already had that content (`no_change`). Returned with the zone version | 200 | The change will not be lost if a minority of the nodes fails |
+| **Rejected** | Committed, and a validity rule failed. Returned with the rule and, for a batch, the item | 409 | Nothing changed. Resending the same operation gives the same answer |
+| **Refused** | Not appended: malformed (400), too large (413), not authenticated or time outside the window (401), not authorized (403), operation ID reused for another content (409), not the leader (421, with the leader's identity when known), no leader or the node is not ready (503), too many requests (429) | see left | Guaranteed **not applied**. The client may retry, on another node if the leader is elsewhere |
+| **Unknown** | The client got no answer before its timeout (504 from the node, or a timeout or a broken connection on the client side) | none | The operation **may or may not** have been applied. The client reads `GET /v1/ops/{id}` or sends the same operation again with the same ID |
+
+### 4.3 Retries and duplicates
+
+- The same ID with the same content is applied **once**. Any later request returns the recorded outcome, marked as a duplicate, and the zone version does not change.
+- The same ID with different content is Refused (`id_reused`).
+- The group remembers the last 100 000 operations by log order, with no clock involved (about 770 s at the most it can write). A retry of an operation older than that is applied again.
+- Two operations at the same time are ordered by the log. The second may be Rejected by the first one's effect, or by `if_version`.
+
+### 4.4 Reads
+
+`GET /v1/ops/{id}` returns accepted, rejected or not found for an ID, with version and index. `GET /v1/zones` and `GET /v1/zones/{zone}` return the zones, and the content and version of one. Any node answers, from its own state, so an answer may be behind the leader's. The leader's answer is the reference. A node that has stopped (section 7.1) answers these reads with 503 `not_ready` and the reason, because it no longer holds the zones or the table of operations, and a 404 would say that an operation was never accepted.
+
+### 4.5 Who may do what
+
+Every administrative request is signed with a key that belongs to an identity (HMAC-SHA256 over the method, the path and query, the time, the key ID and the hash of the body), within a time window of 300 s, and its answer is signed in return. An identity has grants on zones, each with `read`, `write` or `zone_admin`, independent of each other. The leader checks the grant before it appends, and writes the identity into the entry. A replayed request is bounded by the time window and made harmless by the operation ID (DS-03 section 8.4). Every request leaves an audit record, chained by hash. A request that is refused before it is read (a head that is malformed, too long or late, a connection turned away) has one too, but at most 20 are written each second and the next record says how many were left out. After 20 failed authentications in a minute from one remote address, that address is refused with 429 for the next minute.
+
+## 5. Status and metrics
+
+`GET /v1/status` and `GET /v1/metrics`, on every node and in every regime, so that an operator can find out why a node answers SERVFAIL. Status reports the role, the regime, the applied index, the version of every zone and, per zone, one of four **zone states** with the reason and since when: **Current**, **Stale**, **Unreachable**, **Divergent**. Metrics report propagation, replication lag, queries by RCODE and the share answered with authority, operations by outcome, recovery time and queue use. Logs are structured and carry the operation ID, so one change can be followed across nodes.
+
+## 6. Guarantees
+
+Each guarantee is stated so that a test can fail it. The last column gives the invariant or scenario that checks it (test plan sections 5 to 7).
+
+| # | Guarantee | Checked by |
+|---|-----------|------------|
+| C1 | **Accepted is durable.** A change reported Accepted is not lost when any minority of the nodes fails or restarts | INV-1; SC-02, SC-07 |
+| C2 | **One order.** Every node applies the same operations in the same order, and after a partition heals the zone hashes are equal | INV-3; SC-05 |
+| C3 | **Atomic versions.** No answer shows part of a change. A batch is seen whole or not at all | INV-4 |
+| C4 | **One effect per ID.** Whatever the retries and the leader changes, an operation ID has one effect | INV-2; SC-03, SC-03b |
+| C5 | **Defined concurrency.** Two administrators at once get a defined order, and the second may be Rejected with a reason | SC-04 |
+| C6 | **Visible within a bound.** With no failures, an accepted change is visible on every Fresh node within about 2 × H plus a network round trip. It may never be visible on a node that is down | EXP-1 |
+| C7 | **Honest answers.** Every response matches the table of section 3.1 for the regime the node reports at that moment | INV-5 |
+| C8 | **Bounded staleness.** A Fresh node answers with a serial at least as new as the newest committed more than 500 ms earlier. A Stale node answers with one at least as new as the newest committed more than W + 500 ms earlier. Beyond W a node does not answer from its data | INV-6; EXP-5; SC-05 |
+| C9 | **One leader per term.** At most one leader in a term, and it holds every entry committed before | INV-7 |
+| C10 | **Recovery before authority.** A node that restarts or returns does not answer as Fresh until it holds a valid lease and has applied everything up to the commit index a leader announced. After a restart its serial may go back by no more than the lag of its commit hint (about τ), and never further | INV-8; SC-01, SC-08; EXP-3 |
+| C11 | **Detected damage.** A damaged log, snapshot or hard state is detected on start. The node repairs a torn tail, and otherwise does not start rather than answer from untrusted files. It also does not start when its log ends before the commit hint, or when a snapshot it had cannot be rebuilt: acknowledged entries are missing | SC-09; `tests/test_store.py` |
+| C12 | **Overload is explicit.** When a queue is full the node answers REFUSED or 429 at once. Nothing grows without bound | EXP-7; requirement R3.12 |
+| C13 | **Writes need a majority.** Without a majority no operation is Accepted: it is Refused or Unknown. Queries continue by C7 and C8 | SC-05 |
+
+### 6.1 The parameters the guarantees rest on
+
+All durations are on each node's own monotonic clock and are never compared between nodes. They are group parameters, equal on every node.
+
+| Symbol | Meaning | Value |
+|--------|---------|-------|
+| H | Heartbeat interval of the leader | 100 ms |
+| E | Election timeout, drawn at random | 1000 to 2000 ms |
+| L | Freshness lease | 300 ms |
+| S | Time without a majority after which a leader steps down | 300 ms |
+| μ | Margin for message delay and clock drift | 200 ms |
+| W | Stale window | 30 s in tests; larger in a deployment |
+| τ | Longest interval between records of the last time the node was current | 1 s |
+
+They must satisfy S + L + μ < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3).
+
+### 6.2 The regimes
+
+| Regime | Condition | Answers |
+|--------|-----------|---------|
+| Starting | The process is loading and checking its disk | SERVFAIL |
+| Fresh | A valid lease from a ready leader, and everything up to the announced commit applied | From its data, AA 1 |
+| Stale | Not Fresh, and last current less than W ago | From its last applied version, AA 1 |
+| Expired | Last current more than W ago, or the zone is divergent | SERVFAIL for hosted zones, REFUSED for the rest |
+
+## 7. What the contract does not promise
+
+These are deliberate limits, so that a client or a test does not assume them.
+
+- **Reads are not linearizable.** A node answers from its own copy. The bound is C8, not "always the latest".
+- **No writes without a majority.** If a majority of the group is down or cut off, administration stops until it returns. Queries continue within C8.
+- **A fixed group.** Nodes are not added or removed at run time. The group is the configuration.
+- **No recursion, no DNSSEC, no delegation or glue, no wildcards, no zone transfers (AXFR, IXFR, NOTIFY) and no DNS UPDATE.** Zone data changes only through the administrative interface.
+- **No protection against a node that lies.** Nodes may stop, restart, be slow, or lose, duplicate, delay and reorder messages, and the network may partition. A node that sends wrong messages on purpose, loss of the durable state of every node, a disk that reports a write it did not make, and clocks that run away beyond the bound are outside the model (ADR 0001 section 5.2).
+- **One log for all zones.** A change to one zone waits in line behind the others. A change that spans zones is not an operation.
+- **Names of the nodes, ports, and how they are started** are configuration, not part of the contract.
+
+### 7.1 Known limits
+
+Found by the audit of 2026-11-27, and not removed. Each says what is not promised.
+
+- **A freeze of the whole process.** A follower's lease runs from the time it reads a heartbeat. If the process is stopped (`SIGSTOP`, a frozen virtual machine) the heartbeats that piled up in the kernel are read after the resume and renew the lease on data that is old: the node can answer as Fresh with it for up to L. The model checks that arrival-time stamping handles a pause of the loop; a freeze of every thread is not covered. The design that closes it is to measure the lease from the follower's own send time, echoed by the leader.
+- **A divergent zone is not repaired on its own.** The node marks it and answers SERVFAIL for it (C7), and DS-02 T5 says it then asks for a snapshot. It does not yet: an operator restarts the node on a snapshot.
+- **A node that stops stays stopped.** On damage or on an internal error the node stops, says why (status, metrics, events) and refuses writes. Starting it again is for the operator or the supervisor.
+- **Hostile clients on the administrative interface.** One address cannot take the workers (32 connections waiting for a head, 5 s to send it), but many addresses together can fill the table (256). A slow body holds a worker for up to 10 s. Refusals before the handler are recorded at most 20 a second.
+- **Large snapshots on a follower.** A follower decodes the snapshot it installs in its loop: with a very full table of operation IDs that takes seconds, during which it neither answers nor votes.
+- **The inter-node channel of Phase 1 is Ray's** and is trusted (DS-03 8.7). The TCP transport (`delivery-2`) accepts frames before it authenticates them and has no idle limit on its connections.
+- **Python.** The encoding of a snapshot runs on a thread of the same process and shares the interpreter lock with the loop: it no longer stops the loop, but it slows it while it runs.
+
+## 8. Where the prototype goes beyond the contract
+
+In Phase 1 the nodes run as Ray actors. A few things in the code are not part of the contract, and a client must not depend on them.
+
+| In the prototype | Why it is not the contract |
+|------------------|----------------------------|
+| `RayCluster.admin()` sends an operation to a node through Ray, unsigned | A test shortcut. The contract path is the signed HTTP endpoint (section 4.5) |
+| `RayCluster.fault()`, `stats()`, `status()` and `kill()` | Tools for tests and experiments. The contract equivalent of status is section 5 |
+| Actor names such as `p18-n0` and the Ray namespace | How the prototype finds its nodes. Discovery is not specified by the contract |
+| The inter-node frames and their transport | An internal protocol, version `1`, specified in [architecture](architecture.md) section 4 and free to change |
+
+## 9. Change control
+
+This document is **frozen** when the Phase 1 exit gate is answered. After that, a change to a promise in sections 3 to 7 needs a written reason, a change of this file in the same pull request, and an entry in the log below. Clarifications that add no promise do not need one. Phase 2 may change everything in section 8 and nothing above it.
+
+| Date | Change | Reason |
+|------|--------|--------|
+| 2026-11-27 | First version, gathered from RQ-01, DS-02, DS-03 and ADR 0001 | Phase 1 artifact 3 |
+| 2026-11-27 | Retention of operation IDs by log order and no clock (4.3); 16 384 octets of rdata per set (4.1); C11 stops on lost acknowledged entries; section 7.1 | Audit of 2026-11-27: the findings that changed what is promised |

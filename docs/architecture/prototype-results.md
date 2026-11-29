@@ -59,5 +59,5 @@ Statements tagged **[measured]** were observed in these experiments. Nothing her
 
 ## 3. Open items
 
-- Repeat the Ray experiment with a call in flight at the time of the kill, to see whether Ray retries it and how that interacts with idempotent operations (DS-03).
+- Repeat the Ray experiment with a call in flight at the time of the kill, to see whether Ray retries it and how that interacts with idempotent operations (DS-03). **Done 2026-11-27:** see the [initial experiment](initial-experiment.md).
 - Decide the bounded retry policy once the transport (decision D2) is chosen.
