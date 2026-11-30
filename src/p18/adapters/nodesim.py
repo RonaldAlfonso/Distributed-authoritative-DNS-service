@@ -382,6 +382,23 @@ class NodeSim:
         self._after_event(node_id)
         return req_id
 
+    def admin_many(self, node_id, requests, principal="admin"):
+        """Send several administrative requests as the loop of a node takes them when it finds them waiting together: one batch, one write of the
+        log. ``requests`` is a list of ``(op, op_id)``. Returns the request IDs, or None if the node is down or paused."""
+        if not self.is_up(node_id) or node_id in self.paused:
+            return None
+        from p18.core import ops
+
+        batch, ids = [], []
+        for op, op_id in requests:
+            self.next_req += 1
+            self.requests[self.next_req] = (op_id, principal, ops.digest(op))
+            batch.append(nodemod.AdminRequest(self.local(node_id), self.next_req, principal, op_id, op, int(self.t)))
+            ids.append(self.next_req)
+        self._do(node_id, self._handle(node_id, nodemod.AdminBatch(self.local(node_id), tuple(batch))))
+        self._after_event(node_id)
+        return ids
+
     def read(self, node_id, what="status", zone=None):
         """Read a node's status or zones now. Returns the data, or None if the node is down or paused. A node that refused to start on its
         files says so: ``{"stopped": reason}``."""

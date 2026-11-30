@@ -383,11 +383,16 @@ class NodeRuntime:
                     except queue.Empty:
                         break
                     self._handle_frame(frame)
+            waiting = []  # the administrative requests found together: one batch, so one write of the log and one frame to each peer
             for _ in range(32):
                 try:
                     request = self._admin_inbox.get_nowait()
                 except queue.Empty:
                     break
+                if isinstance(request, nodemod.AdminRequest):
+                    waiting.append(request)
+                    continue
+                self._take_admin(waiting)  # what came before keeps its place before this
                 now = self._clock()
                 if isinstance(request, _Call):
                     self._answer_call(request)
@@ -398,11 +403,22 @@ class NodeRuntime:
                     continue
                 self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(_with_time(request, now)))
+            self._take_admin(waiting)
             now = self._clock()
             if now >= next_tick:
                 self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(nodemod.Tick(now, self._wall())))
                 next_tick = max(next_tick + self._tick_ms, now)
+
+    def _take_admin(self, waiting: list) -> None:
+        """Give the core the administrative requests collected so far, as one batch (``nodemod.AdminBatch``)."""
+        if not waiting:
+            return
+        now = self._clock()
+        self._last_now = max(self._last_now, now)
+        batch = nodemod.AdminBatch(now, tuple(waiting))
+        waiting.clear()
+        self._do(self._core.handle(batch))
 
     def _handle_frame(self, item) -> None:
         """Hand a frame to the core with the time it arrived, but never earlier than the last event the core saw: its clock does not go back."""

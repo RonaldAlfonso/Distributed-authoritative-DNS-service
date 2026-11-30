@@ -357,12 +357,18 @@ class RaftNode:
 
     def propose(self, now, command) -> Tuple[Optional[int], List[Send]]:
         """Append a command if this node is the leader. Returns (index, messages)."""
-        if self.role != LEADER:
+        return self.propose_many(now, [command])
+
+    def propose_many(self, now, commands) -> Tuple[Optional[int], List[Send]]:
+        """Append several commands in one write of the log and send one message to each peer (group commit): the cost of the write to disk and of
+        the frames is paid once for all of them, not once for each. Returns (index of the first, messages); None if this node is not the leader."""
+        if self.role != LEADER or not commands:
             return None, []
-        index = self._append([Entry(self.term, command)])
+        first = self._last_index() + 1
+        self._append([Entry(self.term, command) for command in commands])
         out = [m for m in (self._append_message(p, now) for p in self.peers) if m is not None]
         self._advance_commit()
-        return index, out
+        return first, out
 
     def receive(self, now, src, msg) -> List[Send]:
         if isinstance(msg, AppendEntries):

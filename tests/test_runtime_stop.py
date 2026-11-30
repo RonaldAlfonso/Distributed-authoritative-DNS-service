@@ -106,7 +106,7 @@ class StoppedNodeTest(unittest.TestCase):
         real = self.runtime._core.handle
 
         def hang_then_die(event):
-            if isinstance(event, nodemod.AdminRequest):
+            if isinstance(event, (nodemod.AdminRequest, nodemod.AdminBatch)):
                 blocked.set()
                 time.sleep(0.2)
                 raise KeyError("while handling a request")
