@@ -208,6 +208,12 @@ def damage(files, how: str) -> str:
             data[len(data) // 2] ^= 0xFF
             files.replace(path, bytes(data))
         return "flipped a byte in each of %d snapshots" % len(snapshots)
+    if how == "wipe_all":
+        # The disk is replaced by an empty one and the node keeps its name (SC-15): it has forgotten every vote it gave and every entry it acknowledged.
+        paths = files.list("")
+        for path in paths:
+            files.remove(path)
+        return "removed all %d files" % len(paths)
     raise ValueError("unknown way to damage a disk: %r" % how)
 
 

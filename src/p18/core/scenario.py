@@ -50,7 +50,7 @@ FLOOD_KINDS = ("dns", "admin")
 FILE_POINTS = ("before_log_flush", "after_log_flush", "before_hardstate", "after_hardstate", "before_snapshot", "after_snapshot")
 SIM_POINTS = ("after_commit", "after_apply")  # not file writes: they exist only in the node simulator
 CRASH_POINTS = FILE_POINTS + SIM_POINTS
-DAMAGES = ("cut_last_record", "flip_byte", "delete_hardstate", "damage_snapshot", "damage_all_snapshots")
+DAMAGES = ("cut_last_record", "flip_byte", "delete_hardstate", "damage_snapshot", "damage_all_snapshots", "wipe_all")
 LEVELS = (2, 3)
 # The scenario library of the course (the page "Fault and Workload Scenario Library"): a scenario names the ones it exercises in ``fault_ids``.
 FAULT_IDS = {

@@ -211,6 +211,17 @@ class DamageDiskTest(unittest.TestCase):
         self.assertEqual((sim.start_errors, sim.violations), ([], []))
         self.assertTrue(sim.run_until(lambda: sim.regime_of(victim) == "fresh", 10000))
 
+    def test_a_wiped_disk_starts_a_node_that_joins_and_stops_joining_when_a_leader_has_brought_it_up_to_date(self):
+        sim, victim = self.stopped()
+        sim.damage_disk(victim, "wipe_all")
+        self.assertEqual(sim.files[victim].inner.list(""), [])
+        sim.restart(victim)
+        self.assertTrue(sim.is_up(victim))
+        self.assertTrue(sim.read(victim)["joining"])
+        self.assertTrue(sim.run_until(lambda: sim.regime_of(victim) == "fresh", 10000))
+        self.assertTrue(sim.run_until(lambda: not sim.read(victim)["joining"], 100), "the next tick after it is fresh")
+        self.assertEqual((sim.start_errors, sim.violations), ([], []))
+
     def test_the_other_damages_make_the_node_refuse_with_a_reason_and_say_so(self):
         for how, code in (("flip_byte", "damaged_log"), ("delete_hardstate", "damaged_hardstate")):
             with self.subTest(how):

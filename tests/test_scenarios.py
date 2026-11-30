@@ -250,6 +250,19 @@ class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
             report = run_scenario(load("sc-08a-return-after-long-absence-by-log.json"))
         self.assertIn("regime", self.failed_checks(report))  # nothing says how long it has been away: DS-03 6.5 step 6 makes it Expired, and here it is Starting
 
+    def test_a_node_that_votes_after_it_lost_its_disk_loses_what_the_group_acknowledged(self):
+        """SC-15: the entry is on the leader and a follower, the third node is cut off, the leader is down and the follower gets an empty disk. If that
+        follower votes, it and the third node elect a leader that lacks the entry."""
+        from unittest import mock
+
+        from p18.adapters import nodesim
+
+        self.assertTrue(run_scenario(load("sc-15-node-with-empty-disk.json")).passed)
+        real = nodesim.recover
+        with mock.patch.object(nodesim, "recover", lambda files, meta, joining=False, **kw: real(files, meta, joining=False, **kw)):  # every start is a founder's
+            report = run_scenario(load("sc-15-node-with-empty-disk.json"))
+        self.assertIn("invariants", self.failed_checks(report))
+
     def test_a_node_that_is_never_sent_the_snapshot_never_catches_up(self):
         from unittest import mock
 
