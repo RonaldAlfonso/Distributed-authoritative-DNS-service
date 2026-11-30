@@ -11,7 +11,7 @@ dependencies = []
 
 [project.optional-dependencies]
 # Ray is only used by the adapters of the first delivery (see docs/adr/0002).
-ray = ["ray"]
+ray = ["ray==2.60.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

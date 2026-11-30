@@ -9,9 +9,9 @@ P18 (Distributed Systems 2026): distributed authoritative DNS service.
 ## Run the Ray prototype (Phase 1)
 
 The first version of the service runs on Ray: each node is a Ray actor in its own process, with its own files, and Ray carries our frames between
-the actors. Ray is its one dependency (it was tested with 2.60 on Python 3.10).
+the actors. Ray is its one dependency (it was tested with 2.60.0 on Python 3.10 and 3.12).
 
-    pip install ray
+    pip install ray==2.60.0
     export PYTHONPATH=src
     python3 -m p18.adapters.ray_demo --nodes 3
 
