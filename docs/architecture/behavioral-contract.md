@@ -96,7 +96,7 @@ Every administrative request is signed with a key that belongs to an identity (H
 
 ## 5. Status and metrics
 
-`GET /v1/status` and `GET /v1/metrics`, on every node and in every regime, so that an operator can find out why a node answers SERVFAIL. Status reports the role, the regime, the applied index, the version of every zone and, per zone, one of four **zone states** with the reason and since when: **Current**, **Stale**, **Unreachable**, **Divergent**. Metrics report propagation, replication lag, queries by RCODE and the share answered with authority, operations by outcome, recovery time and queue use. Logs are structured and carry the operation ID, so one change can be followed across nodes.
+`GET /v1/status` and `GET /v1/metrics`, on every node and in every regime, so that an operator can find out why a node answers SERVFAIL. Status reports the role, the regime, the applied index, the version of every zone and, per zone, one of four **zone states** with the reason and since when: **Current**, **Stale**, **Unreachable**, **Divergent**. Metrics report the role, the term and the indexes, the lag of each follower (on the leader), the state of each zone, queries by RCODE and the share answered with authority, operations by outcome, recovery time and queue use. The propagation delay, from Accepted to visible on each node, is not a metric of one node, which cannot see the others: it is computed from the event files of the nodes (`python -m p18.adapters.observability`), where every record carries the operation ID. Logs are structured and carry the operation ID, so one change can be followed across nodes.
 
 ## 6. Guarantees
 
