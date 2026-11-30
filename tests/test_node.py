@@ -723,6 +723,23 @@ class SnapshotOffTheLoopTest(unittest.TestCase):
         self.assertEqual(core.counters[("snapshot_taken", ())], 1)
         self.assertGreater(core.raft.base, 0, "the log behind the snapshot was dropped")
 
+    def test_the_leader_serves_the_snapshot_it_just_wrote_without_reading_and_decoding_the_file(self):
+        from p18.core.store import Snapshot, encode_snapshot
+
+        core, store = self.single(snapshot_every=3, log_keep=1)
+        requests = []
+        for i, op in enumerate([create()] + [put("w%d.example.com." % i, TYPE_A, 60, a("10.0.0.%d" % (i + 1))) for i in range(3)]):
+            requests += [x for x in self.submit(core, op, "op%d" % i) if isinstance(x, nodemod.PrepareSnapshot)]
+        request = requests[0]
+        data, _ = encode_snapshot(Snapshot(request.index, request.term, request.capture.body()))
+        core.handle(nodemod.SnapshotPrepared(self.now + 1, request.index, request.term, data))
+
+        def fail(index):
+            raise AssertionError("the file was read")
+
+        store.snapshot_file = fail
+        self.assertEqual(core.raft.snapshots.latest(), (request.index, request.term, data))
+
     def test_the_capture_is_not_changed_by_what_the_node_applies_next(self):
         core, _ = self.single(snapshot_every=2, log_keep=1)
         requests = []

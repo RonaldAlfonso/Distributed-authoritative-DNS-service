@@ -224,6 +224,36 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((node.base, leader.snap_out["F"]["offset"] <= 8), (0, True))  # it keeps trying from the start, not forever in one exchange
         self.assertTrue(any(isinstance(m, raft.SnapshotReply) and not m.ok for m in sent))
 
+    def test_a_refusal_is_not_answered_with_the_same_snapshot_at_once_and_the_wait_doubles(self):
+        """A follower that cannot install a snapshot refuses it again every time it is sent: sent at once, each refusal brought the next copy at the speed of
+        the network, for ever."""
+        leader, node, _, _ = self.pair(accept=False)
+        first = leader._append_message("F", 0.0)[1]
+        refusal = raft.SnapshotReply(1, 10, 0, False)
+        self.assertEqual(leader.receive(1.0, "F", refusal), [], "nothing goes back at once")
+        self.assertEqual(leader.tick(50.0), [], "nor at the heartbeat")
+        wait = raft.SNAPSHOT_REFUSED_HEARTBEATS * CFG.heartbeat_ms
+        self.assertEqual(leader._append_message("F", 1.0 + wait - 1), None)
+        again = leader._append_message("F", 1.0 + wait)
+        self.assertIsNotNone(again, "after the wait it is sent again, from the start")
+        self.assertEqual((again[1].index, again[1].offset), (first.index, 0))
+        later = 1.0 + wait
+        self.assertEqual(leader.receive(later, "F", refusal), [])
+        self.assertIsNone(leader._append_message("F", later + 2 * wait - 1))
+        self.assertIsNotNone(leader._append_message("F", later + 2 * wait))
+        for k in range(10):  # the wait stops growing
+            leader.receive(later, "F", refusal)
+        self.assertEqual(leader.snap_out["F"]["retry_at"] - later, 32 * wait)
+
+    def test_a_snapshot_that_goes_well_after_a_refusal_starts_the_count_again(self):
+        leader, node, _, _ = self.pair()
+        leader._append_message("F", 0.0)
+        leader.receive(1.0, "F", raft.SnapshotReply(1, 10, 0, False))
+        self.assertEqual(leader.snap_out["F"]["refused"], 1)
+        leader._append_message("F", 1000.0)
+        leader.receive(1001.0, "F", raft.SnapshotReply(1, 10, 8, True))
+        self.assertEqual(leader.snap_out["F"]["refused"], 0)
+
     def test_a_node_that_holds_the_last_entry_in_the_same_term_needs_no_install(self):
         leader, node, _, applied = self.pair(follower_log=[entry(1)] * 12)
         sent = exchange(leader, node, ("L", "F", leader._append_message("F", 0.0)[1]))

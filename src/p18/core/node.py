@@ -671,7 +671,9 @@ class NodeCore:
             return
         r = self.raft
         self.storage.save_snapshot_bytes(event.index, event.data)
-        self._last_snapshot, self._latest_snapshot = event.index, None
+        # The bytes just written are the newest snapshot, and this node holds them: to send them to a follower it need not read the file and decode
+        # the whole body again, which for a large state held the loop for a second or more (``_Snapshots.latest``).
+        self._last_snapshot, self._latest_snapshot = event.index, (event.index, event.term, event.data)
         keep = max(0, event.index - self.cfg.log_keep)
         r.compact(keep)
         if hasattr(self.storage, "compact"):

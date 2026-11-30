@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Tuple
 FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
 FRESH, STALE, EXPIRED = "fresh", "stale", "expired"
 SNAPSHOT_RETRY_HEARTBEATS = 1  # heartbeats to wait for the reply to a snapshot chunk before sending it again: about a round trip, so a chunk in flight is not sent twice
+SNAPSHOT_REFUSED_HEARTBEATS = 10  # heartbeats to wait before sending a snapshot again to a follower that refused it; doubles with each refusal, up to 32 times this
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,7 @@ class RaftNode:
         assert restored.base == 0 or restored.log or restored.base_term is not None, "a log with nothing in it needs the term of its base"
         self.log: List[Entry] = list(restored.log)
         self.snap_out: Dict[str, dict] = {}  # leader side: the snapshot being sent to each peer and how far it got
+        self._snapshot_sha: Optional[tuple] = None  # (index, SHA-256 in hexadecimal) of the snapshot being sent
         self.snap_in: Optional[dict] = None  # follower side: the snapshot being received
         self.quorum = (len(self.peers) + 1) // 2 + 1
 
@@ -515,8 +517,12 @@ class RaftNode:
         index, term, data = latest
         sending = self.snap_out.get(peer)
         if sending is None or sending["index"] != index:
-            sending = self.snap_out[peer] = {"index": index, "term": term, "data": data, "offset": 0, "sha": hashlib.sha256(data).hexdigest(),
-                                             "sent_offset": None, "sent_at": 0.0}
+            if self._snapshot_sha is None or self._snapshot_sha[0] != index:
+                self._snapshot_sha = (index, hashlib.sha256(data).hexdigest())  # once for all the followers, not once for each
+            sending = self.snap_out[peer] = {"index": index, "term": term, "data": data, "offset": 0, "sha": self._snapshot_sha[1],
+                                             "sent_offset": None, "sent_at": 0.0, "refused": 0, "retry_at": 0.0}
+        if now < sending["retry_at"]:
+            return None  # it refused the last one: not again at once (see ``_on_snapshot_reply``)
         offset = sending["offset"]
         if sending["sent_offset"] == offset and now - sending["sent_at"] < SNAPSHOT_RETRY_HEARTBEATS * self.cfg.heartbeat_ms:
             # The chunk is on its way and its reply has not come. Every heartbeat used to send it again, and every copy started a chain of replies and
@@ -535,9 +541,15 @@ class RaftNode:
             return []
         sending["sent_offset"] = None  # an answer came: the next chunk may go at once
         if not m.ok:
-            sending["offset"] = 0  # the follower refused what it got: start again
-        else:
-            sending["offset"] = min(m.next_offset, len(sending["data"]))
+            # The follower refused what it got (it did not verify, or it could not install it). The same snapshot sent at once would be refused at once,
+            # and each refusal would bring the next copy at the speed of the network, for ever: it starts again after a wait that doubles with each refusal.
+            sending["offset"] = 0
+            sending["refused"] += 1
+            wait = SNAPSHOT_REFUSED_HEARTBEATS * self.cfg.heartbeat_ms * 2 ** min(sending["refused"] - 1, 5)
+            sending["retry_at"] = now + wait
+            return []
+        sending["refused"] = 0
+        sending["offset"] = min(m.next_offset, len(sending["data"]))
         if m.ok and sending["offset"] >= len(sending["data"]):  # all of it arrived and was installed
             self.match_index[src] = max(self.match_index[src], m.index)
             self.next_index[src] = max(self.next_index[src], m.index + 1)
