@@ -1,10 +1,12 @@
 """What the HTTP server does against clients that do not behave (audit findings D3, D4 and D5): connections that say nothing, an accept that fails,
 and requests refused before the handler that nobody recorded."""
 import errno
+import selectors
 import socket
 import threading
 import time
 import unittest
+from unittest import mock
 
 from p18.adapters import httpserve
 from p18.adapters.admin_http import AdminHttp
@@ -123,6 +125,126 @@ class AcceptFailureTest(unittest.TestCase):
         server.start()
         server.stop()
         self.assertFalse(server._acceptor.is_alive())
+
+
+class IoThreadCatchAllTest(unittest.TestCase):
+    """Whatever one turn of the io thread raises is counted, reported and gone past. An exception that ended the thread left the port bound and dead."""
+
+    def make(self, handler=ok_handler, **options):
+        self.errors = []
+        server = httpserve.HttpServer("127.0.0.1", 0, handler, on_error=lambda where, failure: self.errors.append((where, type(failure).__name__)), **options)
+        server.start()
+        self.addCleanup(server.stop)
+        return server
+
+    def wait_for(self, condition, seconds=3.0):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not condition():
+            time.sleep(0.01)
+        return condition()
+
+    def test_an_overload_callback_that_raises_does_not_stop_the_server(self):
+        calls = []
+
+        def overload():
+            calls.append(1)
+            raise RuntimeError("a bug in the callback")
+
+        server = self.make(overload=overload, max_per_address=1)
+        idle = socket.create_connection(server.address, timeout=3.0)
+        self.addCleanup(idle.close)
+        self.assertTrue(self.wait_for(lambda: server.stats()["pending"] == 1))
+        turned_away = socket.create_connection(server.address, timeout=3.0)  # over the share of the address: the callback is called, and raises
+        self.addCleanup(turned_away.close)
+        self.assertTrue(self.wait_for(lambda: server.stats()["io_errors"] == 1))
+        turned_away.settimeout(2.0)
+        self.assertEqual(turned_away.recv(1), b"")  # its socket was closed, not left open for ever
+        self.assertTrue(server._acceptor.is_alive())
+        idle.close()
+        self.assertTrue(self.wait_for(lambda: server.stats()["pending"] == 0))
+        self.assertTrue(served(server), "the server stopped serving after the callback raised")
+        self.assertEqual(self.errors, [("http.io", "RuntimeError")])
+
+    def test_a_register_that_fails_closes_the_connection_and_the_next_one_is_served(self):
+        real = selectors.DefaultSelector
+        failing = [True]
+
+        class Flaky(real):
+            def register(self, fileobj, events, data=None):
+                if data is True and failing[0]:
+                    failing[0] = False
+                    raise OSError(errno.ENOMEM, "injected")
+                return super().register(fileobj, events, data)
+
+        with mock.patch.object(httpserve.selectors, "DefaultSelector", Flaky):
+            server = self.make()
+            lost = socket.create_connection(server.address, timeout=3.0)
+            self.addCleanup(lost.close)
+            lost.settimeout(2.0)
+            self.assertEqual(lost.recv(1), b"")
+            self.assertTrue(self.wait_for(lambda: server.stats()["io_errors"] == 1))  # counted just after the socket is closed
+            self.assertTrue(served(server))
+        self.assertEqual(self.errors, [("http.io", "OSError")])
+
+    def test_a_read_that_raises_closes_that_connection_only(self):
+        server = self.make()
+        real, failing = server._read_ready, [True]
+
+        def read_ready(selector, sock, pending, per_host):
+            if failing[0]:
+                failing[0] = False
+                raise RuntimeError("a bug")
+            return real(selector, sock, pending, per_host)
+
+        server._read_ready = read_ready
+        victim = socket.create_connection(server.address, timeout=3.0)
+        self.addCleanup(victim.close)
+        other = socket.create_connection(server.address, timeout=3.0)
+        self.addCleanup(other.close)
+        victim.sendall(b"GET /x HTTP/1.0\r\n\r\n")
+        victim.settimeout(2.0)
+        try:
+            self.assertEqual(victim.recv(1), b"")
+        except ConnectionResetError:  # closed with its request unread: the system resets it, which is as closed as it gets
+            pass
+        other.sendall(b"GET /x HTTP/1.0\r\n\r\n")
+        other.settimeout(2.0)
+        self.assertIn(b"200 OK", other.recv(4096))
+        self.assertTrue(self.wait_for(lambda: server.stats()["io_errors"] == 1))
+        self.assertEqual(server.stats()["pending"], 0)
+
+    def test_a_handler_that_raises_is_reported_with_the_failure(self):
+        def handler(request):
+            raise ValueError("a bug in the handler")
+
+        server = self.make(handler)
+        self.assertIn(b"500", get(server.address))
+        self.assertEqual(server.stats()["failed_handlers"], 1)
+        self.assertEqual(self.errors, [("http.handler", "ValueError")])
+
+    def test_a_refusal_hook_that_raises_is_reported_and_a_reporting_hook_that_raises_changes_nothing(self):
+        def refusal(address, status, reason):
+            raise RuntimeError("accounting broke")
+
+        server = self.make(refusal=refusal)
+        server.on_error = lambda where, failure: 1 / 0
+        self.assertIn(b"505", get_raw(server.address, b"GET / HTTP/2.0\r\n\r\n"))
+        self.assertTrue(served(server))
+        self.assertEqual(server.stats()["failed_handlers"], 1)
+
+
+def get_raw(address, raw, timeout=3.0):
+    with socket.create_connection(address, timeout=timeout) as sock:
+        sock.sendall(raw)
+        data = b""
+        while True:
+            try:
+                chunk = sock.recv(4096)
+            except OSError:
+                return data
+            if not chunk:
+                return data
+            data += chunk
 
 
 class RefusalsAreAccountedForTest(unittest.TestCase):

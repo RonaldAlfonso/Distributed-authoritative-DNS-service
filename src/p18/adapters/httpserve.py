@@ -33,6 +33,10 @@ The handler is given a ``Request``:
     audit_info                 a dict for the handler's own use
 
 and returns a ``Response(status, headers, body)``.
+
+**Nothing ends a thread, and nothing is lost.** The io thread and the workers catch every exception, count it (``failed_handlers`` for a handler or a
+worker, ``io_errors`` for the io thread) and pass it to ``on_error(where, failure)`` when the owner gave one (``errorhook.report``), so the counter
+says how many and the hook says what.
 """
 from __future__ import annotations
 
@@ -47,6 +51,8 @@ from dataclasses import dataclass, field
 
 from p18.core import httpwire
 
+from .errorhook import report
+
 WORKERS = 8
 QUEUE_SIZE = 32
 TIMEOUT_S = 10.0
@@ -54,6 +60,7 @@ HEAD_TIMEOUT_S = 5.0  # a client that means to send a request sends its head at 
 MAX_PENDING = 256  # connections that have not finished their head, all addresses together
 MAX_PER_ADDRESS = 32  # and of one address
 ACCEPT_BACKOFF_S = (0.05, 1.0)  # first and longest wait after an accept that failed
+IO_ERROR_WAIT_S = 0.05  # how long the io thread waits after an exception it did not expect, so that one that repeats does not spin
 LINGER_S = 0.25  # how long a connection that was answered without reading all of it may go on sending before it is closed
 LINGER_BYTES = 1 << 20
 
@@ -112,15 +119,18 @@ def _json(status: int, text: str) -> bytes:
 
 class HttpServer:
     def __init__(self, host: str, port: int, handler, workers: int = WORKERS, queue_size: int = QUEUE_SIZE, timeout: float = TIMEOUT_S, overload=None,
-                 max_per_address: int = MAX_PER_ADDRESS, max_pending: int = MAX_PENDING, head_timeout: float | None = None, refusal=None) -> None:
+                 max_per_address: int = MAX_PER_ADDRESS, max_pending: int = MAX_PENDING, head_timeout: float | None = None, refusal=None, on_error=None) -> None:
         """``overload()`` returns the ``Response`` for a connection that finds the queue full or its address over its share (default: 429, ``too many
         requests``). ``refusal(address, status, reason)`` is told of every request the server itself refuses, before the handler sees it: a head that is
-        malformed, too long or late, and a connection turned away. The handler never sees these, so this is how the owner can account for them."""
+        malformed, too long or late, and a connection turned away. The handler never sees these, so this is how the owner can account for them.
+        ``on_error(where, failure)`` is called, if given, for every exception a catch-all of the server caught: ``http.handler``, ``http.worker``,
+        ``http.refusal`` and ``http.io``. It is called on the thread that caught it and must not block; one that raises is ignored."""
         if workers < 1 or queue_size < 1 or max_per_address < 1 or max_pending < 1:
             raise ValueError("workers, queue_size, max_per_address and max_pending are at least 1")
         self._handler, self._timeout = handler, timeout
         self._head_timeout = min(timeout, HEAD_TIMEOUT_S) if head_timeout is None else head_timeout
         self._max_per_address, self._max_pending, self._refusal = max_per_address, max_pending, refusal
+        self.on_error = on_error  # an attribute, so that the owner may set it after the server is made
         self._overload = overload or (lambda: Response(429, [("Content-Type", "application/json")], b'{"error": "too many requests"}\n'))
         self._listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -130,7 +140,7 @@ class HttpServer:
         self._queue: queue.Queue = queue.Queue(maxsize=queue_size)
         self._stopping = threading.Event()
         self._lock = threading.Lock()
-        self._counts = {"served": 0, "overloaded": 0, "refused": 0, "timeouts": 0, "failed_handlers": 0, "in_flight": 0, "refused_per_address": 0, "accept_errors": 0, "pending": 0}
+        self._counts = {"served": 0, "overloaded": 0, "refused": 0, "timeouts": 0, "failed_handlers": 0, "in_flight": 0, "refused_per_address": 0, "accept_errors": 0, "pending": 0, "io_errors": 0}
         self._acceptor = threading.Thread(target=self._serve_io, name="p18-http-io", daemon=True)
         self._workers = [threading.Thread(target=self._work, name="p18-http-%d" % i, daemon=True) for i in range(workers)]
 
@@ -170,7 +180,8 @@ class HttpServer:
 
     def stats(self) -> dict:
         """Counters since start: ``served`` and ``refused`` (a request that could not be read or was not valid HTTP), ``overloaded`` (the queue was
-        full), ``timeouts``, ``failed_handlers``; and now: ``in_flight`` (workers busy) and ``queued``."""
+        full), ``timeouts``, ``failed_handlers``, ``accept_errors`` and ``io_errors`` (exceptions the io thread caught and went on after); and now: ``in_flight``
+        (workers busy) and ``queued``."""
         with self._lock:
             out = dict(self._counts)
         out["queued"] = self._queue.qsize()
@@ -208,27 +219,36 @@ class HttpServer:
         except OSError:
             pass
 
+    def _report(self, where: str, failure: BaseException) -> None:
+        report(self.on_error, where, failure)
+
     def _told_of(self, address, status: int, reason: str) -> None:
         if self._refusal is not None:
             try:
                 self._refusal(address, status, reason)
-            except Exception:  # accounting must never stop the server
+            except Exception as failure:  # accounting must never stop the server
                 self._count("failed_handlers")
+                self._report("http.refusal", failure)
 
     def _turn_away(self, sock, address, counter: str, reason: str) -> None:
         """Answer 429 at once and close, without waiting for the peer: this runs on the io thread."""
         self._count(counter)
-        self._told_of(address, 429, reason)
-        response = self._overload()
         try:
-            sock.settimeout(0.2)
-            sock.sendall(httpwire.encode_response(response.status, response.headers, response.body))
-        except OSError:
-            pass
-        self._close(sock)
+            self._told_of(address, 429, reason)
+            response = self._overload()
+            try:
+                sock.settimeout(0.2)
+                sock.sendall(httpwire.encode_response(response.status, response.headers, response.body))
+            except OSError:
+                pass
+        finally:
+            self._close(sock)  # also when the callback of the owner raised: the connection is not left open for ever
 
     def _serve_io(self) -> None:
-        """Accept connections and read their heads, all on this thread, until the server stops (see the module docstring)."""
+        """Accept connections and read their heads, all on this thread, until the server stops (see the module docstring).
+
+        Whatever one turn of the loop raises (a ``register`` that fails, the overload callback of the owner, a bug) is counted, reported and gone
+        past: an exception that ended this thread would leave the port bound and nobody serving it."""
         selector = selectors.DefaultSelector()
         selector.register(self._listener, selectors.EVENT_READ, None)
         pending: dict = {}  # socket -> [address, accepted at, bytes of the head so far]
@@ -236,27 +256,47 @@ class HttpServer:
         failures = 0
         try:
             while not self._stopping.is_set():
+                failed = False
                 try:
                     events = selector.select(0.1)
                 except OSError:
                     events = []
                 for key, _ in events:
-                    if key.data is None:
-                        failures = self._accept_ready(selector, pending, per_host, failures)
-                    else:
-                        self._read_ready(selector, key.fileobj, pending, per_host)
+                    try:
+                        if key.data is None:
+                            failures = self._accept_ready(selector, pending, per_host, failures)
+                        else:
+                            self._read_ready(selector, key.fileobj, pending, per_host)
+                    except Exception as failure:  # noqa: BLE001 see above
+                        failed = True
+                        self._io_failed(failure, selector, key.fileobj if key.data is not None else None, pending, per_host)
                 now = time.monotonic()
                 for sock, entry in list(pending.items()):
                     if now - entry[1] > self._head_timeout:  # the head did not come in time: one answer, and the place is free
-                        self._count("timeouts")
-                        self._leave(selector, sock, pending, per_host)
-                        self._hand_over(sock, entry[0], entry[1], None, None, httpwire.Problem(408, "the head did not arrive in time"))
+                        try:
+                            self._count("timeouts")
+                            self._leave(selector, sock, pending, per_host)
+                            self._hand_over(sock, entry[0], entry[1], None, None, httpwire.Problem(408, "the head did not arrive in time"))
+                        except Exception as failure:  # noqa: BLE001
+                            failed = True
+                            self._io_failed(failure, selector, sock, pending, per_host)
                 with self._lock:
                     self._counts["pending"] = len(pending)
+                if failed:
+                    self._stopping.wait(IO_ERROR_WAIT_S)
         finally:
             for sock in list(pending):
                 self._close(sock)
             selector.close()
+
+    def _io_failed(self, failure: BaseException, selector, sock, pending: dict, per_host: dict) -> None:
+        """Account for an exception of the io thread, and close the connection it was handling if it is known: a connection that raised once would
+        raise again on the next turn, and it is not served by anyone else."""
+        self._count("io_errors")
+        self._report("http.io", failure)
+        if sock is not None:
+            self._leave(selector, sock, pending, per_host)
+            self._close(sock)
 
     def _accept_ready(self, selector, pending: dict, per_host: dict, failures: int) -> int:
         """Take the connections that are waiting at the door. An accept that fails for a reason that will pass (no file descriptors left, a connection
@@ -278,8 +318,12 @@ class HttpServer:
             if len(pending) >= self._max_pending or per_host.get(host, 0) >= self._max_per_address:
                 self._turn_away(sock, address[:2], "refused_per_address", "too many connections waiting to send a request")
                 continue
-            sock.setblocking(False)
-            selector.register(sock, selectors.EVENT_READ, True)
+            try:
+                sock.setblocking(False)
+                selector.register(sock, selectors.EVENT_READ, True)
+            except Exception:
+                self._close(sock)  # accepted and not in the table: nobody else knows of it
+                raise
             pending[sock] = [address[:2], time.monotonic(), b""]
             per_host[host] = per_host.get(host, 0) + 1
         return 0
@@ -344,8 +388,9 @@ class HttpServer:
             self._count("in_flight")
             try:
                 self._connection(sock, address, head, rest, problem)
-            except Exception:  # a bug here must not end a worker: the pool would shrink with each one
+            except Exception as failure:  # a bug here must not end a worker: the pool would shrink with each one
                 self._count("failed_handlers")
+                self._report("http.worker", failure)
             finally:
                 self._close(sock)
                 self._count("in_flight", -1)
@@ -370,8 +415,9 @@ class HttpServer:
         request = Request(parsed, address, body)
         try:
             response = self._handler(request)
-        except Exception:
+        except Exception as failure:
             self._count("failed_handlers")
+            self._report("http.handler", failure)
             self._send(sock, _json(500, "internal error"))
             self._linger(sock)
             return
