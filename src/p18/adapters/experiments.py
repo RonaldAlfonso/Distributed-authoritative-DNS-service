@@ -317,6 +317,8 @@ def markdown(result: dict, conditions: dict) -> str:
         conditions["platform"], ", ".join("%.1f" % x for x in conditions["load_average"] or []))
     if "duration_s" in result:
         tail += " Each run lasts %d s." % result["duration_s"]
+    if "write_rate" in result:
+        tail += " Limit of the leader: %s." % ("none" if result["write_rate"] is None else "%s writes a second" % result["write_rate"] if isinstance(result["write_rate"], int) else result["write_rate"])
     if notes:
         tail += "\n\nProblems seen: " + "; ".join(notes)
     return head + "\n".join(lines) + tail + "\n"
@@ -340,6 +342,7 @@ def main(argv=None) -> int:
     parser.add_argument("--kills", type=int, default=5, help="kills of the leader in each run of exp4")
     parser.add_argument("--writes", type=int, default=1000, help="writes of each run of exp6")
     parser.add_argument("--inflight", default="1,4,16", help="requests in flight in exp6")
+    parser.add_argument("--write-rate", type=int, default=None, help="limit of the leader in exp6, in writes a second; 0 for none (the default is the limit of the node)")
     parser.add_argument("--rates", default="500,1000,2000,4000,8000,16000", help="queries per second asked of the node in exp7")
     parser.add_argument("--seconds", type=int, default=10, help="seconds at each rate in exp7 (the plan says 30)")
     parser.add_argument("--out", help="write result.json in this directory")
@@ -351,7 +354,8 @@ def main(argv=None) -> int:
     started = time.time()
     result = {"exp1": lambda: exp1(args.level, args.runs, sizes, args.duration), "exp2": lambda: exp2(args.level, args.runs), "exp3": lambda: exp3(args.level, args.runs, tuple(int(x) for x in args.entries.split(",")), tuple(int(x) for x in args.pauses.split(","))),
               "exp4": lambda: exp4(args.level, args.runs, sizes, args.kills),
-              "exp6": lambda: _load().exp6(args.runs, args.writes, tuple(int(x) for x in args.inflight.split(","))),
+              "exp6": lambda: _load().exp6(args.runs, args.writes, tuple(int(x) for x in args.inflight.split(",")),
+                                           write_rate=_load().DEFAULT_RATE if args.write_rate is None else (args.write_rate or None)),
               "exp7": lambda: _load().exp7(tuple(int(x) for x in args.rates.split(",")), args.seconds, args.runs),
               "exp5": lambda: exp5(args.level, args.runs)}[args.experiment]()
     result["seconds"] = round(time.time() - started)
