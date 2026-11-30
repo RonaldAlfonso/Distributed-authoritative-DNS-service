@@ -2,12 +2,12 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team review |
+| Status | Built. The modules, interfaces and protocol below are what the code does (state on 2026-11-30 in section 9) |
 | Issue | AR-01 |
 | Depends on | [ADR 0001](../adr/0001-replication-and-failure-model.md), [semantics](../design/semantics.md) (DS-02), [data, persistence and security](../design/data-persistence-security.md) (DS-03), [ADR 0002](../adr/0002-language-and-tooling.md), the [replication spike](raft-spike-results.md) |
 | Date | 2026-11-17 |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending (pull request review) |
+| Reviewer | Ronald Alfonso Pérez (pull request #105) |
 
 This document fixes the modules, the interfaces between them, the messages between nodes and the way a node runs, so that the team can build and test the parts independently. It starts from the [component map](component-map.md), which lists the components C1 to C8, A1 to A6 and T1 to T6, and it only repeats what has changed or was open there.
 
@@ -36,8 +36,8 @@ Dependencies point down. The portable core imports only the standard library and
 
 ```
    adapters (runtime, not portable)         ┌───────────────────────────────────────────┐
-   ray_node  ray_cluster  dns_frontend      │ A2 ray_node: a Ray actor, hosts one node  │
-   admin_http  storage_fs  observability    │ A3 ray_cluster: starts and kills nodes    │
+   ray_node  cluster      dns_frontend      │ A2 ray_node: a Ray actor, hosts one node  │
+   admin_http  storage_fs  observability    │ A3 cluster: starts and kills nodes        │
    simcluster (tests)                       │ A1 dns_frontend, A4 admin_http: sockets   │
         │                                   │ A5 storage_fs, A6 observability           │
         ▼ implement ports, call the core    └───────────────────────────────────────────┘
@@ -56,7 +56,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/names.py`, `core/codec.py` | C1 | Names and DNS messages | Done, 43 tests |
 | `core/zone.py` | C2 | Zone value, record sets, validity rules, the apply function of DS-03 section 2.2, zone hash | WP1.2 |
 | `core/resolver.py` | C3 | `resolve(view, now, query) -> response` | WP1.3 |
-| `core/raft.py` | C5 | Terms, elections, log, commit, step-down, lease | Spike done, to be wrapped by `node` |
+| `core/raft.py` | C5 | Terms, elections, Pre-Vote, log, group commit, snapshots, the leader's two timers (S and Q), the lease, and the joining state of a node with an empty disk | Done |
 | `core/store.py` | C6 | Record framing, segments, snapshot format, recovery of DS-03 section 6 | Layer L2. Done (WP2.1): records, log segments, `hardstate`, snapshots, `hint`, `meta` and the recovery of DS-03 6.5. Compaction comes with catch-up (L4) |
 | `core/msg.py` | C8 | Frames and message encoding of section 4 | Layer L3 |
 | `core/admin.py` | C7 | Administrative requests and answers: JSON to typed operations and outcomes to HTTP answers (DS-03 7.1) | Done (#54) |
@@ -64,15 +64,27 @@ Dependencies point down. The portable core imports only the standard library and
 | `core/audit.py` | C7 | The audit record of DS-03 8.5, its hash chain and the check that finds where the chain breaks (section 5, step 5) | Layer L5. Done (WP5.3) |
 | `core/canonical.py` | | Canonical JSON of DS-03 section 5.1, shared by C4, C6, C7 and C8 | Done |
 | `core/node.py` | C4 | Composes the rest. Owns the node status, the dedup table and the published view | Layer L3 |
-| `ports/*.py` | | Interfaces of section 3.1 | `ports/raft.py` and `ports/filestore.py` done |
+| `ports/*.py` | | Interfaces of section 3.1: `raft`, `filestore`, `sink`, `transport` | Done |
+| `core/ops.py`, `core/dedup.py` | C7, C4 | The administrative operations as typed, normalized values (DS-03 section 4), and the deduplication table of operation IDs, kept by log order (DS-03 4.3) | Done |
+| `core/dnscanon.py`, `core/zonehash.py`, `core/masterfile.py` | C2 | Canonical forms of DNS data (RFC 4034 section 6), the incremental hash of a zone (DS-03 5.2), and the master-file reader and writer, which writes a zone in canonical order | Done |
+| `core/view.py` | C3 | The published view of a node and its regime, which the DNS threads read without a lock (section 3.3) | Done |
+| `core/scenario.py`, `scenario_ops.py`, `scenario_judge.py`, `scenario_metrics.py` | T3 | The scenario file and its checks, the requests a scenario makes, the invariants INV-1 to INV-8, and the numbers read from the history of a run: the same code for the simulator and for Ray | Done |
 | `adapters/simcluster.py` | T3, T4, T5 | Deterministic cluster simulator. Nodes keep their state with the store on `MemFileStore`, and a crash is a power cut | Done (spike) |
 | `adapters/storage_mem.py` | | `FileStore` in memory that knows what a crash keeps, for tests and the simulator | Done |
-| `adapters/ray_node.py`, `ray_cluster.py` | A2, A3 | Section 2.4 | Layer L3 |
+| `adapters/ray_node.py`, `cluster.py` | A2, A3 | The node as a Ray actor and the transport between actors; the launcher and the driver (`RayCluster`). Section 2.4 | Done |
 | `adapters/dns_frontend.py`, `admin_http.py`, `storage_fs.py`, `observability.py` | A1, A4, A5, A6 | | `dns_frontend.py` done (L1), `storage_fs.py` done (WP2.2), `admin_http.py` done (#54) and takes signed requests with a key file (WP5.2); `observability.py` done (L5): `GET /v1/metrics` and the reader of the event files (section 3.1); the core adds to its status `zone_states` (`core/zonestate.py`, DS-02 4.5), `replication` (the lag of each follower, on the leader), `recovery_ms`, `base` and `last_snapshot`, and the front end counts `aa_answers` |
 | `core/httpwire.py` | A4 | The HTTP/1.0 subset of the administrative interface as pure functions: parse a request head and a response head, encode both. Strict: a repeated header, a bare line feed, a `Transfer-Encoding`, a length that is not digits and a head over the limits are refused with the status that says why. No sockets, threads or clocks | Done |
 | `adapters/httpserve.py` | A4 | The server on sockets: one accept thread, a fixed pool of workers and a bounded queue. A full queue is answered at once (429 `rate_limited` for the administrative endpoint) and counted, so the load behind it is at most `workers` requests at a time. The head and the body have a deadline of their own. Replaces `http.server`, which made a thread for each request | Done |
 | `adapters/httpclient.py` | A4 | One request on a socket, with a deadline and a limit on the answer; `(reply, None)` or `(None, why)` and never an exception. Used by `admin_client.py`, the flood tool and EXP-6. Replaces `http.client` | Done |
 | `adapters/admin_client.py`, `admin_keys.py` | A4 | The signing client, which checks every answer signature, and the tool that makes and removes keys (DS-03 8.2, 8.3) | Done (WP5.2) |
+| `adapters/runtime.py` | A2 | `NodeRuntime`: the loop thread that owns the core, the bounded queues, the clocks, and the batching of administrative requests; it starts and stops the DNS, HTTP and outbound threads | Done |
+| `adapters/errorhook.py` | A2 | The hook that the catch-all handlers of every thread call, so that an exception is counted and written to the sink as an `error` event, within a budget | Done |
+| `adapters/jsonl_sink.py` | A6 | The `Sink` that writes the events of a node as JSON lines, rotated by size, with a bounded buffer in memory | Done |
+| `adapters/tcptransport.py`, `localnet.py` | A3 | The inter-node transport on TCP with length-prefixed frames (used in Phase 2), and an in-process network for tests and demos | Done |
+| `adapters/nodesim.py`, `observe.py` | T3 | The deterministic simulator of whole nodes that talk through real frames, and the way a test asks a node a DNS question on the simulator and on Ray alike | Done |
+| `adapters/faults.py`, `filefaults.py` | T5 | The faults inside a node (transport, clock, record) and of its disk (`FaultyFileStore`, `damage`, including `wipe_all`) | Done |
+| `adapters/scenario_sim.py`, `scenario_ray.py`, `scenario_cli.py`, `run_record.py`, `chaos.py`, `flood.py` | T3 | The scenario runners at level 2 and level 3, the command line, the record a run leaves, the random fault sequences, and the load generators of the overload scenarios | Done |
+| `adapters/experiments.py`, `experiments_load.py`, `experiment_inflight.py`, `ray_demo.py`, `standalone.py` | | The experiments of the test plan, the initial experiment of Phase 1, the Phase 1 demo on Ray, and one node of layer L1 from master files | Done |
 | `adapters/audit_log.py`, `audit_check.py` | A4 | The node's audit file, flushed before each answer except the answer to a read, whose record is flushed lazily, and the tool that checks its chain (DS-03 8.5) | Done (WP5.3) |
 
 ### 2.2 One node at run time
@@ -156,13 +168,17 @@ class NodeCore:
 | `Tick` | `now_ms` | Timer of the loop, every 10 ms |
 | `Frame` | `now_ms`, `frame: bytes` | The inbox. The sender is inside the frame |
 | `AdminRequest` | `now_ms`, `req_id`, `principal`, `op`, `op_id` | The admin thread, after authentication and authorization |
+| `AdminBatch` | `now_ms`, `requests` | The loop, for the administrative requests it finds waiting together: one write of the log and one frame to each peer |
+| `SnapshotPrepared` | `now_ms`, `index`, `term`, `data` | The thread that encodes a snapshot, which gives it back to the loop to write |
 | `AdminRead` | `now_ms`, `req_id`, `principal`, `what` | Status and zone reads that need the loop's state |
 
 | Action | Meaning |
 |--------|---------|
 | `Send(dst, frame)` | Give the frame to the transport |
 | `AdminReply(req_id, outcome)` | Accepted, Rejected, Refused or an answer to a read (DS-03 4.2) |
+| `ReadReply(req_id, data)` | The answer to a read of the status, the zones or an operation |
 | `Publish(view)` | Replace the view. Executed by the loop right after the event, before the next |
+| `PrepareSnapshot(index, term, capture)` | Encode a snapshot off the loop from an immutable capture of the state, and give the result back as `SnapshotPrepared` |
 | `Stop(reason)` | A fault the node cannot survive: `damaged_log`, `damaged_hardstate` and similar (DS-03 6.5) |
 
 Log and metric records go straight to the `Sink` port and are not actions, so they never wait for the loop.
@@ -234,15 +250,16 @@ Integers are exact (P5). Times between nodes are integers in microseconds, with 
 | Type | Name | Fields besides the four | Sent when |
 |------|------|--------------------------|-----------|
 | 1 | `PreVote` | `term`, `candidate`, `last_log_index`, `last_log_term` | The election timeout fires |
-| 2 | `PreVoteReply` | `term`, `for_term`, `granted` | On receiving a PreVote, unless a leader was heard within E_min |
+| 2 | `PreVoteReply` | `term`, `for_term`, `granted` | On receiving a PreVote, unless a leader was heard within E_min or the node is joining (DS-03 6.5 step 9) |
 | 3 | `RequestVote` | `term`, `candidate`, `last_log_index`, `last_log_term` | A majority granted the PreVote |
-| 4 | `VoteReply` | `term`, `granted` | On receiving a RequestVote. The vote is durable before the reply |
+| 4 | `VoteReply` | `term`, `granted` | On receiving a RequestVote, unless a leader was heard within E_min or the node is joining. The vote is durable before the reply |
 | 5 | `AppendEntries` | `term`, `leader`, `prev_index`, `prev_term`, `entries`, `commit`, `ready`, `sent_us`, `digests` | Every H ms to each follower, and at once when entries are appended or a reply shows the follower is behind |
 | 6 | `AppendReply` | `term`, `success`, `match_index`, `sent_us`, `hint` | On every AppendEntries. `sent_us` echoes the leader's value so the leader dates the acknowledgement |
 | 7 | `InstallSnapshot` | `term`, `leader`, `index`, `snap_term`, `total`, `sha256`, `offset`, `data`, `done` | The follower needs entries the leader no longer holds (DS-03 6.4) |
 | 8 | `SnapshotReply` | `term`, `index`, `next_offset`, `ok` | On each chunk |
 
 - `entries` is a list of log entries in the form of DS-03 4.4, so the log file and the wire hold the same record. A message carries at most 64 entries and at most 1 MiB.
+- `ready` says that the leader can prove it is current: it has committed an entry of its own term and a majority acknowledged it within S. A follower is fresh only on a heartbeat with `ready` true, so a leader that lost its majority stops extending leases after S, long before it gives up the role at Q.
 - `digests` is a list of `{zone, version, hash}` with the zone hash of DS-03 5.2. It is sent in heartbeats, at most 64 zones. A follower checks the zones where it has the same version.
 - `data` in `InstallSnapshot` is base64 of at most 256 KiB of the snapshot file. Other binary fields are lowercase hexadecimal.
 - A message needs no reply to be correct. All of them are idempotent, and the spike ran with duplicates and reordering [measured: spike results].
@@ -354,7 +371,7 @@ L restarts later: STARTING, recovers, hears F1's heartbeat, steps to follower, c
 | TCP | An acceptor and one thread per connection, at most **16** at once and at most **4** of one address (64 threads made a write 6 to 8 times slower, and 64 idle connections from one address closed TCP DNS for everyone for 10 s, measured). A message is read with its two-octet length (R3.1). A connection that has sent nothing within 2 s is closed (a resolver sends at once), and an idle one after 10 s. Beyond a limit new connections are closed at once and counted (`tcp_rejected`, `tcp_refused_per_address`). An accept or a receive that fails is counted and retried after a wait that doubles up to 1 s, and a query that makes `resolve` raise is answered SERVFAIL |
 | Query path | `resolve(view, now, bytes)`, with no lock and no access to the core's thread (AD4) |
 | Load | Zone loading and replication run in the node loop and in their own threads, so they cannot block UDP service (R3.12) |
-| Ports in tests | Node i listens for DNS on `127.0.0.1:5300+i` (UDP and TCP) and for administration on `127.0.0.1:8800+i` |
+| Ports in tests | Every node gets a free port for DNS (UDP and TCP) and one for administration, chosen with `free_ports` when the cluster is created, so two runs at once do not collide |
 
 ## 7. Test topologies and hooks
 
@@ -394,7 +411,7 @@ A scenario is a data file: a list of timed commands, the client actions, and the
 
 ## 9. What is built and what is next
 
-| Order | Piece | State on 2026-11-21 |
+| Order | Piece | State on 2026-11-30 |
 |-------|-------|---------------------|
 | 1 | C2 `zone` with the apply function and the zone hash | Built, merged |
 | 2 | C3 `resolver` and A1 | Built, merged |
@@ -402,17 +419,19 @@ A scenario is a data file: a list of timed commands, the client actions, and the
 | 4 | C8 `msg` and the frame codec, with golden vectors | Built, merged. `InstallSnapshot` and `SnapshotReply` are handled by the log (chunks, resend from where the follower is, verification, install) |
 | 5 | C6 `store` and A5 | Built, merged, with recovery. The node takes a snapshot every `snapshot_every` applied entries, writes the hint every tau while fresh, and compacts the log (`Store.compact`, `Raft.compact`) |
 | 6 | A2, A3 on Ray and the level-3 topology | Built, merged, with the administrative HTTP endpoint (A4 basics) |
-| 7 | T3, T4, T5: scenario runner, fault injector, topology launcher | Built, in review: simulator and Ray, 13 scenario files, random faults, overload |
+| 7 | T3, T4, T5: scenario runner, fault injector, topology launcher | Built, merged: simulator and Ray, 35 scenario files, random faults, overload |
 | 8 | Catch-up by snapshot: snapshot and hint emission, compaction, `InstallSnapshot` | Built: SC-08a and b, SC-09c and e, SC-07g and h, EXP-3 |
-| 9 | Node-level `FileStore` wrappers | Built: `crash_at`, `damage_disk`, `fail_after`, `slow`, with SC-07, SC-09 and SC-13 |
+| 9 | Node-level `FileStore` wrappers | Built: `crash_at`, `damage_disk` (with `wipe_all`), `fail_after`, `slow`, with SC-07, SC-09, SC-13 and SC-15 |
+| 10 | The first audit (PR #104): the loop survives its defects, recovery stops on lost acknowledged entries, incremental zone hash, snapshots encoded off the loop | Built, merged |
+| 11 | The second audit (PR #106): joining node, leader timers S and Q, group commit, fsync on the writing descriptor, bounded TCP and HTTP edges, reported exceptions, SC-15 | Built, in review |
 
 ## 10. Open questions
 
 | ID | Question | Where |
 |----|----------|-------|
 | Q23 | Whether a heartbeat delayed by more than μ can occur on the Ray channel. The experiment saw at most 6.5 ms and no late delivery after a kill, on one machine. The rule that a duplicate does not extend the lease (4.1) helps but does not remove the assumption | TS-01 |
-| Q24 | Whether Ray actors may hold background threads and sockets as section 2.2 needs, and how `max_concurrency` affects them | First task of layer L3 |
-| Q25 | The named-actor lookup for peers (2.4) and what happens to calls to a restarting actor beyond the one observation made | Layer L3 |
+| Q24 | Whether Ray actors may hold background threads and sockets as section 2.2 needs, and how `max_concurrency` affects them | Answered: they do, with `max_concurrency=32` (the prototype runs on it) |
+| Q25 | The named-actor lookup for peers (2.4) and what happens to calls to a restarting actor beyond the one observation made | Answered by the [initial experiment](initial-experiment.md) and the dependency map, section 5 |
 | Q26 | Sizes of the queues and the thread counts of section 6. They are first values | TS-01 |
 | Q27 | Whether to keep the 64-entry and 1 MiB limits per message when a node is far behind and the snapshot is large | Layer L2 |
 
