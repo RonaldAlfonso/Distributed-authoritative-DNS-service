@@ -70,6 +70,7 @@ class NodeConfig:
     snapshot_every: int = 1000  # entries applied since the last snapshot that make the node take one (DS-03 6.4); 0: never
     log_keep: int = 1000  # entries before the newest snapshot that stay in the log, so that a node a little behind needs no snapshot
     hint_every_ms: int = 1000  # tau: the longest between two writes of the hint while the node is fresh (DS-03 6.3)
+    bootstrap: bool = False  # this node is one of the founders of the group, created with it. Any other node that starts with empty files is joining (DS-03 6.5)
 
 
 # --- events --------------------------------------------------------------------------------------
@@ -205,7 +206,21 @@ class NodeCore:
         self.state = state if state is not None else ReplicatedState()
         if self.state.last_applied != restored.applied:
             raise ValueError("the restored log says %d entries are applied, but the state holds %d" % (restored.applied, self.state.last_applied))
-        self.sender = msg.Sender(config.cluster, config.node_id, config.boot_ms, config.key)
+        meta = getattr(storage, "meta", None)
+        # What the files say, not what the configuration says: a node does not become a founder by a restart. A group of one has no leader that could bring
+        # a node up to date, so nothing can be joining in it.
+        self.joining = bool(meta is not None and meta.joining and config.peers)
+        self.boot_ms = config.boot_ms
+        if meta is not None:
+            # The peers drop the frames of an incarnation older than the one they know, and they tell incarnations apart by this number, taken from
+            # the wall clock. A host whose clock went back would start with a number the peers take for an old process, and everything it sent would
+            # be dropped while it kept answering as if all were well. So each start is after the last one, which the files remember (``meta``), and
+            # after the last wall time the previous process reached (the hint).
+            after = max(meta.boot_ms, -1 if last_current_ms is None else last_current_ms)
+            self.boot_ms = max(config.boot_ms, after + 1)
+            if self.boot_ms != meta.boot_ms:
+                storage.update_meta(boot_ms=self.boot_ms)
+        self.sender = msg.Sender(config.cluster, config.node_id, self.boot_ms, config.key)
         self.tracker = msg.PeerTracker()
         self.storage = storage
         self.on_state_replaced = None  # called with the new state after a snapshot from the leader replaced it (the simulator watches the state)
@@ -218,7 +233,7 @@ class NodeCore:
             self._last_snapshot = indexes[-1]
         self._hint_at: float | None = None
         self._hint_fresh = False
-        self.raft = raft.RaftNode(config.node_id, config.peers, config.raft, storage, rand, self._apply, restored, snapshots=_Snapshots(self))
+        self.raft = raft.RaftNode(config.node_id, config.peers, config.raft, storage, rand, self._apply, restored, snapshots=_Snapshots(self), joining=self.joining)
         self.counters: Counter = Counter()
         self.divergent: set = set()
         self._waiters: dict[int, _Waiter] = {}
@@ -291,6 +306,10 @@ class NodeCore:
 
     def _on_tick(self, now: float) -> None:
         self._send_all(self.raft.tick(now), now)
+        if self.joining and not self.raft.joining:
+            self.storage.update_meta(joining=False)  # after the vote it gave up (raft wrote it): a restart must not make the node join again
+            self.joining = False
+            self.sink.log({"event": "joined", "node": self.cfg.node_id, "term": self.raft.term, "last_applied": self.raft.last_applied})
         for index, waiter in list(self._waiters.items()):
             if now >= waiter.deadline:
                 del self._waiters[index]
@@ -380,6 +399,7 @@ class NodeCore:
                 "leader": self.raft.leader_id,
                 "regime": regime(view, now).value,
                 "starting": self._starting,
+                "joining": self.joining,
                 "commit_index": self.raft.commit_index,
                 "last_index": self.raft.last_index(),
                 "last_applied": self.raft.last_applied,

@@ -791,10 +791,47 @@ class HintTest(unittest.TestCase):
         self.assertEqual(decode_hint(self.files.read("hint")), Hint(5, 3))
 
 
+class JoiningTest(unittest.TestCase):
+    """A node created in a group that already exists is marked, and the mark survives until it is cleared (DS-03 6.5 step 2)."""
+
+    def test_a_new_node_keeps_the_joining_flag_it_was_created_with(self):
+        files = MemFileStore()
+        recovered, error = recover(files, NODE, segment_size=SMALL, joining=True)
+        self.assertIsNone(error)
+        self.assertTrue(recovered.store.meta.joining)
+        again, error = recover(files, NODE, segment_size=SMALL)  # the next start does not ask again: the files say what the node is
+        self.assertTrue(again.store.meta.joining)
+        again, error = recover(files, NODE, segment_size=SMALL, joining=False)
+        self.assertTrue(again.store.meta.joining, "a configuration cannot clear it")
+
+    def test_a_node_created_as_a_founder_is_not_joining(self):
+        recovered, _ = recover(MemFileStore(), NODE, segment_size=SMALL)
+        self.assertFalse(recovered.store.meta.joining)
+
+    def test_update_meta_is_durable_and_leaves_the_owner_alone(self):
+        files = MemFileStore()
+        recovered, _ = recover(files, NODE, segment_size=SMALL, joining=True)
+        recovered.store.update_meta(joining=False, boot_ms=1234)
+        again, error = recover(files, NODE, segment_size=SMALL)
+        self.assertIsNone(error)
+        self.assertEqual(again.store.meta, Meta("n1", "g1", False, 1234))
+        self.assertEqual(open_error(files, Meta("n2", "g1")), "wrong_node")  # still the files of n1
+
+    def test_what_else_is_in_meta_is_checked(self):
+        for body in (b'{"boot":-1,"format":1,"group":"g1","joining":false,"node":"n1"}', b'{"boot":0,"format":1,"group":"g1","joining":"no","node":"n1"}',
+                     b'{"boot":0,"format":1,"group":"g1","node":"n1"}'):
+            with self.subTest(body=body):
+                value, error = decode_meta(record(body))
+                self.assertIsNone(value)
+                self.assertEqual(error.code, "damaged_meta")
+
+
 class MetaTest(unittest.TestCase):
     def test_golden_vector_and_round_trip(self):
         data = encode_meta(Meta("n1", "g1"))
-        self.assertEqual(data, record(b'{"format":1,"group":"g1","node":"n1"}'))
+        self.assertEqual(data, record(b'{"boot":0,"format":1,"group":"g1","joining":false,"node":"n1"}'))
+        old = record(b'{"format":1,"group":"g1","node":"n1"}')  # what the first version wrote: a member of a group created with it, no boot number
+        self.assertEqual(decode_meta(old)[0], Meta("n1", "g1", False, 0))
         self.assertEqual(decode_meta(data), (Meta("n1", "g1"), None))
 
     def test_another_format_version_is_reported_as_such(self):

@@ -20,7 +20,6 @@ The runtime knows nothing about Ray: it needs a ``Transport`` and, for restarts,
 from __future__ import annotations
 
 import collections
-import dataclasses
 import queue
 import random
 import threading
@@ -170,7 +169,8 @@ class NodeRuntime:
         committed applied after it. The rest of the log is applied as the leader announces commits. A damaged disk,
         or the files of another node, raise ``RecoveryError``: the node must not start on data it cannot trust. What
         the recovery repaired or skipped goes to the sink's log."""
-        recovered, error = storemod.recover(files, storemod.Meta(config.node_id, config.cluster), **({"segment_size": segment_size} if segment_size else {}))
+        recovered, error = storemod.recover(files, storemod.Meta(config.node_id, config.cluster), joining=not config.bootstrap and bool(config.peers),
+                                            **({"segment_size": segment_size} if segment_size else {}))
         if error is not None:
             raise RecoveryError(str(error))
         snapshot = (recovered.snapshot.index, recovered.snapshot.state) if recovered.snapshot is not None else None
@@ -178,12 +178,6 @@ class NodeRuntime:
         if problem is not None:
             raise RecoveryError(problem)
         restored, state = rebuilt
-        if recovered.last_current_ms is not None and config.boot_ms <= recovered.last_current_ms:
-            # The peers drop the frames of an incarnation older than the one they know, and they tell incarnations apart by this number, taken from the
-            # wall clock. A host whose clock is behind what the node wrote before it stopped would start with a number the peers take for an old
-            # incarnation, and every frame it sent would be dropped while it kept answering as if all were well. The hint holds a wall time that
-            # the previous incarnation reached, so this one starts after it.
-            config = dataclasses.replace(config, boot_ms=recovered.last_current_ms + 1)
         options.setdefault("audit_files", files)  # the audit file goes on the same disk as the store
         runtime = cls(config, recovered.store, transport, restored=restored, state=state, last_current_ms=recovered.last_current_ms, **options)
         runtime._files = files
@@ -229,7 +223,7 @@ class NodeRuntime:
 
     def stats(self) -> dict:
         out = dict(self._stats)
-        out["boot_ms"] = self.config.boot_ms  # a changed value means the process was restarted
+        out["boot_ms"] = self._core.boot_ms  # a changed value means the process was restarted
         out["node"] = {nodemod._counter_name(k): v for k, v in tuple(self._core.counters.items())}  # the loop adds counters while this reads them
         if self._dns is not None:
             out["dns"] = self._dns.stats()

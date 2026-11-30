@@ -168,8 +168,12 @@ Send = Tuple[str, object]
 
 
 class RaftNode:
-    def __init__(self, node_id, peers, config, storage, rand, apply, restored=Restored(), snapshots=None):
-        """``snapshots`` serves and installs snapshots (DS-03 6.4): ``latest()`` gives ``(index, term, data)`` of the newest one the node holds or
+    def __init__(self, node_id, peers, config, storage, rand, apply, restored=Restored(), snapshots=None, joining=False):
+        """``joining``: the node was created empty in a group that already existed (a replacement for a node whose disk was lost, or a node that
+        started again with a blank memory). It may have promised votes and acknowledged entries that it no longer remembers, so it neither votes
+        nor stands for election until a leader has brought it up to date; see ``_finish_joining``.
+
+        ``snapshots`` serves and installs snapshots (DS-03 6.4): ``latest()`` gives ``(index, term, data)`` of the newest one the node holds or
         None, and ``install(index, term, data)`` verifies a snapshot received from the leader, replaces the state with it and returns whether it did.
         Without it the node never compacts and cannot catch up past the log of its leader."""
         assert restored.base <= restored.applied <= restored.base + len(restored.log), "applied entries must be in the log or in the snapshot"
@@ -181,6 +185,7 @@ class RaftNode:
         self.apply = apply
         self.term, self.voted_for = restored.term, restored.voted_for
         self.snapshots = snapshots
+        self.joining = joining
         self.base = restored.base  # entries 1 to base are not in ``log``: a snapshot holds their effect
         self.base_term = restored.base_term if restored.base else 0  # the term of entry ``base``, None if not known (then ``log`` is not empty)
         assert restored.base == 0 or restored.log or restored.base_term is not None, "a log with nothing in it needs the term of its base"
@@ -314,9 +319,14 @@ class RaftNode:
                 # for its reply, and not that plus up to a heartbeat.
                 out += [m for m in (self._snapshot_message(peer, now) for peer in list(self.snap_out)) if m is not None]
         elif now >= self.election_deadline:
-            out += self._start_prevote(now)
+            if self.joining:
+                self._reset_election(now)  # it does not stand: its log may lack entries a majority acknowledged
+            else:
+                out += self._start_prevote(now)
         if self.is_fresh(now):
             self.last_current = now
+            if self.joining:
+                self._finish_joining()
         return out
 
     def propose(self, now, command) -> Tuple[Optional[int], List[Send]]:
@@ -358,8 +368,18 @@ class RaftNode:
         msg = PreVote(self.prevote_term, self.id, self._last_index(), self._term_at(self._last_index()))
         return [(p, msg) for p in self.peers]
 
+    def _finish_joining(self):
+        """A joining node that is fresh holds every entry the leader had committed, and has applied them. From here its log is as good as any
+        other, but it may still have promised, before it lost its memory, a vote in the term it now sees. It takes that vote to be for the
+        leader it follows, so it cannot give the same term to a second candidate (a request delayed in the network would do it). In the
+        next term it votes as any node does. The caller makes the end of the joining durable once this has been written."""
+        self.joining = False
+        if self.voted_for is None and self.leader_id is not None:
+            self.voted_for = self.leader_id
+            self.storage.save_hard_state(self.term, self.voted_for)
+
     def _on_prevote(self, now, src, m):
-        if self._heard_leader(now):
+        if self.joining or self._heard_leader(now):
             return []
         granted = m.term > self.term and self._log_ok(m.last_log_term, m.last_log_index)
         return [(src, PreVoteReply(self.term, m.term, granted))]
@@ -391,6 +411,8 @@ class RaftNode:
         return [(p, msg) for p in self.peers]
 
     def _on_request_vote(self, now, src, m):
+        if self.joining:
+            return []  # it may have voted in this term before it lost its memory: it gives no vote until it is up to date
         if self._heard_leader(now):
             return []  # ADR 0001, section 4.4: a healthy leader is not deposed by a vote request
         if m.term < self.term:

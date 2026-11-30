@@ -399,7 +399,7 @@ class RestartTest(unittest.TestCase):
         self.assertEqual(sim.violations, [])
 
     def test_a_restored_state_that_does_not_match_the_log_is_refused(self):
-        config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=raft.Config())
+        config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=raft.Config(), bootstrap=True)
         recovered, error = recover(MemFileStore(), Meta("n0", "sim"))
         self.assertIsNone(error)
         with self.assertRaises(ValueError):
@@ -627,7 +627,7 @@ class ConfigurationTest(unittest.TestCase):
         from p18.adapters.storage_mem import MemFileStore
         from p18.core.store import recover, Meta
 
-        config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=dataclasses.replace(raft.Config(), **changes))
+        config = nodemod.NodeConfig("sim", "n0", ("n1", "n2"), boot_ms=1, raft=dataclasses.replace(raft.Config(), **changes), bootstrap=True)
         recovered, _ = recover(MemFileStore(), Meta("n0", "sim"))
         return nodemod.NodeCore(config, recovered.store, lambda lo, hi: lo)
 

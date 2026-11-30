@@ -66,6 +66,7 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
         "faults": faults,  # opt in to fault injection: the node then takes ``fault`` commands
         "fault_seed": fault_seed,  # fixes which frames its loss and delay faults pick
         "events_dir": events_dir,  # where the node writes events-<node>.jsonl; None: it reports nothing
+        "bootstrap": True,  # the node is created with the group. ``RayCluster.start_node`` turns it off for a node that started before
         "node": dict(node_options or {}),  # snapshot_every, log_keep, hint_every_ms (NodeConfig) and segment_size (the files)
     }
 
@@ -101,9 +102,12 @@ def make_actor_class(ray):
     class NodeActor:
         def __init__(self, spec: dict) -> None:
             peers = tuple(spec["peers"])
+            # Ray starts an actor again after its process died, with the arguments of the first start, so ``bootstrap`` of the spec is true again. The
+            # node is not a founder any more: if its files are gone (no ``data_dir``: the disk is memory) it is a node that joins a group that lives.
+            founder = bool(spec.get("bootstrap")) and not ray.get_runtime_context().was_current_actor_reconstructed
             config = nodemod.NodeConfig(
                 spec["cluster"], spec["node_id"], peers, boot_ms=int(time.time() * 1000), key=bytes.fromhex(spec["key"]) if spec["key"] else None,
-                raft=raft.Config(**spec["raft"]), **{k: v for k, v in spec.get("node", {}).items() if k != "segment_size"},
+                raft=raft.Config(**spec["raft"]), bootstrap=founder, **{k: v for k, v in spec.get("node", {}).items() if k != "segment_size"},
             )
             seed = hash((spec["node_id"], time.time_ns()))
             rng = random.Random(seed)

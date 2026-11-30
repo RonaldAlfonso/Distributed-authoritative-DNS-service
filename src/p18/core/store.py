@@ -28,6 +28,7 @@ A snapshot is not a record [DS-03 6.2]:
 The body is the state the node writes (the zones and the deduplication table)
 plus the `index` and `term` of the last entry it includes, which the store adds.
 """
+import dataclasses
 import enum
 import hashlib
 import re
@@ -306,16 +307,25 @@ def decode_hint(data: Optional[bytes]) -> Optional[Hint]:
 
 @dataclass(frozen=True, slots=True)
 class Meta:
-    """Whose files these are, written once when the node is created [DS-03 6.1]."""
+    """Whose files these are, written when the node is created and rewritten when it joins and when it starts [DS-03 6.1].
+
+    ``joining`` says that the node was created in a group that already exists, so it has not been given the state of the group yet: it must
+    not vote until it has (a member that comes back with no state cannot tell what it acknowledged before, and a vote from it can elect a leader
+    that lacks entries it was part of the majority for). ``boot_ms`` is the highest boot number the node has used: the next start takes a
+    larger one, so the number never goes down even when the clock of the host does."""
 
     node: str
     group: str
+    joining: bool = False
+    boot_ms: int = 0
 
 
 def encode_meta(meta: Meta) -> bytes:
     if not (isinstance(meta.node, str) and meta.node and isinstance(meta.group, str) and meta.group):
         raise ValueError("the node and the group must be names")
-    payload, error = encode_json({"format": FORMAT_VERSION, "node": meta.node, "group": meta.group})
+    if not (isinstance(meta.joining, bool) and _is_int(meta.boot_ms) and meta.boot_ms >= 0):
+        raise ValueError("joining is a boolean and boot_ms a non-negative integer")
+    payload, error = encode_json({"format": FORMAT_VERSION, "node": meta.node, "group": meta.group, "joining": meta.joining, "boot": meta.boot_ms})
     return _framed(payload, error)
 
 
@@ -331,10 +341,16 @@ def decode_meta(data: bytes) -> Tuple[Optional[Meta], Optional[StoreError]]:
     if value["format"] != FORMAT_VERSION:
         return None, StoreError("unknown_format", "format %d, this version reads %d"
                                 % (value["format"], FORMAT_VERSION))
-    if not (value.keys() == {"format", "node", "group"} and isinstance(value["node"], str) and value["node"]
-            and isinstance(value["group"], str) and value["group"]):
+    # The first version wrote only the node and the group; a file without the other two fields is that one, and means a member of a group that
+    # was created with it (not joining) and no boot number yet.
+    if value.keys() not in ({"format", "node", "group"}, {"format", "node", "group", "joining", "boot"}):
         return None, StoreError("damaged_meta", "not a node and a group")
-    return Meta(value["node"], value["group"]), None
+    if not (isinstance(value["node"], str) and value["node"] and isinstance(value["group"], str) and value["group"]):
+        return None, StoreError("damaged_meta", "not a node and a group")
+    joining, boot = value.get("joining", False), value.get("boot", 0)
+    if not (isinstance(joining, bool) and _is_int(boot) and boot >= 0):
+        return None, StoreError("damaged_meta", "joining and boot are a boolean and a non-negative integer")
+    return Meta(value["node"], value["group"], joining, boot), None
 
 
 def _single_record(data: Optional[bytes]) -> object:
@@ -386,13 +402,27 @@ class Store:
     `recover` reads all the files back and builds it.
     """
 
-    def __init__(self, files: FileStore, segments: List[_Segment], segment_size: int, base: int = 0):
+    def __init__(self, files: FileStore, segments: List[_Segment], segment_size: int, base: int = 0, meta: Optional[Meta] = None):
         """Use `recover`, which reads the segments first. ``base`` is the index of the last entry that is not in the log any more
         because a snapshot holds it (DS-03 6.4): the first entry the log holds is ``base + 1``."""
         self._files = files
         self._segments = segments
         self._segment_size = segment_size
         self._base = base
+        self._meta = meta
+
+    @property
+    def meta(self) -> Optional[Meta]:
+        """Whose files these are, as they are on disk now."""
+        return self._meta
+
+    def update_meta(self, **changes) -> None:
+        """Rewrite ``meta`` with some fields changed (``joining``, ``boot_ms``). It is an atomic replace, durable when it returns."""
+        if self._meta is None:
+            raise ValueError("this store was not opened with a meta")
+        updated = dataclasses.replace(self._meta, **changes)
+        self._files.replace(META, encode_meta(updated))
+        self._meta = updated
 
     def last_index(self) -> int:
         return self._segments[-1].last if self._segments else self._base
@@ -511,22 +541,27 @@ class Recovered:
     notes: Tuple[str, ...]  # what recovery repaired or skipped, for the node to log
 
 
-def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
+def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE, joining: bool = False
             ) -> Tuple[Optional[Recovered], Optional[StoreError]]:
     """Read back everything a node keeps, as DS-03 6.5 says, or why it must not start.
 
     Every check comes before any repair, so a node that stops leaves its files exactly as
     they were, for an operator to look at. The repairs are deleting the `.tmp` files a
     crash left, cutting a torn tail off the last segment, and writing `meta` for a new node.
+
+    ``joining`` is for a node with no files: it is written into its `meta`, and says that the node is entering a group that already exists
+    (see `Meta`). A node that has files reads its own `meta` and ignores the argument: what a node is does not change because a configuration
+    says it again at the next start.
     """
-    meta_data = encode_meta(meta)  # a bad name in the configuration fails before any file is touched
+    encode_meta(meta)  # a bad name in the configuration fails before any file is touched
     paths = files.list("")
     leftovers = [path for path in paths if path.endswith(TMP_SUFFIX)]
     kept = [path for path in paths if not path.endswith(TMP_SUFFIX)]
     new_node = not kept
 
+    found_meta = dataclasses.replace(meta, joining=joining, boot_ms=0)
     if not new_node:
-        error = _check_meta(files.read(META), meta)
+        found_meta, error = _check_meta(files.read(META), meta)
         if error is not None:
             return None, error
     log_paths = [path for path in kept if path.startswith(LOG_DIR)]
@@ -601,10 +636,10 @@ def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
         files.flush(segments[-1].path)
         notes.append("cut a torn tail off %s at offset %d" % (segments[-1].path, segments[-1].size))
     if new_node:
-        files.replace(META, meta_data)
+        files.replace(META, encode_meta(found_meta))
 
     return Recovered(
-        store=Store(files, segments, segment_size, base),
+        store=Store(files, segments, segment_size, base, found_meta),
         restored=Restored(term, voted_for, tuple(entries), applied, base, base_term),
         snapshot=snapshot,
         last_current_ms=hint.last_current_ms if hint is not None else None,
@@ -612,17 +647,18 @@ def recover(files: FileStore, meta: Meta, segment_size: int = SEGMENT_SIZE
     ), None
 
 
-def _check_meta(data: Optional[bytes], meta: Meta) -> Optional[StoreError]:
+def _check_meta(data: Optional[bytes], meta: Meta) -> Tuple[Optional[Meta], Optional[StoreError]]:
+    """The `meta` on disk, or why the node must not start on these files. Only the node and the group are compared with the configuration."""
     if data is None:
-        return StoreError("damaged_meta", "missing while other files exist")
+        return None, StoreError("damaged_meta", "missing while other files exist")
     found, error = decode_meta(data)
     if error is not None:
-        return error
-    if found != meta:
+        return None, error
+    if (found.node, found.group) != (meta.node, meta.group):
         # Another node's votes must not be inherited: it could vote twice in one term.
-        return StoreError("wrong_node", "the files are of node %r in group %r, not of node %r in group %r"
-                          % (found.node, found.group, meta.node, meta.group))
-    return None
+        return None, StoreError("wrong_node", "the files are of node %r in group %r, not of node %r in group %r"
+                                % (found.node, found.group, meta.node, meta.group))
+    return found, None
 
 
 def _mismatch(snapshot: Snapshot, index: int, entries: List[Entry], base: int = 0) -> Optional[str]:

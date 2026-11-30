@@ -56,7 +56,7 @@ def get(url):
 class StoppedNodeTest(unittest.TestCase):
     def start(self, break_with=KeyError("zone")):
         self.sink = Sink()
-        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
         self.runtime = NodeRuntime.recover(config, MemFileStore(), None, sink=self.sink, dns_host="127.0.0.1", admin_host="127.0.0.1")
         self.addCleanup(self.runtime.stop)
         self.runtime.start()
@@ -137,7 +137,7 @@ class StoppedNodeTest(unittest.TestCase):
 class WakeTest(unittest.TestCase):
     def test_a_request_is_taken_without_waiting_for_the_next_tick(self):
         """The loop waited for a frame and looked at the administrative queue only at the tick, so a status read cost a whole tick."""
-        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
         runtime = NodeRuntime.recover(config, MemFileStore(), None, tick_ms=200.0)  # a tick every 200 ms
         self.addCleanup(runtime.stop)
         runtime.start()

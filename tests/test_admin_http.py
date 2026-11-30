@@ -282,7 +282,7 @@ class BackpressureTest(HttpCase):
 
 class SafetyTest(unittest.TestCase):
     def runtime(self):
-        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST, bootstrap=True)
         return NodeRuntime.recover(config, MemFileStore(), LocalNet().transport("n0"))
 
     def test_without_a_key_file_only_the_loopback_address_is_accepted(self):

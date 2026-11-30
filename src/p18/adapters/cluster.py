@@ -198,6 +198,7 @@ class RayCluster:
         """Start a node that ``stop_node`` stopped: a new process with the same name, spec and DNS port. With ``data_dir`` it reads its
         term, vote and log back from its files. Returns when the actor answers."""
         end = time.monotonic() + timeout
+        self.specs[node_id]["bootstrap"] = False  # this node ran before: with its files it is the same node, and without them it joins
         while True:
             try:
                 self.actors[node_id] = self._create(node_id)

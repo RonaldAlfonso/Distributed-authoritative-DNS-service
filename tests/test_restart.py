@@ -84,7 +84,7 @@ class RebuildStateTest(unittest.TestCase):
     def test_the_node_accepts_the_rebuilt_state(self):
         restored, state = self.rebuild(len(self.h.log), self.h.snapshot)
         recovered, _ = recover(MemFileStore(), Meta("n0", CLUSTER))
-        config = nodemod.NodeConfig(CLUSTER, "n0", ("n1", "n2"), boot_ms=1, raft=raft.Config())
+        config = nodemod.NodeConfig(CLUSTER, "n0", ("n1", "n2"), boot_ms=1, raft=raft.Config(), bootstrap=True)
         core = nodemod.NodeCore(config, recovered.store, lambda lo, hi: lo, restored=restored, state=state)
         self.assertEqual((core.raft.commit_index, core.raft.last_applied), (len(self.h.log), len(self.h.log)))
 
@@ -134,7 +134,7 @@ class RuntimeRecoverTest(unittest.TestCase):
         return files
 
     def runtime(self, files, node_id="n0", sink=None):
-        config = nodemod.NodeConfig(CLUSTER, node_id, ("n1", "n2"), boot_ms=1, raft=raft.Config())
+        config = nodemod.NodeConfig(CLUSTER, node_id, ("n1", "n2"), boot_ms=1, raft=raft.Config(), bootstrap=True)
         return NodeRuntime.recover(config, files, LocalNet().transport(node_id), sink=sink)
 
     def test_a_restarted_node_holds_what_it_knew_was_committed(self):

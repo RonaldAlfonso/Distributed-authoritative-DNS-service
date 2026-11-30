@@ -138,7 +138,7 @@ class CommandTest(unittest.TestCase):
         from p18.core import node as nodemod
         from tests.test_runtime import FAST
 
-        runtime = NodeRuntime.recover(nodemod.NodeConfig("c", "n0", (), boot_ms=1, raft=FAST), MemFileStore(), Recorder())
+        runtime = NodeRuntime.recover(nodemod.NodeConfig("c", "n0", (), boot_ms=1, raft=FAST, bootstrap=True), MemFileStore(), Recorder())
         self.assertFalse(runtime.fault({"do": "pause"})["ok"])
 
 

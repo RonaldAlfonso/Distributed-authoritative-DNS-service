@@ -215,7 +215,7 @@ class Broken:
 
 class NodeAuditTest(unittest.TestCase):
     def node(self, files, **options):
-        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST, bootstrap=True)
         runtime = NodeRuntime.recover(config, files, LocalNet().transport("n0"), admin_host="127.0.0.1", **options)
         runtime.start()
         self.addCleanup(runtime.stop)

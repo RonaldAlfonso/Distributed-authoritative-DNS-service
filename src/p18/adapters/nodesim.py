@@ -109,11 +109,13 @@ class NodeSim:
         """Start a node from what its storage holds, as ``NodeRuntime.recover`` does. With ``snapshot`` (the pair
         ``take_snapshot`` returns) its state starts from that snapshot, in place of the store's own, and the log entries
         up to its index are not applied again."""
+        founder = self.incarnation[node_id] == 0  # the first start of a node is the creation of the group; any later start with blank files is a node that joins it
         self.incarnation[node_id] += 1
         self.boot[node_id] = self.t
         peers = tuple(i for i in self.ids if i != node_id)
-        config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, **self.node_options)
-        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster), **({"segment_size": self.segment_size} if self.segment_size else {}))
+        config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, bootstrap=founder,
+                                    **self.node_options)
+        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster), joining=not founder, **({"segment_size": self.segment_size} if self.segment_size else {}))
         if error is not None:
             if node_id in self.damaged:  # a scenario damaged these files: refusing to start is what must happen
                 self.start_errors.append({"t": self.t, "node": node_id, "code": error.code, "detail": error.detail})
