@@ -43,7 +43,8 @@ def wait_for(condition, timeout=10.0, step=0.02):
 
 
 class Cluster:
-    def __init__(self, size=3, **options):
+    def __init__(self, size=3, raft_config=FAST, **options):
+        self.raft_config = raft_config  # FAST is tight on purpose; a test that is about something else than elections may give a looser one
         self.net = LocalNet(seed=1)
         self.ids = ["n%d" % i for i in range(size)]
         self.runtimes = {}
@@ -52,7 +53,7 @@ class Cluster:
             self.runtimes[node_id] = self.build(node_id, **options)
 
     def build(self, node_id, **options):
-        config = nodemod.NodeConfig("local", node_id, tuple(i for i in self.ids if i != node_id), boot_ms=int(time.time() * 1000), raft=FAST, bootstrap=True)
+        config = nodemod.NodeConfig("local", node_id, tuple(i for i in self.ids if i != node_id), boot_ms=int(time.time() * 1000), raft=self.raft_config, bootstrap=True)
         runtime = NodeRuntime.recover(config, self.files[node_id], self.net.transport(node_id), dns_host="127.0.0.1", **options)
         self.net.add(node_id, runtime)
         return runtime

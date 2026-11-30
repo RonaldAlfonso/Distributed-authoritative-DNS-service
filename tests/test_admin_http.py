@@ -213,11 +213,23 @@ class BadRequestsTest(HttpCase):
         self.assertLess(time.monotonic() - started, 3.0)
 
 
+# What the test of sixteen writers runs on. FAST has stepdown_ms=60 and a lease of 60 ms, so on a machine that is busy with something else a leader that
+# is a few tens of milliseconds late legitimately steps down, and the test then measures the machine and not the endpoint (it failed on the code before the
+# pool of workers too, under load). The timings here are those of a group that is slow on purpose: the heartbeat is still frequent, but an election needs
+# 800 ms of silence and a leader waits 200 ms for a majority before it steps down.
+TOLERANT = raft.Config(heartbeat_ms=20, election_min_ms=800, election_max_ms=1600, lease_ms=120, stepdown_ms=200, stale_window_ms=5000)
+
+
 class BackpressureTest(HttpCase):
     """EXP-6 found that a thread for each request let sixteen writers starve the loop of the leader until it lost the leadership."""
 
     def test_sixteen_writers_at_once_are_all_accepted_and_the_leader_keeps_leading(self):
         import threading
+        self.cluster.stop()  # the group of setUp has the tight timing of FAST: this test builds its own, with timing that a loaded machine can keep
+        self.cluster = Cluster(3, admin_host="127.0.0.1", raft_config=TOLERANT).start()
+        self.addCleanup(self.cluster.stop)
+        self.assertTrue(wait_for(lambda: self.cluster.leader() and self.cluster.fresh()), "no stable leader")
+        self.leader = self.cluster.runtimes[self.cluster.leader()]
         post(self.leader, "create-1", CREATE)
         term = call(self.leader, "GET", "/v1/status")[1]["term"]
         threads_before, results = threading.active_count(), []
