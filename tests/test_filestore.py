@@ -1,9 +1,10 @@
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
-from p18.adapters.storage_fs import FsFileStore
+from p18.adapters.storage_fs import MAX_OPEN, FsFileStore
 from p18.adapters.storage_mem import MemFileStore
 
 
@@ -178,9 +179,175 @@ class FsFileStoreSyncTest(unittest.TestCase):
         self.assertEqual(self.synced, ["log"])
 
 
+class FsFileStoreDescriptorTest(unittest.TestCase):
+    """The descriptor that writes a file is the one that syncs it (the 'fsyncgate' lesson): a write-back error is reported to the descriptor that was open
+    when it happened, so an fsync on a descriptor opened afterwards would say that all is well for data that never reached the disk."""
+
+    def setUp(self):
+        self.root = temporary_root(self)
+        self.store = FsFileStore(self.root)
+        self.addCleanup(self.store.close)
+        self.opened, self.written, self.synced, self.closed, self.events = [], [], [], [], []
+        real_open, real_write, real_fsync, real_close = os.open, os.write, os.fsync, os.close
+
+        def spy_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if not flags & os.O_DIRECTORY:
+                self.opened.append((os.path.relpath(path, self.root), fd))
+            return fd
+
+        def spy_write(fd, data):
+            self.written.append(fd)
+            return real_write(fd, data)
+
+        def spy_fsync(fd):
+            self.synced.append(fd)
+            self.events.append(("fsync", fd))
+            return real_fsync(fd)
+
+        def spy_close(fd):
+            self.closed.append(fd)
+            self.events.append(("close", fd))
+            return real_close(fd)
+
+        for name, spy in (("open", spy_open), ("write", spy_write), ("fsync", spy_fsync), ("close", spy_close)):
+            patcher = mock.patch("p18.adapters.storage_fs.os." + name, side_effect=spy)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def descriptors_of(self, path):
+        return [fd for opened, fd in self.opened if opened == path.replace("/", os.sep)]
+
+    def test_the_descriptor_that_wrote_is_the_one_that_syncs(self):
+        self.store.append("log/1.seg", b"entry1")
+        self.store.flush("log/1.seg")
+        self.store.append("log/1.seg", b"entry2")
+        self.store.flush("log/1.seg")
+        (fd,) = self.descriptors_of("log/1.seg")  # opened once, for the whole life of the file in this store
+        self.assertEqual(self.written, [fd, fd])
+        self.assertEqual([f for f in self.synced if f == fd], [fd, fd])
+        self.assertEqual(self.store.read("log/1.seg"), b"entry1entry2")
+
+    def test_a_flush_without_a_write_in_this_store_opens_a_descriptor_and_syncs_it(self):
+        FsFileStore(self.root).append("hint", b"x")  # written by another store (a previous process)
+        self.opened.clear()
+        self.store.flush("hint")
+        (fd,) = self.descriptors_of("hint")
+        self.assertIn(fd, self.synced)
+
+    def test_a_write_that_is_short_is_finished(self):
+        real_write = os.write
+
+        def three_at_a_time(fd, data):
+            return real_write(fd, bytes(data[:3]))
+
+        with mock.patch("p18.adapters.storage_fs.os.write", side_effect=three_at_a_time):
+            self.store.append("log/1.seg", b"0123456789")
+        self.assertEqual(self.store.read("log/1.seg"), b"0123456789")
+
+    def test_many_files_never_hold_more_descriptors_than_the_bound(self):
+        for number in range(5 * MAX_OPEN):
+            self.store.append("log/%d.seg" % number, b"x")
+            self.assertLessEqual(self.store.open_descriptors(), MAX_OPEN)
+        self.assertEqual(len(self.store.list("log/")), 5 * MAX_OPEN)
+        self.assertEqual(len(self.closed), 5 * MAX_OPEN - MAX_OPEN)  # each one beyond the bound closed one
+        self.store.close()
+        self.assertEqual(self.store.open_descriptors(), 0)
+        self.assertEqual(sorted(self.closed), sorted(fd for _, fd in self.opened))  # all that were opened are closed: none leaked
+
+    def test_the_least_recently_used_descriptor_is_synced_before_it_is_closed(self):
+        for number in range(MAX_OPEN):
+            self.store.append("log/%d.seg" % number, b"x")
+        self.store.append("log/0.seg", b"y")  # the first file is in use again, so the second is the one that goes
+        (second,) = self.descriptors_of("log/1.seg")
+        self.assertNotIn(second, self.synced)
+        self.store.append("log/new.seg", b"z")
+        self.assertEqual([fd for fd in self.synced if fd == second], [second])
+        self.assertEqual([fd for fd in self.closed if fd == second], [second])
+        self.assertLess(self.events.index(("fsync", second)), self.events.index(("close", second)))  # synced first, then closed
+        self.assertEqual(self.store.read("log/1.seg"), b"x")  # and the file is as it was
+
+    def test_a_store_that_is_dropped_gives_its_descriptors_back(self):
+        import gc
+
+        store = FsFileStore(os.path.join(self.root, "other"))
+        for number in range(MAX_OPEN):
+            store.append("%d.seg" % number, b"x")
+        closed_before = len(self.closed)
+        del store
+        gc.collect()
+        self.assertEqual(len(self.closed) - closed_before, MAX_OPEN)
+
+    def test_appending_after_a_truncate_goes_to_the_new_end(self):
+        self.store.append("log/1.seg", b"abcdef")
+        self.store.truncate("log/1.seg", 2)
+        self.store.append("log/1.seg", b"XY")
+        self.store.flush("log/1.seg")
+        self.assertEqual(self.store.read("log/1.seg"), b"abXY")
+
+    def test_appending_after_a_replace_goes_to_the_new_file(self):
+        self.store.append("hardstate", b"old")
+        self.store.replace("hardstate", b"new")
+        self.store.append("hardstate", b"!")
+        self.assertEqual(self.store.read("hardstate"), b"new!")
+        self.assertEqual(self.store.list(""), ["hardstate"])
+
+    def test_appending_after_a_remove_makes_a_new_file(self):
+        self.store.append("log/1.seg", b"first")
+        self.store.remove("log/1.seg")
+        self.store.append("log/1.seg", b"second")
+        self.store.flush("log/1.seg")
+        self.assertEqual(self.store.read("log/1.seg"), b"second")
+
+    def test_a_remove_closes_the_descriptor(self):
+        self.store.append("log/1.seg", b"x")
+        (fd,) = self.descriptors_of("log/1.seg")
+        self.store.remove("log/1.seg")
+        self.assertIn(fd, self.closed)
+        self.assertEqual(self.store.open_descriptors(), 0)
+
+    def test_threads_writing_more_files_than_the_bound_lose_nothing(self):
+        files, per_file, writers = 3 * MAX_OPEN, 40, 6
+        errors = []
+
+        def write(first):
+            try:
+                for n in range(per_file):
+                    for number in range(first, files, writers):
+                        self.store.append("log/%d.seg" % number, b"%d:%d\n" % (number, n))
+                        if n % 10 == 0:
+                            self.store.flush("log/%d.seg" % number)
+            except BaseException as failure:  # noqa: BLE001 reported below, in the main thread
+                errors.append(failure)
+
+        threads = [threading.Thread(target=write, args=(first,)) for first in range(writers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        for number in range(files):
+            lines = self.store.read("log/%d.seg" % number).splitlines()
+            self.assertEqual(lines, [b"%d:%d" % (number, n) for n in range(per_file)])
+        self.assertLessEqual(self.store.open_descriptors(), MAX_OPEN)
+
+    def test_read_tail_returns_the_end_of_the_file_and_where_it_starts(self):
+        self.store.append("audit.log", b"0123456789")
+        self.assertEqual(self.store.read_tail("audit.log", 4), (6, b"6789"))
+        self.assertEqual(self.store.read_tail("audit.log", 10), (0, b"0123456789"))
+        self.assertEqual(self.store.read_tail("audit.log", 100), (0, b"0123456789"))
+        self.assertIsNone(self.store.read_tail("missing", 4))
+
+
 class MemFileStoreCrashTest(unittest.TestCase):
     def setUp(self):
         self.store = MemFileStore()
+
+    def test_read_tail_returns_the_end_of_the_file_and_where_it_starts(self):
+        self.store.append("audit.log", b"0123456789")
+        self.assertEqual(self.store.read_tail("audit.log", 4), (6, b"6789"))
+        self.assertEqual(self.store.read_tail("audit.log", 100), (0, b"0123456789"))
+        self.assertIsNone(self.store.read_tail("missing", 4))
 
     def test_flushed_content_survives_and_unflushed_appends_are_lost(self):
         self.store.append("log/1.seg", b"entry1")

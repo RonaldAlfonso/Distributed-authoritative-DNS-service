@@ -31,6 +31,16 @@ class MemFileStore:
         _check(path)
         return self._files.get(path)
 
+    def read_tail(self, path: str, size: int) -> Optional[tuple]:
+        """The last ``size`` bytes as ``(offset, data)``, where ``offset`` is where ``data`` starts in the file (0: all of it), or None if missing.
+        The same as ``FsFileStore.read_tail``: a file that is only appended to is read from its end."""
+        _check(path)
+        content = self._files.get(path)
+        if content is None:
+            return None
+        offset = max(0, len(content) - max(0, size))
+        return offset, content[offset:]
+
     def append(self, path: str, data: bytes) -> None:
         _check(path)
         self._files[path] = self._files.get(path, b"") + bytes(data)
