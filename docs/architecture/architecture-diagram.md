@@ -88,6 +88,7 @@ What the picture says:
 | The node as a process (`ray_node.py`) | **Raylet** and its worker pool | A process of its own for each node, started from the constructor arguments, with `num_cpus=0.25` of logical resources | [code]; one process per actor [measured] |
 | Names of the nodes (`RayTransport`, `get_actor`) | **GCS** | A registry that maps `p18-n0` to the live actor, and an error when the name is taken | [code]; "already taken" after a crash [measured, in scenarios] |
 | Restart of a dead node (`max_restarts=-1`) | **GCS** (actor manager) and **Raylet** | Noticing that the worker died, starting a new one with the same arguments, keeping the name. About 1.1 s of unavailability, and an empty memory | [measured] (prototype results section 2) |
+| Knowing that the node is a restart (`was_current_actor_reconstructed`) | **Core worker** of the actor | Because the arguments are the same, the node asks Ray whether it was started again. If so it is not a founder of the group: a restart with no files joins and does not vote until a leader has made it fresh | [code]; the consequence is scenario SC-15 |
 | Frames between nodes (`deliver.remote`) | **Actor call channel** | Moving a `bytes` frame to another process in 1 to 5 ms. No delivery guarantee: a frame sent to a dead actor is lost | [measured] (architecture 4.4) |
 | Method threads inside a node (`max_concurrency=32`) | **Core worker** of the actor | A pool of threads for incoming calls, so that `deliver` is not queued behind an `admin` call | [code]; reason in `ray_node.py` |
 | Calls that fail when a node dies (`max_task_retries=0`) | **Core worker** and **GCS** | An exception at the caller, and no silent re-execution. What exactly is raised, and when, is the [initial experiment](initial-experiment.md) | [code]; behavior under test |
@@ -138,8 +139,9 @@ sequenceDiagram
     P-)G: deliver.remote(frame) to n1: lost, nothing is held
     Note over P: the group keeps its majority. n1 is silent: the leader's lease and the regimes of n0 and n2 do not change
     G->>N: starts a new worker with the same spec (max_restarts=-1), about 1.1 s
+    N->>G: was_current_actor_reconstructed? yes, so not a founder of the group
     N->>D: NodeRuntime.recover: read hard state, log, snapshot, hint
-    Note over N: Starting, then Stale. It does not answer as Fresh yet
+    Note over N: Starting, then Stale. It does not answer as Fresh yet. With no files it is joining: it does not vote until a leader has made it fresh
     P-)N: heartbeat with the commit index (peer handles are looked up again after 1 s)
     Note over N: catches up, holds a valid lease: Fresh
 ```
