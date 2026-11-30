@@ -38,13 +38,13 @@ class SinkTest(unittest.TestCase):
     def test_without_a_path_events_stay_in_memory(self):
         sink = JsonlSink(None, clock=lambda: 1.0)
         sink.log({"event": "role", "node": "n1"})
-        self.assertEqual(sink.records, [{"t": 1.0, "event": "role", "node": "n1"}])
+        self.assertEqual(list(sink.records), [{"t": 1.0, "event": "role", "node": "n1"}])
 
     def test_metrics_are_counted_not_written(self):
         sink = JsonlSink(None)
         for _ in range(3):
             sink.metric("entry_applied", 1, {"node": "n0"})
-        self.assertEqual((sink.totals["entry_applied"], sink.records), (3, []))
+        self.assertEqual((sink.totals["entry_applied"], list(sink.records)), (3, []))
 
     def test_a_sink_never_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
