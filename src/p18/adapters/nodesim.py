@@ -109,11 +109,13 @@ class NodeSim:
         """Start a node from what its storage holds, as ``NodeRuntime.recover`` does. With ``snapshot`` (the pair
         ``take_snapshot`` returns) its state starts from that snapshot, in place of the store's own, and the log entries
         up to its index are not applied again."""
+        founder = self.incarnation[node_id] == 0  # the first start of a node is the creation of the group; any later start with blank files is a node that joins it
         self.incarnation[node_id] += 1
         self.boot[node_id] = self.t
         peers = tuple(i for i in self.ids if i != node_id)
-        config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, **self.node_options)
-        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster), **({"segment_size": self.segment_size} if self.segment_size else {}))
+        config = nodemod.NodeConfig(self.cluster, node_id, peers, boot_ms=int(self.t) + self.incarnation[node_id], key=self.key, raft=self.cfg, bootstrap=founder,
+                                    **self.node_options)
+        recovered, error = recover(self.files[node_id], Meta(node_id, self.cluster), joining=not founder, **({"segment_size": self.segment_size} if self.segment_size else {}))
         if error is not None:
             if node_id in self.damaged:  # a scenario damaged these files: refusing to start is what must happen
                 self.start_errors.append({"t": self.t, "node": node_id, "code": error.code, "detail": error.detail})
@@ -379,6 +381,23 @@ class NodeSim:
         self._do(node_id, self._handle(node_id, request))
         self._after_event(node_id)
         return req_id
+
+    def admin_many(self, node_id, requests, principal="admin"):
+        """Send several administrative requests as the loop of a node takes them when it finds them waiting together: one batch, one write of the
+        log. ``requests`` is a list of ``(op, op_id)``. Returns the request IDs, or None if the node is down or paused."""
+        if not self.is_up(node_id) or node_id in self.paused:
+            return None
+        from p18.core import ops
+
+        batch, ids = [], []
+        for op, op_id in requests:
+            self.next_req += 1
+            self.requests[self.next_req] = (op_id, principal, ops.digest(op))
+            batch.append(nodemod.AdminRequest(self.local(node_id), self.next_req, principal, op_id, op, int(self.t)))
+            ids.append(self.next_req)
+        self._do(node_id, self._handle(node_id, nodemod.AdminBatch(self.local(node_id), tuple(batch))))
+        self._after_event(node_id)
+        return ids
 
     def read(self, node_id, what="status", zone=None):
         """Read a node's status or zones now. Returns the data, or None if the node is down or paused. A node that refused to start on its

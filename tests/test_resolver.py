@@ -189,6 +189,15 @@ class PositiveAnswerTest(unittest.TestCase):
         reply = ask(self.view, "www.example.com.", TYPE_ANY)
         self.assertEqual(sorted(r.rtype for r in reply.answers), [TYPE_A, TYPE_A, TYPE_TXT])
 
+    def test_any_answers_in_the_same_order_whatever_the_order_the_zone_was_built_in(self):
+        """Replicas that hold the same version may have built the zone by different paths (the log, a snapshot): their answers must be the same."""
+        head = "$ORIGIN example.com.\n$TTL 60\n@ SOA ns1 admin 1 1 1 1 1\n@ NS ns1\nns1 A 192.0.2.1\n"
+        one = view_of(head + 'w TXT "x"\nw A 192.0.2.2\nw AAAA 2001:db8::2\n')
+        other = view_of(head + 'w AAAA 2001:db8::2\nw A 192.0.2.2\nw TXT "x"\n')
+        first, second = ask(one, "w.example.com.", TYPE_ANY), ask(other, "w.example.com.", TYPE_ANY)
+        self.assertEqual([r.rtype for r in first.answers], [TYPE_A, TYPE_TXT, TYPE_AAAA])
+        self.assertEqual([r.rtype for r in first.answers], [r.rtype for r in second.answers])
+
     def test_the_nearest_zone_answers(self):
         sub = "$ORIGIN www.example.com.\n$TTL 60\n@ SOA ns1 admin 1 1 1 1 1\n@ NS ns1\nns1 A 192.0.2.99\nx A 192.0.2.100\n"
         view = view_of(EXAMPLE, sub)

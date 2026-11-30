@@ -23,6 +23,12 @@ class GeneratorTest(unittest.TestCase):
                 scenario, error = parse_scenario(chaos.generate(seed, nodes))
                 self.assertIsNone(error, "seed %d nodes %d" % (seed, nodes))
 
+    def test_a_group_of_fewer_than_three_nodes_is_refused_with_a_clear_error(self):
+        for nodes in (0, 1, 2, -1):
+            with self.subTest(nodes=nodes), self.assertRaises(ValueError) as caught:
+                chaos.generate(1, nodes)
+            self.assertEqual(str(caught.exception), "chaos needs at least 3 nodes")
+
     def test_the_same_seed_gives_the_same_file_and_others_differ(self):
         self.assertEqual(chaos.generate(7, 5), chaos.generate(7, 5))
         self.assertNotEqual(chaos.generate(7, 5)["faults"], chaos.generate(8, 5)["faults"])

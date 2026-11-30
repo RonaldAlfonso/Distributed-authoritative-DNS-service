@@ -20,8 +20,11 @@ signed, so it shows a casual change, not one by someone who controls the node an
 changes it cannot show at all: removing whole records from the end, and changing the last record, which has no next
 line to witness it.
 
-A last line with no line feed is a write that a crash interrupted. Since the record is flushed before the answer,
-that request was never answered, so the writer cuts the line off when the node starts (``read_tail``).
+A last line with no line feed is a write that a crash interrupted. Since the record of a write is flushed before the
+answer, that request was never answered, so the writer cuts the line off when the node starts (``read_tail``). The
+record of a read is flushed lazily (``adapters.audit_log``), so a power cut can also cut off the reads of the last second.
+
+``read_tail`` is given the end of the file or all of it, and in both cases the buffer must start at a line boundary.
 
 Pure functions: the endpoint (A4) gathers the fields, and the file goes through the ``FileStore`` port.
 """

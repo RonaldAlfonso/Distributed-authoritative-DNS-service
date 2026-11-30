@@ -7,6 +7,7 @@ touches no disk and sends nothing:
     Tick(now_ms)                          the loop checks every deadline
     Frame(now_ms, data)                   a frame arrived from a peer
     AdminRequest(...)                     an operation from the administrative path, already authenticated
+    AdminBatch(now_ms, requests)          the requests the loop found waiting, taken together (group commit)
     AdminRead(...)                        a read of the node's status or zones
 
     Send(dst, frame)                      give the frame to the transport
@@ -20,8 +21,8 @@ state that applies committed entries (``state.ReplicatedState``) and the frame c
 
 **Administrative writes** (DS-03 4.2, 4.3; architecture 3.4). Only the leader takes them, and only once it
 has committed an entry of its own term (``ready``). It first looks the ID up in the table and in the
-entries appended but not yet applied, so a retry gets the recorded outcome. A new request is appended and
-replicated, and its reply is sent when the entry is applied, as Accepted or Rejected. If the node stops
+entries appended but not yet applied, so a retry gets the recorded outcome. New requests are appended and
+replicated, those of one batch as one write of the log and one frame to each peer, and a reply is sent when the entry is applied, as Accepted or Rejected. If the node stops
 being leader, or the entry does not apply within ``admin_timeout_ms``, the reply is Unknown, and the
 client retries with the same ID.
 
@@ -70,6 +71,7 @@ class NodeConfig:
     snapshot_every: int = 1000  # entries applied since the last snapshot that make the node take one (DS-03 6.4); 0: never
     log_keep: int = 1000  # entries before the newest snapshot that stay in the log, so that a node a little behind needs no snapshot
     hint_every_ms: int = 1000  # tau: the longest between two writes of the hint while the node is fresh (DS-03 6.3)
+    bootstrap: bool = False  # this node is one of the founders of the group, created with it. Any other node that starts with empty files is joining (DS-03 6.5)
 
 
 # --- events --------------------------------------------------------------------------------------
@@ -106,6 +108,16 @@ class AdminRequest:
     op_id: str
     op: ops.Operation
     wall_ms: int  # the runtime's wall clock: stored in the entry as ``at``
+
+
+@dataclass(frozen=True, slots=True)
+class AdminBatch:
+    """The administrative requests the loop found waiting when it looked, in the order they came. They are decided one by one, as if each had come
+    alone, but what they add to the log is written to disk once and sent to each peer once: the cost of a write that waits for the disk and the
+    network is paid by the batch, not by each request. A batch of one is a request."""
+
+    now_ms: float
+    requests: tuple
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +217,21 @@ class NodeCore:
         self.state = state if state is not None else ReplicatedState()
         if self.state.last_applied != restored.applied:
             raise ValueError("the restored log says %d entries are applied, but the state holds %d" % (restored.applied, self.state.last_applied))
-        self.sender = msg.Sender(config.cluster, config.node_id, config.boot_ms, config.key)
+        meta = getattr(storage, "meta", None)
+        # What the files say, not what the configuration says: a node does not become a founder by a restart. A group of one has no leader that could bring
+        # a node up to date, so nothing can be joining in it.
+        self.joining = bool(meta is not None and meta.joining and config.peers)
+        self.boot_ms = config.boot_ms
+        if meta is not None:
+            # The peers drop the frames of an incarnation older than the one they know, and they tell incarnations apart by this number, taken from
+            # the wall clock. A host whose clock went back would start with a number the peers take for an old process, and everything it sent would
+            # be dropped while it kept answering as if all were well. So each start is after the last one, which the files remember (``meta``), and
+            # after the last wall time the previous process reached (the hint).
+            after = max(meta.boot_ms, -1 if last_current_ms is None else last_current_ms)
+            self.boot_ms = max(config.boot_ms, after + 1)
+            if self.boot_ms != meta.boot_ms:
+                storage.update_meta(boot_ms=self.boot_ms)
+        self.sender = msg.Sender(config.cluster, config.node_id, self.boot_ms, config.key)
         self.tracker = msg.PeerTracker()
         self.storage = storage
         self.on_state_replaced = None  # called with the new state after a snapshot from the leader replaced it (the simulator watches the state)
@@ -218,7 +244,7 @@ class NodeCore:
             self._last_snapshot = indexes[-1]
         self._hint_at: float | None = None
         self._hint_fresh = False
-        self.raft = raft.RaftNode(config.node_id, config.peers, config.raft, storage, rand, self._apply, restored, snapshots=_Snapshots(self))
+        self.raft = raft.RaftNode(config.node_id, config.peers, config.raft, storage, rand, self._apply, restored, snapshots=_Snapshots(self), joining=self.joining)
         self.counters: Counter = Counter()
         self.divergent: set = set()
         self._waiters: dict[int, _Waiter] = {}
@@ -271,7 +297,9 @@ class NodeCore:
             elif isinstance(event, Frame):
                 self._on_frame(event.now_ms, event.data)
             elif isinstance(event, AdminRequest):
-                self._on_admin(event)
+                self._on_admin(event.now_ms, (event,))
+            elif isinstance(event, AdminBatch):
+                self._on_admin(event.now_ms, event.requests)
             elif isinstance(event, AdminRead):
                 self._on_read(event)
             elif isinstance(event, SnapshotPrepared):
@@ -291,6 +319,10 @@ class NodeCore:
 
     def _on_tick(self, now: float) -> None:
         self._send_all(self.raft.tick(now), now)
+        if self.joining and not self.raft.joining:
+            self.storage.update_meta(joining=False)  # after the vote it gave up (raft wrote it): a restart must not make the node join again
+            self.joining = False
+            self.sink.log({"event": "joined", "node": self.cfg.node_id, "term": self.raft.term, "last_applied": self.raft.last_applied})
         for index, waiter in list(self._waiters.items()):
             if now >= waiter.deadline:
                 del self._waiters[index]
@@ -325,40 +357,62 @@ class NodeCore:
             self._check_digests(message.digests, now)
         self._send_all(sends, now)
 
-    def _on_admin(self, request: AdminRequest) -> None:
-        now, r = request.now_ms, self.raft
-        if r.role != raft.LEADER:
-            if r.leader_id:
-                return self._reply(request.req_id, AdminOutcome("refused", "not_leader", leader=r.leader_id), request.op_id)
-            return self._reply(request.req_id, AdminOutcome("refused", "no_leader"), request.op_id)
-        if r.commit_index < r.term_start_index:
-            return self._reply(request.req_id, AdminOutcome("refused", "not_ready"), request.op_id)
-        command, problem = make_operation_command(request.op_id, request.principal, request.wall_ms, request.op)
-        if problem is not None:
-            return self._reply(request.req_id, AdminOutcome("refused", "malformed", detail=problem), request.op_id)
-        if len(encode_entry(r._last_index() + 1, r.term, command)) > self.cfg.max_entry_bytes:
-            return self._reply(request.req_id, AdminOutcome("refused", "too_large"), request.op_id)
-        digest = ops.digest(request.op)
-        seen = self.state.lookup(request.op_id)
-        if seen is not None:
-            if seen.principal == request.principal and seen.digest == digest:
-                outcome = AdminOutcome("accepted" if seen.accepted else "rejected", seen.code, seen.version, seen.index, duplicate=True)
-                return self._reply(request.req_id, outcome, request.op_id)
-            return self._reply(request.req_id, AdminOutcome("refused", "id_reused"), request.op_id)
-        for op_id, principal, other in self._unapplied():
-            if op_id == request.op_id:
-                if principal == request.principal and other == digest:
-                    return self._reply(request.req_id, AdminOutcome("unknown", "unknown", detail="the same request is already in the log"), request.op_id)
-                return self._reply(request.req_id, AdminOutcome("refused", "id_reused"), request.op_id)
-        expected = r._last_index() + 1
-        # The waiter goes in first: in a group of one the entry commits, and is applied, inside ``propose``.
-        self._waiters[expected] = _Waiter(request.req_id, request.op_id, request.principal, now + self.cfg.admin_timeout_ms)
-        index, sends = r.propose(now, command_to_bytes(command))
+    def _on_admin(self, now: float, requests) -> None:
+        r = self.raft
+        if r.role != raft.LEADER or r.commit_index < r.term_start_index:
+            for request in requests:
+                if r.role != raft.LEADER:
+                    outcome = AdminOutcome("refused", "not_leader", leader=r.leader_id) if r.leader_id else AdminOutcome("refused", "no_leader")
+                else:
+                    outcome = AdminOutcome("refused", "not_ready")
+                self._reply(request.req_id, outcome, request.op_id)
+            return
+        pending = None  # the operations in the log that are not applied yet, read once for the whole batch and added to as the batch grows
+        taken = []  # (request, command) of what the batch appends
+        for request in requests:
+            command, problem = make_operation_command(request.op_id, request.principal, request.wall_ms, request.op)
+            if problem is not None:
+                self._reply(request.req_id, AdminOutcome("refused", "malformed", detail=problem), request.op_id)
+                continue
+            if len(encode_entry(r._last_index() + 1 + len(taken), r.term, command)) > self.cfg.max_entry_bytes:
+                self._reply(request.req_id, AdminOutcome("refused", "too_large"), request.op_id)
+                continue
+            digest = ops.digest(request.op)
+            seen = self.state.lookup(request.op_id)
+            if seen is not None:
+                if seen.principal == request.principal and seen.digest == digest:
+                    outcome = AdminOutcome("accepted" if seen.accepted else "rejected", seen.code, seen.version, seen.index, duplicate=True)
+                    self._reply(request.req_id, outcome, request.op_id)
+                else:
+                    self._reply(request.req_id, AdminOutcome("refused", "id_reused"), request.op_id)
+                continue
+            if pending is None:
+                pending = {op_id: (principal, other) for op_id, principal, other in self._unapplied()}
+            earlier = pending.get(request.op_id)
+            if earlier is not None:
+                if earlier == (request.principal, digest):
+                    self._reply(request.req_id, AdminOutcome("unknown", "unknown", detail="the same request is already in the log"), request.op_id)
+                else:
+                    self._reply(request.req_id, AdminOutcome("refused", "id_reused"), request.op_id)
+                continue
+            pending[request.op_id] = (request.principal, digest)
+            taken.append((request, command))
+        if not taken:
+            return
+        first = r._last_index() + 1
+        # The waiters go in first: in a group of one the entry commits, and is applied, inside ``propose_many``.
+        for k, (request, _) in enumerate(taken):
+            self._waiters[first + k] = _Waiter(request.req_id, request.op_id, request.principal, now + self.cfg.admin_timeout_ms)
+        index, sends = r.propose_many(now, [command_to_bytes(command) for _, command in taken])
         if index is None:
-            del self._waiters[expected]
-            return self._reply(request.req_id, AdminOutcome("refused", "not_leader"), request.op_id)
-        self._count("admin_appended")
-        self._log_op("appended", request.op_id, principal=request.principal, index=index, term=self.raft.term)
+            for k, (request, _) in enumerate(taken):
+                del self._waiters[first + k]
+                self._reply(request.req_id, AdminOutcome("refused", "not_leader"), request.op_id)
+            return
+        self._count("admin_batch")
+        for k, (request, _) in enumerate(taken):
+            self._count("admin_appended")
+            self._log_op("appended", request.op_id, principal=request.principal, index=first + k, term=r.term)
         self._send_all(sends, now)
 
     def _on_read(self, request: AdminRead) -> None:
@@ -380,6 +434,7 @@ class NodeCore:
                 "leader": self.raft.leader_id,
                 "regime": regime(view, now).value,
                 "starting": self._starting,
+                "joining": self.joining,
                 "commit_index": self.raft.commit_index,
                 "last_index": self.raft.last_index(),
                 "last_applied": self.raft.last_applied,
@@ -501,8 +556,12 @@ class NodeCore:
         wire = tuple((message.prev_index + 1 + k, e.term, command_from_bytes(e.command)) for k, e in enumerate(entries))
         if any(command.malformed for _, _, command in wire):
             return None  # the log holds an entry nobody can read: it is not sent, and the caller counts it
+        # The zone hashes ride on the heartbeats, which carry no entries, and not on the messages that carry them: a node that is being sent entries is
+        # behind, and its hashes would be compared at other versions and ignored (``_check_digests``). With 64 zones the hashes are 7 KB, more than
+        # most entries, and every write sent them to every peer.
+        digests = () if wire else tuple(self.state.digests()[: msg.MAX_DIGESTS])
         return msg.AppendEntries(message.term, message.leader, message.prev_index, message.prev_term, wire, message.commit,
-                                 message.ready, round(message.sent_at * 1000), tuple(self.state.digests()[: msg.MAX_DIGESTS]))
+                                 message.ready, round(message.sent_at * 1000), digests)
 
     def _send_all(self, sends, now: float) -> None:
         for dst, message in sends:
@@ -612,7 +671,9 @@ class NodeCore:
             return
         r = self.raft
         self.storage.save_snapshot_bytes(event.index, event.data)
-        self._last_snapshot, self._latest_snapshot = event.index, None
+        # The bytes just written are the newest snapshot, and this node holds them: to send them to a follower it need not read the file and decode
+        # the whole body again, which for a large state held the loop for a second or more (``_Snapshots.latest``).
+        self._last_snapshot, self._latest_snapshot = event.index, (event.index, event.term, event.data)
         keep = max(0, event.index - self.cfg.log_keep)
         r.compact(keep)
         if hasattr(self.storage, "compact"):

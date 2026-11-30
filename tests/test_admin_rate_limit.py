@@ -80,7 +80,7 @@ class RateLimitedNodeTest(unittest.TestCase):
     def setUp(self):
         self.now = [T * 1000]  # the node's wall clock, in milliseconds
         self.files = MemFileStore()
-        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST, bootstrap=True)
         self.runtime = NodeRuntime.recover(config, self.files, LocalNet().transport("n0"), admin_host="127.0.0.1",
                                            admin_keys=KEYS, wall=lambda: self.now[0])
         self.runtime.start()

@@ -36,7 +36,7 @@ while True:
 print(sent)
 """
 
-HTTP_FLOODER = """
+HTTP_FLOODER = r"""
 import json, socket, sys, threading, time
 port, seconds, rate, zone = int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 threads, counts, lock = int(sys.argv[5]), {}, threading.Lock()

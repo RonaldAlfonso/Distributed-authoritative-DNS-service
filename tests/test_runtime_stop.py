@@ -56,7 +56,7 @@ def get(url):
 class StoppedNodeTest(unittest.TestCase):
     def start(self, break_with=KeyError("zone")):
         self.sink = Sink()
-        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
         self.runtime = NodeRuntime.recover(config, MemFileStore(), None, sink=self.sink, dns_host="127.0.0.1", admin_host="127.0.0.1")
         self.addCleanup(self.runtime.stop)
         self.runtime.start()
@@ -106,7 +106,7 @@ class StoppedNodeTest(unittest.TestCase):
         real = self.runtime._core.handle
 
         def hang_then_die(event):
-            if isinstance(event, nodemod.AdminRequest):
+            if isinstance(event, (nodemod.AdminRequest, nodemod.AdminBatch)):
                 blocked.set()
                 time.sleep(0.2)
                 raise KeyError("while handling a request")
@@ -134,10 +134,118 @@ class StoppedNodeTest(unittest.TestCase):
         self.assertIn("stopped", body)
 
 
+class CleanStopTest(unittest.TestCase):
+    """After ``stop()`` a node answers at once that it has stopped, as one that an error stopped does. It used to leave a caller waiting for the whole of
+    its timeout, and ``stop()`` before ``start()`` raised."""
+
+    def build(self, **options):
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
+        self.files = MemFileStore()
+        runtime = NodeRuntime.recover(config, self.files, None, **options)
+        self.addCleanup(runtime.stop)
+        return runtime
+
+    def started(self, **options):
+        runtime = self.build(**options)
+        runtime.start()
+        self.assertTrue(wait_for(lambda: runtime._core.raft.role == raft.LEADER))
+        return runtime
+
+    def test_stop_before_start_does_not_raise_and_can_be_repeated(self):
+        runtime = self.build(dns_host="127.0.0.1", admin_host="127.0.0.1")
+        runtime.stop()
+        runtime.stop()
+        self.assertEqual(runtime.stopped_reason, "stopped")
+
+    def test_a_write_after_a_clean_stop_is_refused_at_once(self):
+        runtime = self.started()
+        self.assertEqual(runtime.admin(create(), "before").status, "accepted")
+        runtime.stop()
+        started = time.monotonic()
+        outcome = runtime.admin(create(), "after", timeout=10.0)
+        self.assertLess(time.monotonic() - started, 1.0, "the caller waited for its timeout")
+        self.assertEqual((outcome.status, outcome.code), ("refused", "not_ready"))
+        self.assertIn("stopped", outcome.detail)
+
+    def test_a_read_after_a_clean_stop_answers_at_once(self):
+        runtime = self.started()
+        runtime.stop()
+        started = time.monotonic()
+        status = runtime.read("status", timeout=10.0)
+        self.assertEqual((status["node"], status["role"], status["stopped"]), ("n0", None, "stopped"))
+        self.assertIsNone(runtime.read("zone", parse_name("example.com.")[0], timeout=10.0))
+        self.assertIsNone(runtime.read("op", op_id="x", timeout=10.0))
+        self.assertLess(time.monotonic() - started, 1.0, "a read waited for its timeout")
+
+    def test_a_fault_after_a_clean_stop_answers_at_once_and_does_not_claim_success(self):
+        from p18.adapters.faults import Faults
+
+        runtime = self.started(faults=Faults(lambda: time.monotonic() * 1000.0))
+        runtime.stop()
+        started = time.monotonic()
+        answer = runtime.fault({"do": "corrupt", "zone": "example.com.", "name": "www.example.com.", "value": "192.0.2.1"}, timeout=10.0)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertFalse(answer["ok"])
+        self.assertIn("stopped", answer["error"])
+
+    def test_what_is_waiting_when_the_node_is_stopped_is_told_at_once(self):
+        runtime = self.build()  # never started: nobody takes the requests, so they wait until the stop
+        results = {}
+        calls = {
+            "admin": lambda: runtime.admin(create(), "waiting", timeout=10.0),
+            "read": lambda: runtime.read("status", timeout=10.0),
+            "fault": lambda: runtime._in_loop(lambda: None, 10.0),
+        }
+        threads = [threading.Thread(target=lambda name=name: results.__setitem__(name, calls[name]())) for name in calls]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.3)  # they are all waiting now
+        self.assertEqual(results, {})
+        started = time.monotonic()
+        runtime.stop()
+        for thread in threads:
+            thread.join(5.0)
+        self.assertLess(time.monotonic() - started, 3.0, "the callers were left waiting for their timeouts")
+        self.assertEqual(results["admin"].status, "unknown")  # it may have been appended: the ID resolves it
+        self.assertIn("stopped", results["admin"].detail)
+        self.assertIn("stopped", results["fault"])
+
+    def test_a_node_on_the_file_system_gives_its_descriptors_back_when_it_stops(self):
+        import tempfile
+
+        from p18.adapters.storage_fs import FsFileStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            files = FsFileStore(directory + "/node")
+            config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
+            runtime = NodeRuntime.recover(config, files, None)
+            runtime.start()
+            self.addCleanup(runtime.stop)
+            self.assertTrue(wait_for(lambda: runtime._core.raft.role == raft.LEADER))
+            self.assertEqual(runtime.admin(create(), "z").status, "accepted")
+            self.assertGreater(files.open_descriptors(), 0)  # the segment of the log is open for appending
+            runtime.stop()
+            self.assertEqual(files.open_descriptors(), 0)
+
+    def test_a_node_that_an_error_stopped_keeps_its_reason(self):
+        runtime = self.started()
+        runtime._fatal(KeyError("a defect"))
+        runtime.stop()
+        self.assertIn("KeyError", runtime.stopped_reason)
+
+    def test_a_fault_that_returns_nothing_is_still_a_success_on_a_running_node(self):
+        from p18.adapters.faults import Faults
+
+        runtime = self.started(faults=Faults(lambda: time.monotonic() * 1000.0))
+        self.assertEqual(runtime.admin(create(), "z").status, "accepted")
+        answer = runtime.fault({"do": "corrupt", "zone": "example.com.", "name": "www.example.com.", "value": "192.0.2.1"})
+        self.assertTrue(answer["ok"], answer)
+
+
 class WakeTest(unittest.TestCase):
     def test_a_request_is_taken_without_waiting_for_the_next_tick(self):
         """The loop waited for a frame and looked at the administrative queue only at the tick, so a status read cost a whole tick."""
-        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
         runtime = NodeRuntime.recover(config, MemFileStore(), None, tick_ms=200.0)  # a tick every 200 ms
         self.addCleanup(runtime.stop)
         runtime.start()

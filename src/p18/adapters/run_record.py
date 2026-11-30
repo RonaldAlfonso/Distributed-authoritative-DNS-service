@@ -8,7 +8,10 @@
         metrics.json         the numbers of section 8.1 read from the history
         verdict.json         each invariant and each check with pass or fail and the evidence, and the conditions of the run
 
-Nothing is written outside ``run_dir`` and nothing is replaced: a run asks for a directory that is new.
+Nothing is written outside ``run_dir`` and nothing is replaced: a run asks for a directory that is new, or empty. ``check_new`` raises ``FileExistsError`` for a
+directory that already holds any file a run writes, and ``write_run`` calls it before it writes the first one, so the evidence of an earlier run is never
+overwritten and two runs are never mixed in one directory. (The events of the nodes of a run on Ray are opened in append mode by the nodes themselves, so
+that runner checks them at its start too, ``any_events``.)
 """
 from __future__ import annotations
 
@@ -25,14 +28,30 @@ from p18.core.scenario_judge import INVARIANTS
 from p18.core.scenario_metrics import metrics
 
 
+RUN_FILES = ("scenario.json", "faults.jsonl", "history.jsonl", "metrics.json", "verdict.json")
+
+
+def check_new(run_dir: str, events=(), any_events: bool = False) -> None:
+    """Raise ``FileExistsError`` if ``run_dir`` already holds a file that a run writes there: the files above, ``events-<node>.jsonl`` for each node in
+    ``events``, and with ``any_events`` every ``events-*.jsonl``. A directory that does not exist, or is empty, is fine."""
+    try:
+        present = set(os.listdir(run_dir))
+    except FileNotFoundError:
+        return
+    wanted = set(RUN_FILES) | {"events-%s.jsonl" % node for node in events}
+    found = sorted(name for name in present if name in wanted or (any_events and name.startswith("events-") and name.endswith(".jsonl")))
+    if found:
+        raise FileExistsError("%s already holds %s: a run asks for a directory that is new, and does not replace what an earlier run left" % (run_dir, ", ".join(found)))
+
+
 def _dump(path: str, obj) -> None:
-    with open(path, "w", encoding="utf-8") as out:
+    with open(path, "x", encoding="utf-8") as out:  # "x": never replace a file, even if one appeared since the check
         json.dump(obj, out, indent=2, sort_keys=True, default=str)
         out.write("\n")
 
 
 def _lines(path: str, rows) -> None:
-    with open(path, "w", encoding="utf-8") as out:
+    with open(path, "x", encoding="utf-8") as out:
         for row in rows:
             out.write(json.dumps(row, sort_keys=True, default=str) + "\n")
 
@@ -81,7 +100,9 @@ def verdict(history, report, level: int, extra: dict | None = None) -> dict:
 
 def write_run(run_dir: str, scenario, history, report, level: int, events: dict | None = None, extra: dict | None = None) -> dict:
     """Write the files of a run into a new directory and return the verdict. ``events`` is ``{node: [record, ...]}`` for sinks
-    that kept their events in memory; sinks that write files have already put them in ``run_dir``."""
+    that kept their events in memory; sinks that write files have already put them in ``run_dir``. Raises ``FileExistsError``, before it writes
+    anything, if the directory already holds a file of a run."""
+    check_new(run_dir, events or ())
     os.makedirs(run_dir, exist_ok=True)
     _dump(os.path.join(run_dir, "scenario.json"), dataclasses.asdict(scenario))
     _lines(os.path.join(run_dir, "faults.jsonl"), history.faults)

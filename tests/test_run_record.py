@@ -38,13 +38,13 @@ class SinkTest(unittest.TestCase):
     def test_without_a_path_events_stay_in_memory(self):
         sink = JsonlSink(None, clock=lambda: 1.0)
         sink.log({"event": "role", "node": "n1"})
-        self.assertEqual(sink.records, [{"t": 1.0, "event": "role", "node": "n1"}])
+        self.assertEqual(list(sink.records), [{"t": 1.0, "event": "role", "node": "n1"}])
 
     def test_metrics_are_counted_not_written(self):
         sink = JsonlSink(None)
         for _ in range(3):
             sink.metric("entry_applied", 1, {"node": "n0"})
-        self.assertEqual((sink.totals["entry_applied"], sink.records), (3, []))
+        self.assertEqual((sink.totals["entry_applied"], list(sink.records)), (3, []))
 
     def test_a_sink_never_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -322,6 +322,54 @@ class RunDirectoryTest(unittest.TestCase):
             self.assertTrue(events and all({"t", "event", "node"} <= set(e) for e in events))
             metrics_file = json.loads(Path(run_dir, "metrics.json").read_text())
             self.assertEqual(len(metrics_file["recoveries"]), 1)
+
+    def test_a_directory_that_holds_the_files_of_a_run_is_refused_and_nothing_is_replaced(self):
+        from p18.adapters.run_record import RUN_FILES, check_new, write_run
+
+        sc = scenario("sc-01-follower-restart.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = os.path.join(tmp, "run")
+            run_scenario(sc, run_dir)
+            before = {name: Path(run_dir, name).read_bytes() for name in os.listdir(run_dir)}
+            with self.assertRaises(FileExistsError) as refused:
+                run_scenario(sc, run_dir)  # again, into the same directory
+            self.assertIn("verdict.json", str(refused.exception))
+            self.assertIn("a run asks for a directory that is new", str(refused.exception))
+            with self.assertRaises(FileExistsError):
+                write_run(run_dir, sc, history(), Report("x"), 2)
+            self.assertEqual({name: Path(run_dir, name).read_bytes() for name in os.listdir(run_dir)}, before)  # not a byte changed
+            for name in RUN_FILES:  # any one of the files is enough
+                with self.subTest(name):
+                    only = os.path.join(tmp, "only-" + name)
+                    os.makedirs(only)
+                    Path(only, name).write_text("from an earlier run")
+                    with self.assertRaises(FileExistsError):
+                        check_new(only)
+                    self.assertEqual(Path(only, name).read_text(), "from an earlier run")
+
+    def test_a_directory_that_is_new_or_empty_or_holds_other_files_is_fine(self):
+        from p18.adapters.run_record import check_new
+
+        with tempfile.TemporaryDirectory() as tmp:
+            check_new(os.path.join(tmp, "missing"))
+            check_new(tmp)
+            Path(tmp, "notes.txt").write_text("not a file of a run")
+            check_new(tmp)
+            Path(tmp, "events-n0.jsonl").write_text("{}\n")  # the event files of the nodes are written by the nodes before the run is recorded
+            check_new(tmp)
+            with self.assertRaises(FileExistsError):
+                check_new(tmp, events=["n0"])  # the simulator writes them itself: a file of an earlier run is in the way
+            with self.assertRaises(FileExistsError):
+                check_new(tmp, any_events=True)  # the Ray runner has the nodes append to them, so any old one would be mixed in
+
+    def test_a_run_on_ray_is_refused_before_it_starts_not_after_it_ends(self):
+        from p18.adapters.scenario_ray import run_scenario_ray
+
+        sc = scenario("sc-01-follower-restart.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "events-n0.jsonl").write_text("{}\n")
+            with self.assertRaises(FileExistsError):
+                run_scenario_ray(sc, tmp)  # needs no Ray: the directory is checked first
 
     def test_a_failing_run_says_which_check_failed(self):
         bad = parse_scenario({"name": "bad", "nodes": 3, "seed": 1, "end": 2000, "setup": [{"at": 0, "do": "create_zone", "zone": "example.test."}],

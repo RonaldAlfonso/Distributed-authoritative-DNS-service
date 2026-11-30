@@ -12,6 +12,23 @@ def enc(value):
 
 
 class EdgeTest(unittest.TestCase):
+    def test_the_path_of_a_problem_is_the_same_for_every_kind_of_leaf(self):
+        """The path is built on the way out of the check, and the common leaves are checked in the loop of their container: both ways must say where."""
+        cases = {
+            "an integer in a list": ([1, 2 ** 63], "$[1]: integer outside"),
+            "an integer in an object": ({"a": {"n": -2 ** 63 - 1}}, "$.a.n: integer outside"),
+            "a string in a list": (["ok", "\ud800"], "$[1]: unpaired surrogate in a string"),
+            "a string in an object": ({"k": [{"s": "\udfff"}]}, "$.k[0].s: unpaired surrogate in a string"),
+            "a key": ({"a": [{"\ud800": 1}]}, "$.a[0]: unpaired surrogate in a key"),
+            "a key that is not a string": ({"a": {1: 2}}, "$.a: key 1 is not a string"),
+            "a float after fine leaves": ({"a": [1, "x", None, True, 1.5]}, "$.a[4]: floating-point"),
+        }
+        for name, (value, start) in cases.items():
+            with self.subTest(name):
+                data, error = encode_json(value)
+                self.assertIsNone(data)
+                self.assertTrue(error.startswith(start), error)
+
     def test_keys_sort_by_code_point_not_by_utf16(self):
         # U+FF5E is one UTF-16 unit above the surrogates, U+1F600 is two units that start with 0xD83D. By code
         # point U+FF5E comes first; by UTF-16 order it would come second, and Go sorts by UTF-8 bytes.

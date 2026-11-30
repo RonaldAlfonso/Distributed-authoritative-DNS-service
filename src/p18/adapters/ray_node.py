@@ -29,9 +29,10 @@ import random
 import time
 
 from p18.core import node as nodemod, ops, raft
-from p18.core.names import parse_name
+from p18.core.names import Name, parse_name
 
 from .admin_http import load_keys
+from .errorhook import report
 from .faults import Faults
 from .filefaults import FaultyFileStore, MeteredFileStore
 from .jsonl_sink import JsonlSink
@@ -66,6 +67,7 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
         "faults": faults,  # opt in to fault injection: the node then takes ``fault`` commands
         "fault_seed": fault_seed,  # fixes which frames its loss and delay faults pick
         "events_dir": events_dir,  # where the node writes events-<node>.jsonl; None: it reports nothing
+        "bootstrap": True,  # the node is created with the group. ``RayCluster.start_node`` turns it off for a node that started before
         "node": dict(node_options or {}),  # snapshot_every, log_keep, hint_every_ms (NodeConfig) and segment_size (the files)
     }
 
@@ -73,16 +75,32 @@ def make_spec(cluster: str, node_id: str, peers, dns_host: str, dns_port: int, r
 HANDLE_REFRESH_S = 1.0
 
 
+def zone_argument(zone) -> tuple[Name | None, str | None]:
+    """The zone that a ``read`` asked about, as ``(name, error)``: ``(None, None)`` when none was asked about, ``(name, None)`` for a good one and
+    ``(None, why)`` for a name that does not parse. A bad name used to become ``None``, which the caller reads as 'the zone is not there'; it is an
+    error in the question, and now it is answered as one."""
+    if not zone:
+        return None, None
+    if not isinstance(zone, str):
+        return None, "zone is a text"
+    return parse_name(zone)
+
+
 class RayTransport:
     """The ``Transport`` port made of calls to the peers' actors.
 
     A handle is looked up again after a second: an actor that was stopped and started again under the same name (a node a test
     killed and restarted) is a new actor, and the old handle would point at the dead one for ever.
+
+    A frame that could not be sent is lost, as on any network, and the failure is passed to ``on_error(where, failure)``, an attribute that the owner
+    sets once the runtime exists (``NodeRuntime.report_error``). A peer that is down fails every frame for as long as it is down, so only the first
+    failure of each kind for a peer is reported, until a frame to that peer goes out again.
     """
 
-    def __init__(self, ray, cluster: str) -> None:
-        self._ray, self._cluster = ray, cluster
+    def __init__(self, ray, cluster: str, on_error=None) -> None:
+        self._ray, self._cluster, self.on_error = ray, cluster, on_error
         self._handles: dict = {}  # dst -> (handle, time it was looked up)
+        self._reported: set = set()  # (dst, name of the exception class) already reported and not yet followed by a good send
 
     def send(self, dst: str, frame: bytes) -> None:
         found = self._handles.get(dst)
@@ -90,8 +108,14 @@ class RayTransport:
             if found is None or time.monotonic() - found[1] > HANDLE_REFRESH_S:
                 found = self._handles[dst] = (self._ray.get_actor(actor_name(self._cluster, dst), namespace=NAMESPACE), time.monotonic())
             found[0].deliver.remote(frame)
-        except Exception:  # the peer does not exist yet, or Ray refused: the frame is lost, like on any network
+            if self._reported:
+                self._reported = {key for key in self._reported if key[0] != dst}
+        except Exception as failure:  # the peer does not exist yet, or Ray refused: the frame is lost, like on any network
             self._handles.pop(dst, None)
+            key = (dst, type(failure).__name__)
+            if key not in self._reported:
+                self._reported.add(key)
+                report(self.on_error, "ray.send", failure)
 
 
 def make_actor_class(ray):
@@ -101,9 +125,12 @@ def make_actor_class(ray):
     class NodeActor:
         def __init__(self, spec: dict) -> None:
             peers = tuple(spec["peers"])
+            # Ray starts an actor again after its process died, with the arguments of the first start, so ``bootstrap`` of the spec is true again. The
+            # node is not a founder any more: if its files are gone (no ``data_dir``: the disk is memory) it is a node that joins a group that lives.
+            founder = bool(spec.get("bootstrap")) and not ray.get_runtime_context().was_current_actor_reconstructed
             config = nodemod.NodeConfig(
                 spec["cluster"], spec["node_id"], peers, boot_ms=int(time.time() * 1000), key=bytes.fromhex(spec["key"]) if spec["key"] else None,
-                raft=raft.Config(**spec["raft"]), **{k: v for k, v in spec.get("node", {}).items() if k != "segment_size"},
+                raft=raft.Config(**spec["raft"]), bootstrap=founder, **{k: v for k, v in spec.get("node", {}).items() if k != "segment_size"},
             )
             seed = hash((spec["node_id"], time.time_ns()))
             rng = random.Random(seed)
@@ -126,8 +153,9 @@ def make_actor_class(ray):
             if faults is not None and faulty is not None:
                 faults.attach_files(faulty)
             self._node_id, self._stopped = spec["node_id"], None
+            transport = RayTransport(ray, spec["cluster"])
             try:
-                self._runtime = NodeRuntime.recover(config, files, RayTransport(ray, spec["cluster"]), rand=lambda lo, hi: rng.randint(lo, hi), faults=faults, sink=sink, segment_size=spec.get("node", {}).get("segment_size"),
+                self._runtime = NodeRuntime.recover(config, files, transport, rand=lambda lo, hi: rng.randint(lo, hi), faults=faults, sink=sink, segment_size=spec.get("node", {}).get("segment_size"),
                                                     dns_host=spec["dns_host"], dns_port=spec["dns_port"],
                                                     admin_host=admin_host, admin_port=spec.get("admin_port") or 0, admin_keys=keys)
             except RecoveryError as failure:
@@ -136,6 +164,7 @@ def make_actor_class(ray):
                 if sink is not None:
                     sink.log({"event": "refused_to_start", "node": spec["node_id"], "reason": self._stopped})
                 return
+            transport.on_error = self._runtime.report_error  # a frame that could not be sent goes to the events of the node
             self._runtime.start()
 
         def deliver(self, frame: bytes) -> None:
@@ -144,6 +173,10 @@ def make_actor_class(ray):
 
         def ping(self) -> str:
             return self._node_id
+
+        def pid(self) -> int:
+            """The process id of this worker, so that the driver can end it with SIGKILL (``RayCluster.kill``)."""
+            return os.getpid()
 
         def admin(self, op_bytes: bytes, op_id: str, principal: str = "admin", timeout: float = 10.0) -> dict:
             if self._runtime is None:
@@ -156,7 +189,9 @@ def make_actor_class(ray):
         def read(self, what: str = "status", zone: str | None = None, op_id: str | None = None, timeout: float = 5.0):
             if self._runtime is None:
                 return {"node": self._node_id, "role": None, "regime": "down", "stopped": self._stopped} if what == "status" else None
-            name = parse_name(zone)[0] if zone else None
+            name, error = zone_argument(zone)
+            if error is not None:
+                return {"error": error}
             data = self._runtime.read(what, name, timeout=timeout, op_id=op_id)
             if what == "zone" and data is not None:
                 return {"apex": data.apex.to_text(), "version": data.version, "records": data.record_count}

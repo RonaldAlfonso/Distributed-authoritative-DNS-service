@@ -454,5 +454,48 @@ class SnapshotAndHashTest(unittest.TestCase):
         self.assertEqual(len({h1, h2, h3}), 3)  # the serial moved with every change, so the hash is never one seen before
 
 
+class GenerationAndDigestsTest(unittest.TestCase):
+    def test_no_two_states_and_no_two_changes_share_a_generation(self):
+        """A state built from a snapshot replaces the one a node had: a view made from the old zones must not look current to the new one."""
+        m = Machine()
+        seen = {m.state.generation}
+        m.run(create(), "z")
+        seen.add(m.state.generation)
+        m.run(put("www.example.com.", TYPE_A, 60, a("10.0.0.1")), "w")
+        seen.add(m.state.generation)
+        again, error = ReplicatedState.from_snapshot(m.state.snapshot_body())
+        self.assertIsNone(error)
+        other = Machine()
+        seen.update({again.generation, other.state.generation})
+        self.assertEqual(len(seen), 5)
+        self.assertNotEqual(again.generation, other.state.generation, "both hold what a fresh state holds at the start of a count")
+
+    def test_a_change_that_applies_nothing_keeps_the_generation_and_the_digests(self):
+        m = Machine()
+        m.run(create(), "z")
+        before, generation = m.state.digests(), m.state.generation
+        m.run(put("www.example.com.", TYPE_A, 60, a("10.0.0.1")), "w1")
+        self.assertNotEqual(m.state.digests(), before)
+        again, generation = m.state.digests(), m.state.generation
+        m.noop()
+        self.assertEqual((m.state.digests(), m.state.generation), (again, generation))
+
+    def test_the_digests_are_those_of_the_zones_as_they_are_after_every_change(self):
+        m = Machine()
+        m.run(create(), "z")
+        for k in range(5):
+            m.run(put("h%d.example.com." % k, TYPE_A, 60, a("10.0.0.%d" % (k + 1))), "w%d" % k)
+            ((text, version, digest),) = m.state.digests()
+            zone = m.state.zones()[ZONE]
+            self.assertEqual((text, version, digest), ("example.com.", zone.version, zone_hash_hex(zone)))
+
+    def test_what_a_caller_does_to_the_list_does_not_reach_the_next_caller(self):
+        m = Machine()
+        m.run(create(), "z")
+        first = m.state.digests()
+        first.clear()
+        self.assertEqual(len(m.state.digests()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -62,6 +62,7 @@ class _RayRun:
         self.writes: dict = {}
         self.probes: list = []
         self.start_errors: list = []
+        self.observer_errors: list = []  # failures of the observer itself (``observer_error``), as opposed to what happened to a node
         self.stops: list = []
         self.refused: set = set()  # nodes that started and refused to: their status says why
         self.faults_log: list = []
@@ -130,47 +131,74 @@ class _RayRun:
 
     # --- the observer ------------------------------------------------------------------------
 
+    def observer_error(self, where: str, node: str | None, failure: BaseException, t: float) -> str:
+        """Note a failure of the observer itself, not of a node: a defect of this harness, or an answer from a node that it cannot read. It is not a
+        node that is down, and writing it as ``down`` would make a bug of the test look like an outage the group went through. The note goes into the
+        sample row of the node (``observer_error``), into ``observer_errors`` of the run, and from there into the verdict. Returns its text."""
+        text = "%s: %s" % (type(failure).__name__, str(failure)[:200])
+        with self.lock:
+            self.observer_errors.append({"t": t, "where": where, "node": node, "error": text})
+        return text
+
     def sampler(self) -> None:
         ray = self.cluster.ray
         while not self.stop.is_set():
             started = self.rel()
-            row = {"t": started, "nodes": {}}
-            asked = {}
-            for node in self.ids:
-                if node not in self.down:
-                    try:
-                        asked[node] = self.cluster.actors[node].read.remote("status", None, None, STATUS_TIMEOUT_S)
-                    except Exception:
-                        pass
-            ready, _ = ray.wait(list(asked.values()), num_returns=len(asked), timeout=STATUS_TIMEOUT_S + 0.5) if asked else ([], [])
-            for node in self.ids:
-                status = None
-                if node in asked and asked[node] in ready:
-                    try:
-                        status = ray.get(asked[node], timeout=1.0)
-                    except Exception:
-                        status = None
-                if status is None:
-                    row["nodes"][node] = {"regime": "down", "role": self.last_role.get(node) if node in self.paused else None}
-                    if node in self.paused:
-                        row["nodes"][node]["paused"] = True
-                    continue
-                if status.get("stopped"):  # the node is alive and its loop is not: a refused start, or a stop it chose (a failed write)
-                    row["nodes"][node] = {"regime": status["regime"], "role": None, "stopped": status["stopped"]}
-                    if node not in self.refused and not any(e["node"] == node for e in self.stops):
-                        self.stops.append({"t": started, "node": node, "reason": status["stopped"]})
-                    continue
-                self.last_role[node] = status["role"]
-                row["nodes"][node] = {
-                    "regime": status["regime"], "role": status["role"], "term": status["term"], "commit": status["commit_index"],
-                    "applied": status["last_applied"], "last_index": status.get("last_index"), "leader": status["leader"],
-                    "digests": tuple(tuple(z) for z in status["zones"]), "divergent": bool(status["divergent"]),
-                }
-            row["leaders"] = [n for n, v in row["nodes"].items() if v.get("role") == raft.LEADER]
-            fresh = [n for n in row["leaders"] if row["nodes"][n]["regime"] == "fresh"]
-            self.leader_hint = (fresh or row["leaders"] or [None])[0]
-            self.samples.append(row)
+            try:
+                self.sample(ray, started)
+            except Exception as failure:  # noqa: BLE001 a defect of the observer ends one sample, never the observer: the samples that follow are still the evidence
+                self.observer_error("sampler", None, failure, started)
             self.stop.wait(max(0.0, SAMPLE_MS - (self.rel() - started)) / 1000.0)
+
+    def sample(self, ray, started: float) -> None:
+        row = {"t": started, "nodes": {}}
+        asked, unobserved = {}, {}
+        for node in self.ids:
+            if node not in self.down:
+                try:
+                    asked[node] = self.cluster.actors[node].read.remote("status", None, None, STATUS_TIMEOUT_S)
+                except Exception as failure:  # a call that cannot even be made to a live node is the observer's failure: a dead actor still gives a reference
+                    unobserved[node] = self.observer_error("sampler.ask", node, failure, started)
+        ready, _ = ray.wait(list(asked.values()), num_returns=len(asked), timeout=STATUS_TIMEOUT_S + 0.5) if asked else ([], [])
+        for node in self.ids:
+            status = None
+            if node in unobserved:
+                row["nodes"][node] = {"regime": "unknown", "role": None, "observer_error": unobserved[node]}
+                continue
+            if node in asked and asked[node] in ready:
+                try:
+                    status = ray.get(asked[node], timeout=1.0)
+                except ray.exceptions.RayActorError:
+                    status = None  # the actor died or is restarting: that is the node, and it is down
+                except Exception as failure:  # the node answered, with an error, or the answer could not be fetched: not a node that is down
+                    row["nodes"][node] = {"regime": "unknown", "role": None, "observer_error": self.observer_error("sampler.get", node, failure, started)}
+                    continue
+            if status is None:
+                row["nodes"][node] = {"regime": "down", "role": self.last_role.get(node) if node in self.paused else None}
+                if node in self.paused:
+                    row["nodes"][node]["paused"] = True
+                continue
+            try:
+                row["nodes"][node] = self.node_row(node, status, started)
+            except Exception as failure:  # noqa: BLE001 a status this code cannot read
+                row["nodes"][node] = {"regime": "unknown", "role": None, "observer_error": self.observer_error("sampler.row", node, failure, started)}
+        row["leaders"] = [n for n, v in row["nodes"].items() if v.get("role") == raft.LEADER]
+        fresh = [n for n in row["leaders"] if row["nodes"][n]["regime"] == "fresh"]
+        self.leader_hint = (fresh or row["leaders"] or [None])[0]
+        self.samples.append(row)
+
+    def node_row(self, node: str, status: dict, started: float) -> dict:
+        """What the sample says of one node that answered."""
+        if status.get("stopped"):  # the node is alive and its loop is not: a refused start, or a stop it chose (a failed write)
+            if node not in self.refused and not any(e["node"] == node for e in self.stops):
+                self.stops.append({"t": started, "node": node, "reason": status["stopped"]})
+            return {"regime": status["regime"], "role": None, "stopped": status["stopped"]}
+        self.last_role[node] = status["role"]
+        return {
+            "regime": status["regime"], "role": status["role"], "term": status["term"], "commit": status["commit_index"],
+            "applied": status["last_applied"], "last_index": status.get("last_index"), "leader": status["leader"],
+            "digests": tuple(tuple(z) for z in status["zones"]), "divergent": bool(status["divergent"]),
+        }
 
     def asker(self, node: str) -> None:
         load, ray = self.sc.load, self.cluster.ray
@@ -451,7 +479,8 @@ def _runtime_stats(run: _RayRun) -> dict:
             continue
         try:
             stats = run.cluster.stats(node)
-        except Exception:
+        except Exception as failure:  # the node is up and did not give its stats: the metrics of the run lack it, and the run says so
+            run.observer_error("stats", node, failure, run.rel())
             continue
         keep = ("queues", "disk", "inbox_high_water", "inbox_dropped", "outbound_dropped", "send_errors", "admin_rate_limited", "recovered_entries")
         out[node] = {k: stats[k] for k in keep if k in stats} | ({"dns": {k: v for k, v in stats["dns"].items() if k != "rcodes"}} if "dns" in stats else {})
@@ -466,7 +495,8 @@ def _counters(run: _RayRun) -> dict:
             continue
         try:
             stats = run.cluster.stats(node)
-        except Exception:
+        except Exception as failure:  # as in ``_runtime_stats``
+            run.observer_error("counters", node, failure, run.rel())
             continue
         totals: dict = {}
         for key, value in stats.get("node", {}).items():
@@ -485,15 +515,28 @@ def _history(run: _RayRun, counters: dict | None = None) -> History:
             sorted(run.faults_log, key=lambda f: f["t"]), run.sc.expect, start_errors=list(run.start_errors), stops=list(run.stops), counters=counters or {}, hint_every_ms=run.sc.params.get("hint_every_ms", 1000), runtime=_runtime_stats(run), probes=sorted(run.probes, key=lambda p: p["t"]), tolerance_ms=heartbeat + SAMPLE_MS)
 
 
+def observer_result(run: _RayRun) -> CheckResult | None:
+    """A failed check if the observer failed while it watched the run (``_RayRun.observer_error``), else None."""
+    if not run.observer_errors:
+        return None
+    first = run.observer_errors[0]
+    where = first["where"] + (" (%s)" % first["node"] if first["node"] else "")
+    return CheckResult("observer", False, "%d failures of the observer, the first at t=%.0f in %s: %s" % (len(run.observer_errors), first["t"], where, first["error"]))
+
+
 def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
     """Run a scenario on Ray and judge it. Starts and stops its own group of actors, with files in a directory of its own.
     With ``run_dir`` the files of the run are written there (``run_record``), the events of the nodes among them."""
-    from .cluster import RayCluster
-
     report = Report(scenario.name)
     if 3 not in scenario.levels:
         report.results.append(CheckResult("levels", False, "this scenario runs only at level %s" % ", ".join(str(l) for l in scenario.levels)))
         return report
+    if run_dir is not None:
+        from .run_record import check_new
+
+        check_new(run_dir, any_events=True)  # before the run, which takes minutes: the nodes append to their event files, so an old directory would be mixed with this run
+    from .cluster import RayCluster
+
     data_dir = tempfile.mkdtemp(prefix="p18-scenario-")
     if run_dir is not None:
         os.makedirs(run_dir, exist_ok=True)
@@ -515,7 +558,11 @@ def run_scenario_ray(scenario: Scenario, run_dir: str | None = None) -> Report:
         errors = [f for f in run.faults_log if "error" in f]
         for f in errors:
             report.results.append(CheckResult("fault %s" % f["do"], False, f["error"]))
-        report.stats = {"queries": len(run.queries), "requests": len(run.writes), "samples": len(run.samples), "faults": len(run.faults_log)}
+        failed_observer = observer_result(run)
+        if failed_observer is not None:  # the observer failed: what the judge saw is not the whole run, so the run does not pass as if it were
+            report.results.append(failed_observer)
+        report.stats = {"queries": len(run.queries), "requests": len(run.writes), "samples": len(run.samples), "faults": len(run.faults_log),
+                        "observer_errors": run.observer_errors}
         if run_dir is not None:
             from .run_record import write_run
 

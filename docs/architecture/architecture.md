@@ -73,7 +73,7 @@ Dependencies point down. The portable core imports only the standard library and
 | `adapters/httpserve.py` | A4 | The server on sockets: one accept thread, a fixed pool of workers and a bounded queue. A full queue is answered at once (429 `rate_limited` for the administrative endpoint) and counted, so the load behind it is at most `workers` requests at a time. The head and the body have a deadline of their own. Replaces `http.server`, which made a thread for each request | Done |
 | `adapters/httpclient.py` | A4 | One request on a socket, with a deadline and a limit on the answer; `(reply, None)` or `(None, why)` and never an exception. Used by `admin_client.py`, the flood tool and EXP-6. Replaces `http.client` | Done |
 | `adapters/admin_client.py`, `admin_keys.py` | A4 | The signing client, which checks every answer signature, and the tool that makes and removes keys (DS-03 8.2, 8.3) | Done (WP5.2) |
-| `adapters/audit_log.py`, `audit_check.py` | A4 | The node's audit file, flushed before each answer, and the tool that checks its chain (DS-03 8.5) | Done (WP5.3) |
+| `adapters/audit_log.py`, `audit_check.py` | A4 | The node's audit file, flushed before each answer except the answer to a read, whose record is flushed lazily, and the tool that checks its chain (DS-03 8.5) | Done (WP5.3) |
 
 ### 2.2 One node at run time
 
@@ -185,7 +185,7 @@ def regime(view, now_ms) -> Regime  # FRESH if now < fresh_until
 def resolve(view, now_ms, query: bytes) -> bytes
 ```
 
-- **Why `fresh_until`.** A follower is fresh while its lease lasts, the leader was ready and it has applied the announced commit. That is a time, not a flag, so a query thread can decide with the clock alone. A leader is fresh until the time at which fewer than a majority would have acknowledged it within S, which is the `(quorum−1)`-th newest acknowledgement time plus S. When a condition stops holding earlier (the node falls behind, steps down or sees a higher term) the loop publishes a view with `fresh_until` set to now.
+- **Why `fresh_until`.** A follower is fresh while its lease lasts, the leader was ready and it has applied the announced commit. That is a time, not a flag, so a query thread can decide with the clock alone. A leader is fresh until the time at which fewer than a majority would have acknowledged it within S, which is the `(quorum−1)`-th newest acknowledgement time plus S. The leader goes on being the leader for up to Q, and its heartbeats are marked *not ready* from the moment it stops being fresh. When a condition stops holding earlier (the node falls behind, steps down or sees a higher term) the loop publishes a view with `fresh_until` set to now.
 - **`last_current`** is the end of the last time the node was fresh, as in DS-02 4.4. The loop raises it on every tick while fresh. A query thread computes the regime from the pair, without a lock.
 - **`resolve`** is a pure function of the view, the time and the query. It applies the table of DS-02 section 6, and it works for all five query kinds and the three regimes. It is the same function in the simulator, the golden vectors and the frontend (T1).
 
@@ -256,10 +256,11 @@ There is **no retry at the transport**. Reliability comes from the protocol, whi
 | Tick | 10 ms | The loop checks all deadlines |
 | Heartbeat H | 100 ms | The leader resends `AppendEntries` from `next_index`. This is also the retry of lost entries |
 | Election timeout | 1000 to 2000 ms, random | PreVote. The timeout is drawn again each time |
-| Lease L and step-down S | 300 ms each | DS-02 section 3 |
-| Snapshot chunk | 1000 ms without `SnapshotReply` | The leader sends the same chunk again |
+| Lease L, freshness of a leader S, role of a leader Q | 300 ms, 300 ms, 800 ms | After S without a majority the leader is not current and its heartbeats are marked not ready. After Q it steps down. DS-02 section 3 |
+| Snapshot chunk | One heartbeat without `SnapshotReply` | The leader sends the same chunk again. After a refusal it waits ten heartbeats, and twice as long after each one, up to 32 times that |
+| Admin batch | Up to 32 requests the loop finds waiting | One write of the log and one frame for each peer for all of them (group commit) |
 | Admin write | 5 s | Unknown (section 3.4) |
-| Backlog catch-up | 64 entries per message | The leader sends the next batch as soon as a reply arrives |
+| Backlog catch-up | 64 entries per message | The leader sends the next batch as soon as a reply arrives. It sends from the last index the follower acknowledged and does not track what is in flight, so a message that is still on its way is partly sent again by the next one (at most 64 entries each). Group commit keeps this small: a burst of requests is one message. Tracking what is in flight is the known way to remove it, and it was left out |
 
 **Bounds** (R3.12, Conference 3: no unbounded queue). The inbox of the loop holds 1024 frames and drops the newest when it is full. A per-peer outbound queue holds 64 frames, and a new `AppendEntries` replaces an older one for the same peer. The DNS work queue holds 1024 queries (section 6). Every drop increments a counter in the sink.
 
@@ -350,7 +351,7 @@ L restarts later: STARTING, recovers, hears F1's heartbeat, steps to follower, c
 | Rule | Value [proposal] |
 |------|------------------|
 | UDP | One reader thread per socket. The reader parses only the header, puts the datagram in a work queue of 1024 and a pool of workers answers; the default is **one** worker, because `resolve` is CPU work and in Python the threads contend for the interpreter lock (one worker answered about 20 000 queries per second and four between 7 000 and 13 000, measured). If the queue is full the reader answers REFUSED at once (R3.12). The reply leaves from the address the query was sent to (R3.11) |
-| TCP | An acceptor and one thread per connection, at most 64 at once. A message is read with its two-octet length (R3.1). An idle connection closes after 10 s. Beyond the limit new connections are closed |
+| TCP | An acceptor and one thread per connection, at most **16** at once and at most **4** of one address (64 threads made a write 6 to 8 times slower, and 64 idle connections from one address closed TCP DNS for everyone for 10 s, measured). A message is read with its two-octet length (R3.1). A connection that has sent nothing within 2 s is closed (a resolver sends at once), and an idle one after 10 s. Beyond a limit new connections are closed at once and counted (`tcp_rejected`, `tcp_refused_per_address`). An accept or a receive that fails is counted and retried after a wait that doubles up to 1 s, and a query that makes `resolve` raise is answered SERVFAIL |
 | Query path | `resolve(view, now, bytes)`, with no lock and no access to the core's thread (AD4) |
 | Load | Zone loading and replication run in the node loop and in their own threads, so they cannot block UDP service (R3.12) |
 | Ports in tests | Node i listens for DNS on `127.0.0.1:5300+i` (UDP and TCP) and for administration on `127.0.0.1:8800+i` |

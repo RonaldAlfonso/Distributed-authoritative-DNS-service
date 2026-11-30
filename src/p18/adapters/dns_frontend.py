@@ -12,10 +12,24 @@ Rules (docs/architecture/architecture.md section 6, requirements R3.1, R3.11, R3
   runtime where workers run in parallel, such as the Go version.
   When the queue is full the reader answers REFUSED at once instead of waiting,
   so a flood never blocks the reader or grows memory.
-- TCP: an acceptor thread and one thread per connection, at most ``max_tcp`` at
-  once; further connections are closed at once. Each message has a two-octet
-  length. A connection that stays idle, or takes longer than ``tcp_idle_s`` to
-  deliver one message, is closed. A slow TCP client never delays UDP service.
+- TCP: an acceptor thread and one thread per connection, at most ``max_tcp`` (16)
+  at once and at most ``max_tcp_per_address`` (4) of one address; further
+  connections are closed at once (counted ``tcp_rejected`` and
+  ``tcp_refused_per_address``). Each message has a two-octet length. A
+  connection that has not sent its first byte within ``tcp_first_byte_s`` (2 s:
+  a resolver sends at once), that stays idle, or that takes longer than
+  ``tcp_idle_s`` to deliver one message, is closed. A slow TCP client never
+  delays UDP service. The limits are small on purpose: with 64 connection
+  threads a write on the node was 6 to 8 times slower, since every thread
+  competes for the interpreter lock, and 64 idle connections from one address
+  closed TCP DNS for everyone for ten seconds.
+- Nothing ends a thread. An accept or a receive that fails (no descriptors left)
+  is counted (``accept_errors``, ``recv_errors``) and tried again after a wait
+  that doubles up to a second, as ``httpserve`` does; a thread that cannot be
+  started (``thread_start_errors``) costs that connection and not the acceptor;
+  an exception while answering is counted (``internal_errors``), passed to
+  ``on_error(where, failure)`` and answered with SERVFAIL, so the client does not
+  wait for a reply that will never come.
 - The query path takes the view from ``view_source()`` and the time from
   ``clock()``, and shares nothing else with the node (no lock, AD4).
 
@@ -29,6 +43,7 @@ wildcard socket falls back to a plain reply and ``pktinfo`` is False.
 """
 from __future__ import annotations
 
+import errno
 import queue
 import socket
 import struct
@@ -39,16 +54,39 @@ from collections import Counter
 
 from p18.core.resolver import refused, resolve
 
+from .errorhook import report
+
 UDP_BUFFER = 4096  # a query is far smaller; EDNS clients rarely announce more
 _WILDCARDS = ("", "0.0.0.0", "::")
 # The constant is missing from the socket module of some Python versions; on Linux it is 8.
 _IP_PKTINFO = getattr(socket, "IP_PKTINFO", 8 if sys.platform.startswith("linux") else None)
 _V4_PKTINFO = struct.Struct("=I4s4s")  # struct in_pktinfo: ifindex, ipi_spec_dst, ipi_addr
 _POLL_S = 0.2  # how often blocked threads look at the stop flag
+MAX_TCP = 16  # connections served at once, all addresses together
+MAX_TCP_PER_ADDRESS = 4
+TCP_FIRST_BYTE_S = 2.0  # a resolver that opens a connection sends its query at once
+_BACKOFF_S = (0.05, 1.0)  # first and longest wait after an accept or a receive that failed
+_CLOSED = (errno.EBADF, errno.ENOTSOCK, errno.EINVAL)  # what a socket that was closed raises
+_RCODE_SERVFAIL = 2
 
 
 def monotonic_ms() -> int:
     return time.monotonic_ns() // 1_000_000
+
+
+def servfail(query: bytes) -> bytes | None:
+    """A header-only SERVFAIL for a query that the node failed to answer: the id of the query, QR set, the opcode and RD of the query when it has
+    them, RCODE 2. None for a datagram too short to hold an id, and for one that is itself a response (answering those makes loops)."""
+    if len(query) < 2 or (len(query) > 2 and query[2] & 0x80):
+        return None
+    flags = int.from_bytes(query[2:4], "big") if len(query) >= 4 else 0
+    return query[0:2] + (0x8000 | (flags >> 11 & 0xF) << 11 | (flags >> 8 & 1) << 8 | _RCODE_SERVFAIL).to_bytes(2, "big") + bytes(8)
+
+
+def _wait(stop: threading.Event, failures: int) -> None:
+    """The wait after the ``failures``-th failure in a row: 50 ms, then twice as long each time, up to a second."""
+    first, longest = _BACKOFF_S
+    stop.wait(min(longest, first * 2 ** min(failures, 8)))
 
 
 class DnsFrontend:
@@ -62,10 +100,16 @@ class DnsFrontend:
         clock=monotonic_ms,
         udp_workers: int = 1,
         queue_size: int = 1024,
-        max_tcp: int = 64,
+        max_tcp: int = MAX_TCP,
         tcp_idle_s: float = 10.0,
         paused=None,
+        max_tcp_per_address: int = MAX_TCP_PER_ADDRESS,
+        tcp_first_byte_s: float = TCP_FIRST_BYTE_S,
+        on_error=None,
     ) -> None:
+        """``on_error(where, failure)`` is told of every exception a thread caught (``dns.resolve_udp``, ``dns.resolve_tcp``, ``dns.udp_reader``,
+        ``dns.udp_worker``, ``dns.tcp_acceptor``, ``dns.tcp_connection``). It is an attribute, so the owner may set it after the front end is made."""
+        self.on_error = on_error
         self._paused = paused  # a callable: True while the node is stopped for a test, and then it answers nothing
         self._host = host
         self._port = port
@@ -76,6 +120,8 @@ class DnsFrontend:
         self._max_tcp = max_tcp
         self._tcp_idle_s = tcp_idle_s
         self._slots = threading.BoundedSemaphore(max_tcp)
+        self._max_per_address, self._tcp_first_byte_s = max_tcp_per_address, tcp_first_byte_s
+        self._per_address: Counter = Counter()  # open TCP connections by address; under ``_lock``
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._conns: set = set()
@@ -171,6 +217,9 @@ class DnsFrontend:
 
     # --- helpers -------------------------------------------------------------------------------
 
+    def _report(self, where: str, failure: BaseException) -> None:
+        report(self.on_error, where, failure)
+
     def _spawn(self, target, name: str) -> None:
         thread = threading.Thread(target=target, name=name, daemon=True)
         thread.start()
@@ -186,9 +235,10 @@ class DnsFrontend:
             return None
         try:
             reply = resolve(self._view_source(), self._clock(), query, udp)
-        except Exception:  # resolve does not raise; a bug in a view source must not kill a thread
+        except Exception as failure:  # resolve does not raise; a bug in a view source must not kill a thread
             self._count("internal_errors")
-            return None
+            self._report("dns.resolve_udp" if udp else "dns.resolve_tcp", failure)
+            reply = servfail(query)  # the client is told, and does not wait for an answer that is not coming (none if the query has no id to answer to)
         if reply is not None:
             self._count(("rcode", reply[3] & 0xF))
             if len(reply) > 2 and reply[2] & 0x04:
@@ -199,6 +249,7 @@ class DnsFrontend:
 
     def _udp_reader(self) -> None:
         sock = self._udp
+        failures = 0
         while not self._stop.is_set():
             source = None
             try:
@@ -208,21 +259,29 @@ class DnsFrontend:
                 else:
                     data, addr = sock.recvfrom(UDP_BUFFER)
             except socket.timeout:
+                failures = 0
                 continue
-            except OSError:
-                if self._stop.is_set():
+            except OSError as failure:
+                if self._stop.is_set() or failure.errno in _CLOSED:  # the socket was closed
                     return
                 self._count("recv_errors")
+                self._report("dns.udp_reader", failure)
+                _wait(self._stop, failures)  # a receive that fails at once (no descriptors left) must not spin the thread
+                failures += 1
                 continue
-            self._count("udp_received")
+            failures = 0
             try:
-                self._queue.put_nowait((data, addr, source))
-            except queue.Full:
-                self._count("udp_queue_full")
-                reply = refused(data)
-                if reply is not None:
-                    self._count(("rcode", reply[3] & 0xF))  # it is an answer like any other, and R10.1 asks for the queries counted by RCODE
-                    self._send(sock, reply, addr, source)
+                self._count("udp_received")
+                try:
+                    self._queue.put_nowait((data, addr, source))
+                except queue.Full:
+                    self._count("udp_queue_full")
+                    reply = refused(data)
+                    if reply is not None:
+                        self._count(("rcode", reply[3] & 0xF))  # it is an answer like any other, and R10.1 asks for the queries counted by RCODE
+                        self._send(sock, reply, addr, source)
+            except Exception as failure:  # noqa: BLE001 a datagram that breaks this must not end the only thread that reads them
+                self._report("dns.udp_reader", failure)
 
     def _udp_worker(self) -> None:
         sock = self._udp
@@ -231,9 +290,12 @@ class DnsFrontend:
                 data, addr, source = self._queue.get(timeout=_POLL_S)
             except queue.Empty:
                 continue
-            reply = self._answer(data, True)
-            if reply is not None:
-                self._send(sock, reply, addr, source)
+            try:
+                reply = self._answer(data, True)
+                if reply is not None:
+                    self._send(sock, reply, addr, source)
+            except Exception as failure:  # noqa: BLE001 the pool must not shrink with each one
+                self._report("dns.udp_worker", failure)
 
     def _send(self, sock: socket.socket, reply: bytes, addr, source=None) -> None:
         try:
@@ -249,25 +311,66 @@ class DnsFrontend:
 
     def _tcp_acceptor(self) -> None:
         sock = self._tcp
+        failures = 0
         while not self._stop.is_set():
             try:
-                conn, _ = sock.accept()
+                conn, peer = sock.accept()
             except socket.timeout:
+                failures = 0
                 continue
-            except OSError:
-                if self._stop.is_set():
+            except OSError as failure:
+                if self._stop.is_set() or failure.errno in _CLOSED:  # the listener was closed
                     return
                 self._count("accept_errors")
+                self._report("dns.tcp_acceptor", failure)
+                _wait(self._stop, failures)  # an accept that fails at once (no descriptors left) must not spin the thread
+                failures += 1
                 continue
-            if not self._slots.acquire(blocking=False):
-                self._count("tcp_rejected")
+            failures = 0
+            try:
+                self._admit(conn, peer[0])
+            except Exception as failure:  # noqa: BLE001 nothing a connection does may end the acceptor
+                self._report("dns.tcp_acceptor", failure)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _admit(self, conn: socket.socket, host: str) -> None:
+        """Give the connection a thread, or close it at once if the node has no room for it: too many connections of its address, too many in all, or no
+        thread to start."""
+        with self._lock:
+            if self._per_address[host] >= self._max_per_address:
+                self._counts["tcp_refused_per_address"] += 1
                 conn.close()
-                continue
-            self._count("tcp_accepted")
+                return
+            self._per_address[host] += 1
+        if not self._slots.acquire(blocking=False):
+            self._count("tcp_rejected")
+            self._forget(host)
+            conn.close()
+            return
+        with self._lock:
+            self._conns.add(conn)
+        try:
+            threading.Thread(target=self._tcp_connection, args=(conn, host), name="dns-tcp-conn", daemon=True).start()
+        except Exception as failure:  # no threads left: this connection is lost, and the acceptor must not be
+            self._count("thread_start_errors")
+            self._report("dns.tcp_acceptor", failure)
             with self._lock:
-                self._conns.add(conn)
-            thread = threading.Thread(target=self._tcp_connection, args=(conn,), name="dns-tcp-conn", daemon=True)
-            thread.start()
+                self._conns.discard(conn)
+            self._forget(host)
+            self._slots.release()
+            conn.close()
+            return
+        self._count("tcp_accepted")
+
+    def _forget(self, host: str) -> None:
+        """A connection of ``host`` is gone: give its place in the count of the address back."""
+        with self._lock:
+            self._per_address[host] -= 1
+            if self._per_address[host] <= 0:
+                del self._per_address[host]
 
     def _read_exact(self, conn: socket.socket, size: int, deadline: float) -> bytes | None:
         chunks = []
@@ -286,11 +389,23 @@ class DnsFrontend:
             size -= len(chunk)
         return b"".join(chunks)
 
-    def _tcp_connection(self, conn: socket.socket) -> None:
+    def _tcp_connection(self, conn: socket.socket, host: str) -> None:
         try:
+            first = True
             while not self._stop.is_set():
-                deadline = time.monotonic() + self._tcp_idle_s
-                prefix = self._read_exact(conn, 2, deadline)
+                if first:
+                    # A resolver sends its query as soon as it has connected: a connection that has sent nothing yet is held for ``tcp_first_byte_s`` and
+                    # not for the time of an idle one, so that connections that say nothing cannot keep the few places of the node.
+                    head = self._read_exact(conn, 1, time.monotonic() + min(self._tcp_first_byte_s, self._tcp_idle_s))
+                    if head is None:
+                        return
+                    deadline = time.monotonic() + self._tcp_idle_s
+                    rest = self._read_exact(conn, 1, deadline)
+                    prefix = None if rest is None else head + rest
+                    first = False
+                else:
+                    deadline = time.monotonic() + self._tcp_idle_s
+                    prefix = self._read_exact(conn, 2, deadline)
                 if prefix is None:
                     return
                 length = int.from_bytes(prefix, "big")
@@ -310,8 +425,12 @@ class DnsFrontend:
                 conn.sendall(len(reply).to_bytes(2, "big") + reply)
         except OSError:
             self._count("tcp_errors")
+        except Exception as failure:  # noqa: BLE001 the thread ends here, but its place is given back below and the failure is not lost
+            self._count("tcp_errors")
+            self._report("dns.tcp_connection", failure)
         finally:
             with self._lock:
                 self._conns.discard(conn)
             conn.close()
+            self._forget(host)
             self._slots.release()

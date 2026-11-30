@@ -2,10 +2,10 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Draft for review. Phase 1 artifact 3 of the course ("behavioral/API contract"). Frozen at the exit gate of Phase 1 (section 9) |
+| Status | Delivered with Phase 1 (1 December 2026). Phase 1 artifact 3 of the course ("behavioral/API contract"). Frozen at the exit gate of Phase 1 (section 9) |
 | Scope | What a client of the service can rely on, with no reference to Ray or to any other runtime |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending |
+| Reviewer | Ronald Alfonso Pérez (pull request #105) |
 | Sources | This document gathers and does not replace: [requirements](../requirements/requirements-and-scope.md) (RQ-01), [semantics](../design/semantics.md) (DS-02), [data, persistence and security](../design/data-persistence-security.md) (DS-03), [ADR 0001](../adr/0001-replication-and-failure-model.md). Where they differ, they win and this document is wrong |
 
 The contract is written in terms of the problem: *answer a DNS query*, *create a zone*, *change a record set*, *ask what happened to an operation*, *ask why a node does not answer*. A client never names an actor, holds a reference to a remote object or depends on how the nodes are started. Section 8 lists the few places where the Phase 1 prototype goes beyond the contract and says that they are not part of it.
@@ -28,7 +28,7 @@ An authoritative DNS service for a set of zones, run by a fixed group of 3 to 5 
 The node is an authoritative server only. It does not recurse (RA is never set; RD is ignored).
 
 - **Types.** A, AAAA, CNAME, MX, NS, TXT and SOA. A query of type ANY returns every record set of the name, and only the CNAME at a CNAME name. Other types are not stored.
-- **Transport.** UDP and TCP on the same port, with the answer on the same transport. Over UDP a response is limited to 512 bytes, or to the size the client announces with EDNS between 512 and 1232. If a whole record set does not fit, the answer has TC set and the client repeats over TCP.
+- **Transport.** UDP and TCP on the same port, with the answer on the same transport. Over UDP a response is limited to 512 bytes, or to the size the client announces with EDNS between 512 and 1232. If a whole record set does not fit, the answer has TC set and the client repeats over TCP. A node serves at most 16 TCP connections at once and 4 of one address, and closes one that sends nothing in its first 2 s: a resolver sends its query at once, and the limit keeps the threads of idle connections from slowing the node.
 - **Minimal EDNS(0).** One OPT record is answered with one OPT of version 0; a second OPT is FORMERR; a version above 0 is BADVERS; unknown options and the DO bit are ignored.
 - **Names.** Compared without regard to case. The answer keeps the case the administrator wrote.
 - **Negative answers.** A name that does not exist is NXDOMAIN, and a name with no data of the type asked is NOERROR with no answers. Both carry the SOA of the zone in the authority section, with TTL equal to the lower of the SOA TTL and its MINIMUM.
@@ -76,7 +76,7 @@ Each request gets exactly one of these.
 |---------|---------|------|------------------------------|
 | **Accepted** | Committed on a majority, applied, and the zone changed (`applied`) or already had that content (`no_change`). Returned with the zone version | 200 | The change will not be lost if a minority of the nodes fails |
 | **Rejected** | Committed, and a validity rule failed. Returned with the rule and, for a batch, the item | 409 | Nothing changed. Resending the same operation gives the same answer |
-| **Refused** | Not appended: malformed (400), too large (413), not authenticated or time outside the window (401), not authorized (403), operation ID reused for another content (409), not the leader (421, with the leader's identity when known), no leader or the node is not ready (503), too many requests (429) | see left | Guaranteed **not applied**. The client may retry, on another node if the leader is elsewhere |
+| **Refused** | Not appended: malformed (400), too large (413), not authenticated or time outside the window (401), not authorized (403), operation ID reused for another content (409), not the leader (421, with the leader's identity when known), no leader or the node is not ready (503, with `Retry-After`), too many requests (429) | see left | Guaranteed **not applied**. The client may retry, on another node if the leader is elsewhere |
 | **Unknown** | The client got no answer before its timeout (504 from the node, or a timeout or a broken connection on the client side) | none | The operation **may or may not** have been applied. The client reads `GET /v1/ops/{id}` or sends the same operation again with the same ID |
 
 ### 4.3 Retries and duplicates
@@ -92,7 +92,7 @@ Each request gets exactly one of these.
 
 ### 4.5 Who may do what
 
-Every administrative request is signed with a key that belongs to an identity (HMAC-SHA256 over the method, the path and query, the time, the key ID and the hash of the body), within a time window of 300 s, and its answer is signed in return. An identity has grants on zones, each with `read`, `write` or `zone_admin`, independent of each other. The leader checks the grant before it appends, and writes the identity into the entry. A replayed request is bounded by the time window and made harmless by the operation ID (DS-03 section 8.4). Every request leaves an audit record, chained by hash. A request that is refused before it is read (a head that is malformed, too long or late, a connection turned away) has one too, but at most 20 are written each second and the next record says how many were left out. After 20 failed authentications in a minute from one remote address, that address is refused with 429 for the next minute.
+Every administrative request is signed with a key that belongs to an identity (HMAC-SHA256 over the method, the path and query, the time, the key ID and the hash of the body), within a time window of 300 s, and its answer is signed in return. An identity has grants on zones, each with `read`, `write` or `zone_admin`, independent of each other. The leader checks the grant before it appends, and writes the identity into the entry. A replayed request is bounded by the time window and made harmless by the operation ID (DS-03 section 8.4). Every request leaves an audit record, chained by hash. The record of a request that changed or could have changed something is on disk before the answer; the record of a read reaches the disk within a second, and a power cut can lose the read records of the last second and no other. A request that is refused before it is read (a head that is malformed, too long or late, a connection turned away) has one too, but at most 20 are written each second and the next record says how many were left out. After 20 failed authentications in a minute from one remote address, that address is refused with 429 for the next minute.
 
 ## 5. Status and metrics
 
@@ -111,7 +111,7 @@ Each guarantee is stated so that a test can fail it. The last column gives the i
 | C5 | **Defined concurrency.** Two administrators at once get a defined order, and the second may be Rejected with a reason | SC-04 |
 | C6 | **Visible within a bound.** With no failures, an accepted change is visible on every Fresh node within about 2 × H plus a network round trip. It may never be visible on a node that is down | EXP-1 |
 | C7 | **Honest answers.** Every response matches the table of section 3.1 for the regime the node reports at that moment | INV-5 |
-| C8 | **Bounded staleness.** A Fresh node answers with a serial at least as new as the newest committed more than 500 ms earlier. A Stale node answers with one at least as new as the newest committed more than W + 500 ms earlier. Beyond W a node does not answer from its data | INV-6; EXP-5; SC-05 |
+| C8 | **Bounded staleness.** A Fresh node answers with a serial at least as new as the newest committed more than 500 ms earlier. A Stale node answers with one at least as new as the newest committed more than W + 500 ms earlier. Beyond W a node does not answer from its data. The 500 ms hold while the one-way delay of a heartbeat stays below about 480 ms (section 7.1) | INV-6; EXP-5; SC-05 |
 | C9 | **One leader per term.** At most one leader in a term, and it holds every entry committed before | INV-7 |
 | C10 | **Recovery before authority.** A node that restarts or returns does not answer as Fresh until it holds a valid lease and has applied everything up to the commit index a leader announced. After a restart its serial may go back by no more than the lag of its commit hint (about τ), and never further | INV-8; SC-01, SC-08; EXP-3 |
 | C11 | **Detected damage.** A damaged log, snapshot or hard state is detected on start. The node repairs a torn tail, and otherwise does not start rather than answer from untrusted files. It also does not start when its log ends before the commit hint, or when a snapshot it had cannot be rebuilt: acknowledged entries are missing | SC-09; `tests/test_store.py` |
@@ -127,12 +127,13 @@ All durations are on each node's own monotonic clock and are never compared betw
 | H | Heartbeat interval of the leader | 100 ms |
 | E | Election timeout, drawn at random | 1000 to 2000 ms |
 | L | Freshness lease | 300 ms |
-| S | Time without a majority after which a leader steps down | 300 ms |
+| S | Time without a majority after which a leader is not current and stops granting leases | 300 ms |
+| Q | Time without a majority after which a leader gives up the role | 800 ms |
 | μ | Margin for message delay and clock drift | 200 ms |
 | W | Stale window | 30 s in tests; larger in a deployment |
 | τ | Longest interval between records of the last time the node was current | 1 s |
 
-They must satisfy S + L + μ < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3).
+They must satisfy S + L + μ < E_min, S ≤ Q < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3).
 
 ### 6.2 The regimes
 
@@ -149,7 +150,7 @@ These are deliberate limits, so that a client or a test does not assume them.
 
 - **Reads are not linearizable.** A node answers from its own copy. The bound is C8, not "always the latest".
 - **No writes without a majority.** If a majority of the group is down or cut off, administration stops until it returns. Queries continue within C8.
-- **A fixed group.** Nodes are not added or removed at run time. The group is the configuration.
+- **A fixed group.** Nodes are not added or removed at run time. The group is the configuration. A node whose disk is lost is started again with the same name and joins: it does not vote until a leader has brought it up to date (DS-03 6.5).
 - **No recursion, no DNSSEC, no delegation or glue, no wildcards, no zone transfers (AXFR, IXFR, NOTIFY) and no DNS UPDATE.** Zone data changes only through the administrative interface.
 - **No protection against a node that lies.** Nodes may stop, restart, be slow, or lose, duplicate, delay and reorder messages, and the network may partition. A node that sends wrong messages on purpose, loss of the durable state of every node, a disk that reports a write it did not make, and clocks that run away beyond the bound are outside the model (ADR 0001 section 5.2).
 - **One log for all zones.** A change to one zone waits in line behind the others. A change that spans zones is not an operation.
@@ -157,7 +158,13 @@ These are deliberate limits, so that a client or a test does not assume them.
 
 ### 7.1 Known limits
 
-Found by the audit of 2026-11-27, and not removed. Each says what is not promised.
+Found by the audits of 2026-11-27 and 2026-11-29, and not removed. Each says what is not promised.
+
+- **The bound of C8 depends on the delay of the network.** A follower counts its lease from the time it reads a heartbeat, not from the time the leader sent it. A heartbeat that arrives late therefore extends the lease further than the leader meant. With a one-way delay above about 480 ms (the lease and the margin of DS-02 section 3 add up to the 500 ms of C8) a Fresh node can answer with data older than C8 says. At the delays of one machine or one data centre this does not happen. The design that closes it is to measure the lease from the follower's own send time, echoed by the leader.
+- **Elections at a long delay.** With a one-way delay of 20 to 60 ms in a group of three, a simulation shows split votes in 12 % of the elections and a wait of up to 6 s for a leader at the 99th percentile. The group is safe and recovers, later than with the delay of one machine.
+- **Starting the whole group from nothing.** A group that was all down for longer than W answers SERVFAIL on every node until a leader is elected and every node has been Fresh once. It is by design (the Starting and Expired regimes), and it is worth knowing before a restart of everything.
+- **A node that joins needs a majority up.** A node that lost its disk does not vote until a leader has brought it up to date, so it cannot help elect that leader. If the other nodes cannot form a majority without it, the group has no leader until one of them returns.
+- **A zone read of tens of thousands of records still costs time.** The body of a zone is kept encoded and served from a cache, but the first read after a change builds it. It is built on a thread of the HTTP server and not in the loop, and it shares the interpreter lock with the loop.
 
 - **A freeze of the whole process.** A follower's lease runs from the time it reads a heartbeat. If the process is stopped (`SIGSTOP`, a frozen virtual machine) the heartbeats that piled up in the kernel are read after the resume and renew the lease on data that is old: the node can answer as Fresh with it for up to L. The model checks that arrival-time stamping handles a pause of the loop; a freeze of every thread is not covered. The design that closes it is to measure the lease from the follower's own send time, echoed by the leader.
 - **A divergent zone is not repaired on its own.** The node marks it and answers SERVFAIL for it (C7), and DS-02 T5 says it then asks for a snapshot. It does not yet: an operator restarts the node on a snapshot.
@@ -186,3 +193,4 @@ This document is **frozen** when the Phase 1 exit gate is answered. After that, 
 |------|--------|--------|
 | 2026-11-27 | First version, gathered from RQ-01, DS-02, DS-03 and ADR 0001 | Phase 1 artifact 3 |
 | 2026-11-27 | Retention of operation IDs by log order and no clock (4.3); 16 384 octets of rdata per set (4.1); C11 stops on lost acknowledged entries; section 7.1 | Audit of 2026-11-27: the findings that changed what is promised |
+| 2026-11-29 | C8 is conditional on the delay of heartbeats; S and Q (6.1); a node that lost its disk joins and does not vote (section 7); `no_leader` with `Retry-After` while no leader is known; read records of the audit file are flushed within a second; TCP DNS limited to 16 connections and 4 for one address; more known limits in 7.1 | Second audit of 2026-11-29: the findings that changed what is promised |

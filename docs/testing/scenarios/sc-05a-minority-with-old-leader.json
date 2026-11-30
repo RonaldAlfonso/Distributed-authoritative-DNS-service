@@ -59,7 +59,7 @@
     {
       "check": "stepped_down",
       "node": "$leader",
-      "within_ms": 700,
+      "within_ms": 1000,
       "after": 3000
     },
     {

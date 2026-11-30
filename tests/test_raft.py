@@ -7,7 +7,8 @@ import unittest
 
 from p18.adapters.simcluster import Sim, run_chaos
 from p18.adapters.storage_mem import MemFileStore
-from p18.core.raft import EXPIRED, FRESH, STALE, AppendEntries, Config, Entry, RaftNode, Restored
+from p18.core.raft import (EXPIRED, FRESH, LEADER, STALE, AppendEntries, AppendReply, Config, Entry, PreVoteReply, RaftNode, Restored, VoteReply,
+                           FOLLOWER)
 
 SEEDS = int(os.environ.get("P18_SEEDS", "20"))
 
@@ -137,6 +138,94 @@ class RestoredStateTest(unittest.TestCase):
     def test_applied_entries_must_be_in_the_log(self):
         with self.assertRaises(AssertionError):
             self.node(Restored(term=2, log=self.LOG[:1], applied=2))
+
+
+class LeaderTimersTest(unittest.TestCase):
+    """Two timers, not one. After ``stepdown_ms`` without the acknowledgement of a majority the leader stops counting as current and stops granting
+    leases; after ``quorum_ms`` it gives up the role. A pause of the loop of a few hundred ms used to cost an election."""
+
+    CFG = Config()  # heartbeat 100, election 1000 to 2000, lease 300, stepdown 300: quorum_ms is 800
+
+    def leader(self):
+        node = RaftNode("a", ["b", "c"], self.CFG, NullStorage(), rand=lambda low, high: low, apply=lambda index, entry: None)
+        node.tick(0.0)
+        out = node.tick(float(self.CFG.election_min_ms))
+        self.assertEqual(out[0][1].term, 1)  # PreVote
+        node.receive(1000.0, "b", PreVoteReply(0, 1, True))
+        node.receive(1000.0, "b", VoteReply(1, True))
+        self.assertEqual(node.role, LEADER)
+        node.receive(1005.0, "b", AppendReply(1, True, 1, 1000.0, 0))  # b holds the no-op of the term: it commits
+        self.assertTrue(node.is_fresh(1005.0))
+        return node
+
+    def test_the_default_gives_up_the_role_at_four_fifths_of_the_election_timeout(self):
+        self.assertEqual(Config().quorum_ms, 800)
+        self.assertEqual(Config(election_min_ms=250, election_max_ms=500, stepdown_ms=60, lease_ms=60).quorum_ms, 200)
+        self.assertEqual(Config(stepdown_ms=300, election_min_ms=360, lease_ms=30).quorum_ms, 300, "never below the time a leader counts as current")
+        self.assertEqual(Config(quorum_timeout_ms=450).quorum_ms, 450)
+
+    def test_a_pause_longer_than_the_freshness_window_does_not_cost_the_role(self):
+        node = self.leader()
+        node.tick(1450.0)  # the loop was away for 450 ms: no heartbeat went out, no acknowledgement is newer than 1000
+        self.assertEqual(node.role, LEADER, "an election is not the answer to a pause that ends by itself")
+        self.assertFalse(node.is_fresh(1450.0), "but the leader cannot prove it is current, and says so")
+        node.tick(1460.0)
+        node.receive(1470.0, "b", AppendReply(1, True, 1, 1450.0, 0))  # the heartbeat of the first tick back is acknowledged
+        self.assertTrue(node.is_fresh(1470.0))
+        self.assertEqual(node.role, LEADER)
+
+    def test_a_leader_with_no_majority_for_quorum_ms_gives_up_the_role(self):
+        node = self.leader()
+        node.tick(1000.0 + self.CFG.quorum_ms - 1)
+        self.assertEqual(node.role, LEADER)
+        node.tick(1000.0 + self.CFG.quorum_ms + 1)
+        self.assertEqual(node.role, FOLLOWER)
+        self.assertIsNone(node.leader_id)
+
+    def test_a_leader_that_is_not_current_sends_heartbeats_that_do_not_make_a_follower_fresh(self):
+        """What keeps S + L + mu below the election timeout: the leases a deposed leader can still extend end with stepdown_ms, not with quorum_ms."""
+        node = self.leader()
+        heartbeat = [m for dst, m in node.tick(1100.0) if dst == "c"][0]
+        self.assertTrue(heartbeat.ready, "within stepdown_ms of the acknowledgement of b")
+        late = [m for dst, m in node.tick(1000.0 + self.CFG.stepdown_ms + 150.0) if dst == "c"][0]
+        self.assertFalse(late.ready)
+        self.assertEqual(node.role, LEADER)
+        follower = RaftNode("c", ["a", "b"], self.CFG, NullStorage(), rand=lambda low, high: low, apply=lambda index, entry: None)
+        follower.receive(1100.0, "a", heartbeat)
+        self.assertEqual(follower.regime(1100.0), FRESH)
+        follower.receive(1200.0, "a", late)
+        self.assertNotEqual(follower.regime(1200.0), FRESH, "the lease it holds is not enough: the leader says it cannot prove it is current")
+
+    def test_a_configuration_that_cannot_work_is_refused_and_a_poor_one_is_advised_against(self):
+        self.assertEqual(Config(quorum_timeout_ms=0).problems(), ["quorum_timeout_ms must be a whole number above zero, or none"])
+        self.assertTrue(any("quorum_timeout_ms" in text for text in Config(quorum_timeout_ms=100).advice()))
+        self.assertTrue(any("quorum_timeout_ms" in text for text in Config(quorum_timeout_ms=1200).advice()))
+        self.assertEqual(Config().advice(), [])
+
+
+class LeaderKnowledgeTest(unittest.TestCase):
+    """A follower names its leader only while it hears it (DS-02 5.2): after the minimum election timeout it says it does not know."""
+
+    def follower(self):
+        node = RaftNode("c", ["a", "b"], Config(), NullStorage(), rand=lambda low, high: high, apply=lambda index, entry: None)
+        node.receive(100.0, "a", AppendEntries(1, "a", 0, 0, (Entry(1, None),), 1, True, 90.0))
+        self.assertEqual(node.leader_id, "a")
+        return node
+
+    def test_the_leader_is_named_while_it_is_heard_and_forgotten_after_the_minimum_election_timeout(self):
+        node = self.follower()
+        node.tick(100.0 + Config().election_min_ms - 1)
+        self.assertEqual(node.leader_id, "a")
+        node.tick(100.0 + Config().election_min_ms)
+        self.assertIsNone(node.leader_id)
+        self.assertEqual(node.role, FOLLOWER, "this is not yet an election: its own timeout is later")
+
+    def test_the_leader_is_named_again_when_it_comes_back(self):
+        node = self.follower()
+        node.tick(100.0 + Config().election_min_ms + 50)
+        self.assertIsNone(node.leader_id)
+        node.receive(1200.0, "a", AppendEntries(1, "a", 1, 1, (), 1, True, 1190.0))
+        self.assertEqual(node.leader_id, "a")
 
 
 class SweepTest(unittest.TestCase):

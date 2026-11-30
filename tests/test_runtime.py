@@ -43,7 +43,8 @@ def wait_for(condition, timeout=10.0, step=0.02):
 
 
 class Cluster:
-    def __init__(self, size=3, **options):
+    def __init__(self, size=3, raft_config=FAST, **options):
+        self.raft_config = raft_config  # FAST is tight on purpose; a test that is about something else than elections may give a looser one
         self.net = LocalNet(seed=1)
         self.ids = ["n%d" % i for i in range(size)]
         self.runtimes = {}
@@ -52,7 +53,7 @@ class Cluster:
             self.runtimes[node_id] = self.build(node_id, **options)
 
     def build(self, node_id, **options):
-        config = nodemod.NodeConfig("local", node_id, tuple(i for i in self.ids if i != node_id), boot_ms=int(time.time() * 1000), raft=FAST)
+        config = nodemod.NodeConfig("local", node_id, tuple(i for i in self.ids if i != node_id), boot_ms=int(time.time() * 1000), raft=self.raft_config, bootstrap=True)
         runtime = NodeRuntime.recover(config, self.files[node_id], self.net.transport(node_id), dns_host="127.0.0.1", **options)
         self.net.add(node_id, runtime)
         return runtime
@@ -155,7 +156,7 @@ class StatsTest(ClusterCase):
         self.assertIn("queue_now", stats["dns"])
         self.assertNotIn("disk", stats)  # these nodes have plain files: nothing times them
         metered = MeteredFileStore(MemFileStore())
-        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
         runtime = Runtime.recover(config, metered, LocalNet().transport("n0"))
         runtime.start()
         self.addCleanup(runtime.stop)
@@ -193,7 +194,7 @@ class DiskTest(ClusterCase):
         from p18.adapters.filefaults import FaultyFileStore
 
         files = FaultyFileStore(MemFileStore())
-        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", (), boot_ms=1, raft=FAST, bootstrap=True)
         runtime = NodeRuntime.recover(config, files, LocalNet().transport("n0"))
         runtime.start()
         self.addCleanup(runtime.stop)
@@ -215,7 +216,7 @@ class DiskTest(ClusterCase):
         store.save_hard_state(1, None)
         store.replace_log_suffix(1, [Entry(1, None)] * 5)
         store.save_hint(Hint(123456, 4))
-        config = nodemod.NodeConfig("local", "n0", ("n1", "n2"), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1", "n2"), boot_ms=1, raft=FAST, bootstrap=True)
         runtime = NodeRuntime.recover(config, files, LocalNet().transport("n0"), segment_size=200)
         self.assertEqual(runtime._core._restored_last_current_ms, 123456)
         self.assertEqual((runtime._core.raft.last_applied, runtime._core.storage._segment_size), (4, 200))  # the entries the hint says were committed are applied
@@ -223,7 +224,7 @@ class DiskTest(ClusterCase):
     def test_a_damaged_disk_stops_the_start_instead_of_guessing(self):
         files = MemFileStore()
         files.replace("hardstate", b"this is not a record")
-        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST, bootstrap=True)
         with self.assertRaises(RecoveryError):
             NodeRuntime.recover(config, files, LocalNet().transport("n0"))
 
@@ -242,7 +243,7 @@ class FiveNodeTest(ClusterCase):
 
 class QueueTest(unittest.TestCase):
     def runtime(self, **options):
-        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST, bootstrap=True)
         return NodeRuntime.recover(config, MemFileStore(), LocalNet().transport("n0"), **options)
 
     def test_deliver_never_blocks_and_a_full_inbox_drops_the_newest(self):
@@ -386,13 +387,24 @@ class BootNumberTest(unittest.TestCase):
         from p18.core.store import Hint
 
         files = MemFileStore()
-        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=5_000, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=5_000, raft=FAST, bootstrap=True)
         first = NodeRuntime.recover(config, files, LocalNet().transport("n0"))
         first._core.storage.save_hint(Hint(9_000_000, 0))  # what the first incarnation wrote while it ran: a wall time of 9 000 s
-        again = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=7_000, raft=FAST), files, LocalNet().transport("n0"))  # a clock 8 993 s behind
-        self.assertEqual(again.config.boot_ms, 9_000_001)
-        later = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=20_000_000, raft=FAST), files, LocalNet().transport("n0"))
-        self.assertEqual(later.config.boot_ms, 20_000_000, "a clock that is right is left alone")
+        again = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=7_000, raft=FAST, bootstrap=True), files, LocalNet().transport("n0"))  # a clock 8 993 s behind
+        self.assertEqual(again._core.boot_ms, 9_000_001)
+        later = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=20_000_000, raft=FAST, bootstrap=True), files, LocalNet().transport("n0"))
+        self.assertEqual(later._core.boot_ms, 20_000_000, "a clock that is right is left alone")
+
+    def test_the_boot_number_never_goes_back_even_with_no_hint(self):
+        """A node that was never fresh wrote no hint, and a clock that went back would still give it an old number: the files remember the last one."""
+        files = MemFileStore()
+        first = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=5_000, raft=FAST, bootstrap=True), files, LocalNet().transport("n0"))
+        self.assertEqual(first._core.boot_ms, 5_000)
+        again = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1_000, raft=FAST, bootstrap=True), files, LocalNet().transport("n0"))
+        self.assertEqual(again._core.boot_ms, 5_001)
+        self.assertEqual(again.stats()["boot_ms"], 5_001)
+        third = NodeRuntime.recover(nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=5_001, raft=FAST, bootstrap=True), files, LocalNet().transport("n0"))
+        self.assertEqual(third._core.boot_ms, 5_002, "the same number twice would be a frame of the old process taken for the new one")
 
 
 if __name__ == "__main__":

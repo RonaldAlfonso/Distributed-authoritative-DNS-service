@@ -11,7 +11,8 @@ What it adds to the classic algorithm, all from ADR 0001:
   * the vote rule that ignores a candidate while a leader was heard within the minimum
     election timeout (section 4.4), plus Pre-Vote, so a node that was cut off cannot raise the term
     and depose a healthy leader when it returns (not needed for safety, see the spike results);
-  * a leader that steps down when a majority has not acknowledged it for `stepdown_ms`;
+  * a leader that stops claiming to be current when a majority has not acknowledged it for `stepdown_ms`, and gives up the role when that lasts
+    `quorum_ms` (two timers: not being able to prove it is current is cheap and passes by itself, giving up the role is an election);
   * a freshness lease and the three regimes Fresh, Stale and Expired (section 4.5, DS-02).
 """
 import hashlib
@@ -21,6 +22,7 @@ from typing import Dict, List, Optional, Tuple
 FOLLOWER, CANDIDATE, LEADER = "follower", "candidate", "leader"
 FRESH, STALE, EXPIRED = "fresh", "stale", "expired"
 SNAPSHOT_RETRY_HEARTBEATS = 1  # heartbeats to wait for the reply to a snapshot chunk before sending it again: about a round trip, so a chunk in flight is not sent twice
+SNAPSHOT_REFUSED_HEARTBEATS = 10  # heartbeats to wait before sending a snapshot again to a follower that refused it; doubles with each refusal, up to 32 times this
 
 
 @dataclass(frozen=True)
@@ -31,10 +33,19 @@ class Config:
     election_min_ms: int = 1000
     election_max_ms: int = 2000
     lease_ms: int = 300
-    stepdown_ms: int = 300
+    stepdown_ms: int = 300  # S: how old the acknowledgement of a majority may be for the leader to count as current (the freshness of a leader)
     stale_window_ms: int = 30000
     max_batch: int = 64
     snapshot_chunk: int = 256 * 1024  # octets of a snapshot in one InstallSnapshot (AR-01 4.2)
+    # Q: how long a leader goes without the acknowledgement of a majority before it gives up the role. None: four fifths of election_min_ms (never below
+    # stepdown_ms), the time after which the rest of the group may elect another leader, so that the old one has stopped claiming the role by then.
+    quorum_timeout_ms: Optional[int] = None
+
+    @property
+    def quorum_ms(self) -> int:
+        if self.quorum_timeout_ms is not None:
+            return self.quorum_timeout_ms
+        return max(self.stepdown_ms, self.election_min_ms * 4 // 5)
 
     def problems(self) -> list:
         """What makes the configuration impossible to run: a node with any of these does not start. They are the shapes that break the protocol
@@ -43,6 +54,8 @@ class Config:
         for name in ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch", "snapshot_chunk"):
             if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
                 found.append("%s must be a whole number above zero" % name)
+        if self.quorum_timeout_ms is not None and (not isinstance(self.quorum_timeout_ms, int) or self.quorum_timeout_ms < 1):
+            found.append("quorum_timeout_ms must be a whole number above zero, or none")
         if found:
             return found
         if self.election_max_ms < self.election_min_ms:
@@ -59,6 +72,10 @@ class Config:
         found = []
         if self.stepdown_ms + self.lease_ms + margin_ms >= self.election_min_ms:
             found.append("stepdown_ms + lease_ms + %d ms of margin (%d) is not below election_min_ms (%d): the lease has no room for message delay" % (margin_ms, self.stepdown_ms + self.lease_ms + margin_ms, self.election_min_ms))
+        if self.quorum_ms < self.stepdown_ms:
+            found.append("quorum_timeout_ms (%d) is below stepdown_ms (%d): the leader gives up the role before it stops counting as current" % (self.quorum_ms, self.stepdown_ms))
+        if self.quorum_ms >= self.election_min_ms:
+            found.append("quorum_timeout_ms (%d) is not below election_min_ms (%d): a leader cut off from the group still claims the role when another is elected" % (self.quorum_ms, self.election_min_ms))
         if self.lease_ms < 2 * self.heartbeat_ms:
             found.append("lease_ms (%d) is below twice heartbeat_ms (%d): one lost heartbeat makes a node flap between fresh and stale" % (self.lease_ms, self.heartbeat_ms))
         if self.stale_window_ms < 3 * self.election_max_ms:
@@ -130,7 +147,10 @@ class AppendEntries:
     prev_term: int
     entries: Tuple[Entry, ...]
     commit: int
-    ready: bool  # the leader has committed an entry of its own term, so `commit` is exact
+    # The leader can prove that it is current: it committed an entry of its own term (so `commit` is exact) and a majority acknowledged it within
+    # stepdown_ms. A follower is fresh only on such a heartbeat, so a leader that lost its majority stops extending leases after stepdown_ms, as soon
+    # as it stops counting as current, and not only when it gives up the role (quorum_ms).
+    ready: bool
     sent_at: float  # the leader's own time, echoed back so it can date the acknowledgement
 
 
@@ -168,8 +188,12 @@ Send = Tuple[str, object]
 
 
 class RaftNode:
-    def __init__(self, node_id, peers, config, storage, rand, apply, restored=Restored(), snapshots=None):
-        """``snapshots`` serves and installs snapshots (DS-03 6.4): ``latest()`` gives ``(index, term, data)`` of the newest one the node holds or
+    def __init__(self, node_id, peers, config, storage, rand, apply, restored=Restored(), snapshots=None, joining=False):
+        """``joining``: the node was created empty in a group that already existed (a replacement for a node whose disk was lost, or a node that
+        started again with a blank memory). It may have promised votes and acknowledged entries that it no longer remembers, so it neither votes
+        nor stands for election until a leader has brought it up to date; see ``_finish_joining``.
+
+        ``snapshots`` serves and installs snapshots (DS-03 6.4): ``latest()`` gives ``(index, term, data)`` of the newest one the node holds or
         None, and ``install(index, term, data)`` verifies a snapshot received from the leader, replaces the state with it and returns whether it did.
         Without it the node never compacts and cannot catch up past the log of its leader."""
         assert restored.base <= restored.applied <= restored.base + len(restored.log), "applied entries must be in the log or in the snapshot"
@@ -181,11 +205,13 @@ class RaftNode:
         self.apply = apply
         self.term, self.voted_for = restored.term, restored.voted_for
         self.snapshots = snapshots
+        self.joining = joining
         self.base = restored.base  # entries 1 to base are not in ``log``: a snapshot holds their effect
         self.base_term = restored.base_term if restored.base else 0  # the term of entry ``base``, None if not known (then ``log`` is not empty)
         assert restored.base == 0 or restored.log or restored.base_term is not None, "a log with nothing in it needs the term of its base"
         self.log: List[Entry] = list(restored.log)
         self.snap_out: Dict[str, dict] = {}  # leader side: the snapshot being sent to each peer and how far it got
+        self._snapshot_sha: Optional[tuple] = None  # (index, SHA-256 in hexadecimal) of the snapshot being sent
         self.snap_in: Optional[dict] = None  # follower side: the snapshot being received
         self.quorum = (len(self.peers) + 1) // 2 + 1
 
@@ -276,8 +302,9 @@ class RaftNode:
 
     # ------------------------------------------------------------------ freshness
 
-    def _majority_acked(self, now):
-        recent = sum(1 for p in self.peers if self.ack_sent_at.get(p, -1e18) >= now - self.cfg.stepdown_ms)
+    def _majority_acked(self, now, window):
+        """True if a majority (this node counts) acknowledged a message sent within the last ``window`` ms."""
+        recent = sum(1 for p in self.peers if self.ack_sent_at.get(p, -1e18) >= now - window)
         return recent + 1 >= self.quorum
 
     def is_fresh(self, now):
@@ -285,7 +312,7 @@ class RaftNode:
         if self.role == LEADER:
             # A leader serves reads only after it committed an entry of its own term, so its
             # state includes everything committed before, and only while a majority follows it.
-            return self.commit_index >= self.term_start_index and self._majority_acked(now)
+            return self.commit_index >= self.term_start_index and self._majority_acked(now, self.cfg.stepdown_ms)
         return self.lease_until > now and self.leader_ready and self.last_applied >= self.announced_commit
 
     def regime(self, now):
@@ -302,7 +329,9 @@ class RaftNode:
         if self.election_deadline is None:
             self._reset_election(now)
         if self.role == LEADER:
-            if not self._majority_acked(now):
+            if not self._majority_acked(now, self.cfg.quorum_ms):
+                # Not for the short window of the freshness: a pause of the loop of a few hundred ms (a large zone, a snapshot, the disk) leaves the leader
+                # not current for a moment, which passes by itself, and used to cost an election and seconds without a leader.
                 self.role = FOLLOWER
                 self.leader_id = None
                 self.last_leader_contact = None
@@ -314,19 +343,34 @@ class RaftNode:
                 # for its reply, and not that plus up to a heartbeat.
                 out += [m for m in (self._snapshot_message(peer, now) for peer in list(self.snap_out)) if m is not None]
         elif now >= self.election_deadline:
-            out += self._start_prevote(now)
+            if self.joining:
+                self._reset_election(now)  # it does not stand: its log may lack entries a majority acknowledged
+            else:
+                out += self._start_prevote(now)
+        if self.role == FOLLOWER and self.leader_id is not None and not self._heard_leader(now):
+            # Nothing from it for the minimum election timeout, after which the rest of the group may elect another (ADR 0001, 4.4). The node no longer
+            # knows who leads, and says so (``no_leader``, DS-02 5.2) instead of sending its clients to a node that may be gone until its own election starts.
+            self.leader_id = None
         if self.is_fresh(now):
             self.last_current = now
+            if self.joining:
+                self._finish_joining()
         return out
 
     def propose(self, now, command) -> Tuple[Optional[int], List[Send]]:
         """Append a command if this node is the leader. Returns (index, messages)."""
-        if self.role != LEADER:
+        return self.propose_many(now, [command])
+
+    def propose_many(self, now, commands) -> Tuple[Optional[int], List[Send]]:
+        """Append several commands in one write of the log and send one message to each peer (group commit): the cost of the write to disk and of
+        the frames is paid once for all of them, not once for each. Returns (index of the first, messages); None if this node is not the leader."""
+        if self.role != LEADER or not commands:
             return None, []
-        index = self._append([Entry(self.term, command)])
+        first = self._last_index() + 1
+        self._append([Entry(self.term, command) for command in commands])
         out = [m for m in (self._append_message(p, now) for p in self.peers) if m is not None]
         self._advance_commit()
-        return index, out
+        return first, out
 
     def receive(self, now, src, msg) -> List[Send]:
         if isinstance(msg, AppendEntries):
@@ -358,8 +402,18 @@ class RaftNode:
         msg = PreVote(self.prevote_term, self.id, self._last_index(), self._term_at(self._last_index()))
         return [(p, msg) for p in self.peers]
 
+    def _finish_joining(self):
+        """A joining node that is fresh holds every entry the leader had committed, and has applied them. From here its log is as good as any
+        other, but it may still have promised, before it lost its memory, a vote in the term it now sees. It takes that vote to be for the
+        leader it follows, so it cannot give the same term to a second candidate (a request delayed in the network would do it). In the
+        next term it votes as any node does. The caller makes the end of the joining durable once this has been written."""
+        self.joining = False
+        if self.voted_for is None and self.leader_id is not None:
+            self.voted_for = self.leader_id
+            self.storage.save_hard_state(self.term, self.voted_for)
+
     def _on_prevote(self, now, src, m):
-        if self._heard_leader(now):
+        if self.joining or self._heard_leader(now):
             return []
         granted = m.term > self.term and self._log_ok(m.last_log_term, m.last_log_index)
         return [(src, PreVoteReply(self.term, m.term, granted))]
@@ -391,6 +445,8 @@ class RaftNode:
         return [(p, msg) for p in self.peers]
 
     def _on_request_vote(self, now, src, m):
+        if self.joining:
+            return []  # it may have voted in this term before it lost its memory: it gives no vote until it is up to date
         if self._heard_leader(now):
             return []  # ADR 0001, section 4.4: a healthy leader is not deposed by a vote request
         if m.term < self.term:
@@ -444,7 +500,7 @@ class RaftNode:
             return self._snapshot_message(peer, now)
         self.snap_out.pop(peer, None)
         entries = tuple(self.log[prev - self.base:prev - self.base + self.cfg.max_batch])
-        ready = self.commit_index >= self.term_start_index
+        ready = self.is_fresh(now)
         return peer, AppendEntries(self.term, self.id, prev, self._term_at(prev), entries,
                                    self.commit_index, ready, now)
 
@@ -461,8 +517,12 @@ class RaftNode:
         index, term, data = latest
         sending = self.snap_out.get(peer)
         if sending is None or sending["index"] != index:
-            sending = self.snap_out[peer] = {"index": index, "term": term, "data": data, "offset": 0, "sha": hashlib.sha256(data).hexdigest(),
-                                             "sent_offset": None, "sent_at": 0.0}
+            if self._snapshot_sha is None or self._snapshot_sha[0] != index:
+                self._snapshot_sha = (index, hashlib.sha256(data).hexdigest())  # once for all the followers, not once for each
+            sending = self.snap_out[peer] = {"index": index, "term": term, "data": data, "offset": 0, "sha": self._snapshot_sha[1],
+                                             "sent_offset": None, "sent_at": 0.0, "refused": 0, "retry_at": 0.0}
+        if now < sending["retry_at"]:
+            return None  # it refused the last one: not again at once (see ``_on_snapshot_reply``)
         offset = sending["offset"]
         if sending["sent_offset"] == offset and now - sending["sent_at"] < SNAPSHOT_RETRY_HEARTBEATS * self.cfg.heartbeat_ms:
             # The chunk is on its way and its reply has not come. Every heartbeat used to send it again, and every copy started a chain of replies and
@@ -481,9 +541,15 @@ class RaftNode:
             return []
         sending["sent_offset"] = None  # an answer came: the next chunk may go at once
         if not m.ok:
-            sending["offset"] = 0  # the follower refused what it got: start again
-        else:
-            sending["offset"] = min(m.next_offset, len(sending["data"]))
+            # The follower refused what it got (it did not verify, or it could not install it). The same snapshot sent at once would be refused at once,
+            # and each refusal would bring the next copy at the speed of the network, for ever: it starts again after a wait that doubles with each refusal.
+            sending["offset"] = 0
+            sending["refused"] += 1
+            wait = SNAPSHOT_REFUSED_HEARTBEATS * self.cfg.heartbeat_ms * 2 ** min(sending["refused"] - 1, 5)
+            sending["retry_at"] = now + wait
+            return []
+        sending["refused"] = 0
+        sending["offset"] = min(m.next_offset, len(sending["data"]))
         if m.ok and sending["offset"] >= len(sending["data"]):  # all of it arrived and was installed
             self.match_index[src] = max(self.match_index[src], m.index)
             self.next_index[src] = max(self.next_index[src], m.index + 1)

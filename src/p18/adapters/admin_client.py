@@ -135,7 +135,7 @@ def main(argv=None, out=sys.stdout, err=sys.stderr) -> int:
     args = parser.parse_args(argv)
 
     host, _, port = args.node.rpartition(":")
-    if not host or not port.isdigit():
+    if not host or not (port.isascii() and port.isdigit()):  # str.isdigit() is also true for "\u00b2" and other digits that int() refuses
         print("--node is HOST:PORT", file=err)
         return 2
     try:

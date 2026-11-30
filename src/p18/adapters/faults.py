@@ -35,6 +35,8 @@ from p18.core.codec import A, TYPE_A
 from p18.core.names import parse_name
 from p18.core.zone import make_rrset
 
+from .errorhook import report
+
 MAX_DELAY_MS = 10_000
 COMMANDS = ("block", "heal", "loss", "duplicate", "delay", "drift", "pause", "resume", "corrupt", "crash_at", "fail_after", "slow", "reset")
 
@@ -61,7 +63,8 @@ class DriftClock:
 class _DelayLine:
     """Sends frames at their due time, from one thread, in the order of their due times."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_error=None) -> None:
+        self._on_error = on_error  # ``on_error(where, failure)``, or None
         self._heap: list = []
         self._counter = 0
         self._cv = threading.Condition()
@@ -87,15 +90,16 @@ class _DelayLine:
                 _, _, send, dst, frame = heapq.heappop(self._heap)
             try:
                 send(dst, frame)
-            except Exception:  # the inner transport must not raise; if it does, the frame is lost
-                pass
+            except Exception as failure:  # the inner transport must not raise; if it does, the frame is lost, and the failure is reported
+                report(self._on_error, "faults.delay_line", failure)
 
 
 class FaultyTransport:
     """The ``Transport`` port with faults in front of another transport."""
 
-    def __init__(self, inner, rng: random.Random, paused) -> None:
+    def __init__(self, inner, rng: random.Random, paused, on_error=None) -> None:
         self.inner, self._rng, self._paused = inner, rng, paused
+        self._on_error = on_error  # called as ``on_error(where, failure)``, looked up when it is needed
         self.blocked: frozenset = frozenset()
         self.loss = 0.0
         self.duplicate = 0.0
@@ -125,7 +129,7 @@ class FaultyTransport:
             else:
                 self.counts["delayed"] += 1
                 if self._line is None:
-                    self._line = _DelayLine()
+                    self._line = _DelayLine(lambda where, failure: report(self._on_error, where, failure))
                 self._line.put(time.monotonic() + wait / 1000.0, self.inner.send, dst, frame)
 
 
@@ -150,7 +154,7 @@ def corrupt_record(state, zone, name, address: str) -> str | None:
     if error is not None:
         return str(error)
     state._zones = {**state._zones, zone: changed.with_version(good.version)}
-    state.generation += 1
+    state.new_generation()
     return None
 
 
@@ -162,7 +166,8 @@ def _rate(command, key="rate"):
 class Faults:
     """The fault state of one node. ``apply`` changes it; the wrappers read it."""
 
-    def __init__(self, base_clock, seed: int = 0) -> None:
+    def __init__(self, base_clock, seed: int = 0, on_error=None) -> None:
+        self.on_error = on_error  # ``on_error(where, failure)``: told of a failure that a thread of the faults caught. The node gives its own (``NodeRuntime.report_error``)
         self.clock = DriftClock(base_clock)
         self.rng = random.Random(seed)
         self._paused = threading.Event()
@@ -173,7 +178,7 @@ class Faults:
     # --- what the node plugs in --------------------------------------------------------------
 
     def wrap_transport(self, inner) -> FaultyTransport:
-        self._transport = FaultyTransport(inner, self.rng, self._paused.is_set)
+        self._transport = FaultyTransport(inner, self.rng, self._paused.is_set, lambda where, failure: report(self.on_error, where, failure))
         return self._transport
 
     def attach_files(self, files) -> None:

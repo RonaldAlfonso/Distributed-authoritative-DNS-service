@@ -20,7 +20,6 @@ The runtime knows nothing about Ray: it needs a ``Transport`` and, for restarts,
 from __future__ import annotations
 
 import collections
-import dataclasses
 import queue
 import random
 import threading
@@ -38,6 +37,7 @@ from p18.ports.sink import NullSink
 from .admin_http import AdminHttp
 from .audit_log import AuditLog
 from .dns_frontend import DnsFrontend
+from .errorhook import SinkReporter, report
 from .faults import corrupt_record
 
 FRAME_APPEND_ENTRIES = 5
@@ -60,9 +60,10 @@ def wall_ms() -> int:
 class _Outbound:
     """A bounded queue of frames for one peer, drained by its own thread."""
 
-    def __init__(self, dst: str, transport, capacity: int, on_error, on_drop) -> None:
+    def __init__(self, dst: str, transport, capacity: int, on_error, on_drop, on_failure=None) -> None:
+        """``on_error()`` counts a send that raised; ``on_failure(where, failure)``, if given, is told what it raised (``errorhook.report``)."""
         self.dst, self.transport, self.capacity = dst, transport, capacity
-        self._on_error, self._on_drop = on_error, on_drop
+        self._on_error, self._on_drop, self._on_failure = on_error, on_drop, on_failure
         self._frames: collections.deque = collections.deque()
         self._cv = threading.Condition()
         self._stop = False
@@ -98,8 +99,9 @@ class _Outbound:
                 frame = self._frames.popleft()
             try:
                 self.transport.send(self.dst, frame)
-            except Exception:  # a transport must not raise, but one that does must not kill the thread
+            except Exception as failure:  # a transport must not raise, but one that does must not kill the thread
                 self._on_error()
+                report(self._on_failure, "runtime.send", failure)
 
 
 class NodeRuntime:
@@ -140,6 +142,9 @@ class NodeRuntime:
             clock = faults.clock  # a clock that can drift, over the one given
         self._clock, self._wall = clock, wall
         self._sink = sink or NullSink()
+        self._errors = SinkReporter(self._sink, config.node_id)  # the ``on_error`` of every thread of this node: what a catch-all caught goes to the sink as an ``error`` event
+        if faults is not None and faults.on_error is None:
+            faults.on_error = self.report_error
         self._core = nodemod.NodeCore(config, storage, rand or (lambda lo, hi: random.randint(lo, hi)), self._sink, restored, state, last_current_ms)
         self._inbox: queue.Queue = queue.Queue(maxsize=inbox_size)
         self._admin_inbox: queue.Queue = queue.Queue(maxsize=_ADMIN_QUEUE)
@@ -152,11 +157,12 @@ class NodeRuntime:
         self._view = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="p18-loop-" + config.node_id, daemon=True)
-        self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop) for peer in config.peers}
-        self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view, clock=clock, paused=faults.is_paused if faults is not None else None) if dns_host else None
+        self._out = {peer: _Outbound(peer, transport, outbound_size, self._count_send_error, self._count_out_drop, self.report_error) for peer in config.peers}
+        self._dns = DnsFrontend(dns_host, dns_port, lambda: self._view, clock=clock, paused=faults.is_paused if faults is not None else None,
+                                on_error=self.report_error) if dns_host else None
         self._audit = AuditLog(audit_files, config.node_id) if admin_host and audit_files is not None else None
         self._admin_http = AdminHttp(self, admin_host, admin_port, keys=admin_keys,
-                                     wall_s=lambda: self._wall() / 1000.0, audit=self._audit) if admin_host else None
+                                     wall_s=lambda: self._wall() / 1000.0, audit=self._audit, on_error=self.report_error) if admin_host else None
         for note in self._audit.notes if self._audit is not None else ():
             self._sink.log({"event": "audit", "node": config.node_id, "note": note})
         self.stopped_reason: str | None = None
@@ -170,7 +176,8 @@ class NodeRuntime:
         committed applied after it. The rest of the log is applied as the leader announces commits. A damaged disk,
         or the files of another node, raise ``RecoveryError``: the node must not start on data it cannot trust. What
         the recovery repaired or skipped goes to the sink's log."""
-        recovered, error = storemod.recover(files, storemod.Meta(config.node_id, config.cluster), **({"segment_size": segment_size} if segment_size else {}))
+        recovered, error = storemod.recover(files, storemod.Meta(config.node_id, config.cluster), joining=not config.bootstrap and bool(config.peers),
+                                            **({"segment_size": segment_size} if segment_size else {}))
         if error is not None:
             raise RecoveryError(str(error))
         snapshot = (recovered.snapshot.index, recovered.snapshot.state) if recovered.snapshot is not None else None
@@ -178,12 +185,6 @@ class NodeRuntime:
         if problem is not None:
             raise RecoveryError(problem)
         restored, state = rebuilt
-        if recovered.last_current_ms is not None and config.boot_ms <= recovered.last_current_ms:
-            # The peers drop the frames of an incarnation older than the one they know, and they tell incarnations apart by this number, taken from the
-            # wall clock. A host whose clock is behind what the node wrote before it stopped would start with a number the peers take for an old
-            # incarnation, and every frame it sent would be dropped while it kept answering as if all were well. The hint holds a wall time that
-            # the previous incarnation reached, so this one starts after it.
-            config = dataclasses.replace(config, boot_ms=recovered.last_current_ms + 1)
         options.setdefault("audit_files", files)  # the audit file goes on the same disk as the store
         runtime = cls(config, recovered.store, transport, restored=restored, state=state, last_current_ms=recovered.last_current_ms, **options)
         runtime._files = files
@@ -204,6 +205,11 @@ class NodeRuntime:
             self._admin_http.start()
 
     def stop(self) -> None:
+        """Stop the node. Safe before ``start`` and more than once. A node that stops cleanly says so (``stopped_reason`` is ``"stopped"``, unless
+        an error had already given another), so that from here on a request is answered at once, as it is by a node that an error stopped, and not
+        left to wait for a loop that is gone."""
+        if self.stopped_reason is None:
+            self.stopped_reason = "stopped"
         self._stop.set()
         for out in self._out.values():
             out.stop()
@@ -212,8 +218,25 @@ class NodeRuntime:
         if self._dns is not None:
             self._dns.stop()
         self._wake()
-        self._thread.join(timeout=2.0)
+        if self._thread.is_alive():  # a thread that was never started cannot be joined
+            self._thread.join(timeout=2.0)
         self._fail_pending()
+        if self._audit is not None:
+            try:
+                self._audit.flush()  # the records of reads that were not flushed yet (audit_log): a stop is the last chance to make them durable
+            except Exception as failure:  # noqa: BLE001 stopping must finish, and the disk that failed is the news
+                self.report_error("runtime.audit_flush", failure)
+        closer = getattr(self._files, "close", None)  # a store on the file system keeps descriptors open for the files it appends to (``FsFileStore``)
+        if closer is not None:
+            try:
+                closer()
+            except Exception as failure:  # noqa: BLE001 as above
+                self.report_error("runtime.files_close", failure)
+
+    def report_error(self, where: str, failure: BaseException) -> None:
+        """The ``on_error`` hook of this node: what a catch-all of a thread caught goes to the sink as an ``error`` event (``errorhook.SinkReporter``). Also
+        for a transport or a ``Faults`` that the owner built, which can be given this method to call."""
+        self._errors(where, failure)
 
     @property
     def view(self):
@@ -229,7 +252,7 @@ class NodeRuntime:
 
     def stats(self) -> dict:
         out = dict(self._stats)
-        out["boot_ms"] = self.config.boot_ms  # a changed value means the process was restarted
+        out["boot_ms"] = self._core.boot_ms  # a changed value means the process was restarted
         out["node"] = {nodemod._counter_name(k): v for k, v in tuple(self._core.counters.items())}  # the loop adds counters while this reads them
         if self._dns is not None:
             out["dns"] = self._dns.stats()
@@ -238,6 +261,10 @@ class NodeRuntime:
                          "outbound_now": {peer: len(o._frames) for peer, o in self._out.items()}}
         if self._admin_http is not None:
             out["admin_http"] = self._admin_http.stats()  # requests served and refused, connections turned away, workers busy, requests waiting
+        out["errors"] = {"reported": self._errors.reported, "suppressed": self._errors.suppressed}  # exceptions the catch-alls caught: written to the sink, or left out for lack of budget
+        sink_stats = getattr(self._sink, "stats", None)
+        if sink_stats is not None:
+            out["sink_write_errors"] = sink_stats()["write_errors"]  # events the sink could not write: a disk that failed costs events, never the node
         if hasattr(self._files, "metrics"):
             out["disk"] = self._files.metrics()  # how many fsyncs and how long they took
         if self.faults is not None:
@@ -276,6 +303,7 @@ class NodeRuntime:
             self._stats["admin_rate_limited"] += 1  # the answer is explicit and the queue stays at its bound
             return nodemod.AdminOutcome("refused", "rate_limited")
         self._wake()
+        self._release_if_stopped()
         try:
             outcome = future.result(timeout=timeout)
         except Exception:
@@ -297,6 +325,7 @@ class NodeRuntime:
             self._drop_future(req_id)
             return None
         self._wake()
+        self._release_if_stopped()
         try:
             return future.result(timeout=timeout)
         except Exception:
@@ -322,19 +351,26 @@ class NodeRuntime:
         return self.faults.apply(command, corrupt=lambda zone, name, value: self._in_loop(lambda: corrupt_record(self._core.state, zone, name, value), timeout))
 
     def _in_loop(self, call, timeout: float):
-        """Run ``call`` on the loop thread, which owns the core, and return what it returns."""
+        """Run ``call`` on the loop thread, which owns the core, and return what it returns. A node that has stopped answers at once that it has, and not
+        after ``timeout``: the loop is not there to run the call."""
+        if self.stopped_reason is not None:
+            return "the node has stopped: %s" % self.stopped_reason
         future, req_id = self._new_future()
         try:
-            self._admin_inbox.put_nowait(_Call(req_id, call))
+            self._admin_inbox.put_nowait(_Call(req_id, lambda: (call(),)))  # in a tuple, so that a call that returns None is not mistaken for the None of a node that stopped
         except queue.Full:
             self._drop_future(req_id)
             return "the node is busy"
         self._wake()
+        self._release_if_stopped()
         try:
-            return future.result(timeout=timeout)
+            result = future.result(timeout=timeout)
         except Exception:
             self._drop_future(req_id)
             return "the node did not answer in time"
+        if result is None:  # the future was completed by the stop of the node, not by the loop
+            return "the node has stopped: %s" % self.stopped_reason
+        return result[0] if isinstance(result, tuple) else result  # a text is what the loop made of an exception of the call
 
     # --- the loop ----------------------------------------------------------------------------
 
@@ -356,10 +392,17 @@ class NodeRuntime:
 
     def _fatal(self, failure: BaseException) -> None:
         reason = "internal error: %s: %s" % (type(failure).__name__, failure)
+        # The event first and the reason after it: whoever sees the reason (a status read, a test) may look for the event at once.
+        self._sink.log({"event": "stop", "node": self.config.node_id, "reason": reason, "trace": traceback.format_exc(limit=8)[-1500:]})
         self.stopped_reason = reason
         self._stop.set()
-        self._sink.log({"event": "stop", "node": self.config.node_id, "reason": reason, "trace": traceback.format_exc(limit=8)[-1500:]})
         self._fail_pending()
+
+    def _release_if_stopped(self) -> None:
+        """Called after a future was registered and its request queued. If the node stopped meanwhile, nobody will complete it, so do it now: ``stop``
+        sets the reason before it completes the pending futures, so either the reason is seen here or the future is seen there."""
+        if self.stopped_reason is not None:
+            self._fail_pending()
 
     def _fail_pending(self) -> None:
         """Complete every future that is waiting for the loop, with None: the callers read it as 'the node stopped'."""
@@ -389,11 +432,16 @@ class NodeRuntime:
                     except queue.Empty:
                         break
                     self._handle_frame(frame)
+            waiting = []  # the administrative requests found together: one batch, so one write of the log and one frame to each peer
             for _ in range(32):
                 try:
                     request = self._admin_inbox.get_nowait()
                 except queue.Empty:
                     break
+                if isinstance(request, nodemod.AdminRequest):
+                    waiting.append(request)
+                    continue
+                self._take_admin(waiting)  # what came before keeps its place before this
                 now = self._clock()
                 if isinstance(request, _Call):
                     self._answer_call(request)
@@ -404,11 +452,22 @@ class NodeRuntime:
                     continue
                 self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(_with_time(request, now)))
+            self._take_admin(waiting)
             now = self._clock()
             if now >= next_tick:
                 self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(nodemod.Tick(now, self._wall())))
                 next_tick = max(next_tick + self._tick_ms, now)
+
+    def _take_admin(self, waiting: list) -> None:
+        """Give the core the administrative requests collected so far, as one batch (``nodemod.AdminBatch``)."""
+        if not waiting:
+            return
+        now = self._clock()
+        self._last_now = max(self._last_now, now)
+        batch = nodemod.AdminBatch(now, tuple(waiting))
+        waiting.clear()
+        self._do(self._core.handle(batch))
 
     def _handle_frame(self, item) -> None:
         """Hand a frame to the core with the time it arrived, but never earlier than the last event the core saw: its clock does not go back."""

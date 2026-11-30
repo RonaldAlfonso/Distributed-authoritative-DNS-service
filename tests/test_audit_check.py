@@ -34,7 +34,7 @@ class AuditCheckTest(unittest.TestCase):
     def setUpClass(cls):
         """A node with its files on disk answers four requests, so its audit.log has four records."""
         cls.directory = tempfile.TemporaryDirectory()
-        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST)
+        config = nodemod.NodeConfig("local", "n0", ("n1",), boot_ms=1, raft=FAST, bootstrap=True)
         runtime = NodeRuntime.recover(config, FsFileStore(cls.directory.name), LocalNet().transport("n0"),
                                       admin_host="127.0.0.1")
         runtime.start()

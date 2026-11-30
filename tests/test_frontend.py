@@ -1,3 +1,5 @@
+import errno
+import inspect
 import os
 import socket
 import tempfile
@@ -5,9 +7,12 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
-from p18.adapters.dns_frontend import DnsFrontend
-from p18.adapters.standalone import load_view, main
+from p18.adapters import dns_frontend
+from p18.adapters.dns_frontend import DnsFrontend, servfail
+from p18.adapters import standalone
+from p18.adapters.standalone import describe_interface, load_view, main, parse_listen
 from p18.core.codec import (
     A,
     CLASS_IN,
@@ -15,6 +20,7 @@ from p18.core.codec import (
     RCODE_NOERROR,
     RCODE_NXDOMAIN,
     RCODE_REFUSED,
+    RCODE_SERVFAIL,
     TYPE_A,
     Header,
     Message,
@@ -288,8 +294,8 @@ class LifecycleTest(unittest.TestCase):
         frontend = DnsFrontend("127.0.0.1", 0, flaky)
         frontend.start()
         self.addCleanup(frontend.stop)
-        with self.assertRaises(socket.timeout):
-            udp_ask(frontend.address, query("www.example.com."), timeout=0.5)
+        data, _ = udp_ask(frontend.address, query("www.example.com."))  # the query that failed is answered with SERVFAIL, not left without a reply
+        self.assertEqual(decode_message(data)[0].header.rcode, RCODE_SERVFAIL)
         data, _ = udp_ask(frontend.address, query("www.example.com."))
         self.assertEqual(decode_message(data)[0].header.rcode, RCODE_NOERROR)
         self.assertEqual(frontend.stats()["internal_errors"], 1)
@@ -300,6 +306,252 @@ class LifecycleTest(unittest.TestCase):
         self.addCleanup(first.stop)
         with self.assertRaises(OSError):
             DnsFrontend("127.0.0.1", first.address[1], lambda: VIEW).start()
+
+
+class ServfailTest(unittest.TestCase):
+    def test_a_header_only_servfail_with_the_id_the_opcode_and_rd_of_the_query(self):
+        wire = query("www.example.com.", msg_id=0x1234)
+        reply = servfail(wire)
+        message, _ = decode_message(reply)
+        self.assertEqual(len(reply), 12)
+        self.assertEqual((message.header.id, message.header.qr, message.header.rcode, message.header.rd), (0x1234, True, RCODE_SERVFAIL, True))
+        self.assertEqual(message.questions, ())
+
+    def test_no_reply_to_a_datagram_with_no_id_or_that_is_itself_a_response(self):
+        self.assertIsNone(servfail(b""))
+        self.assertIsNone(servfail(b"\x12"))
+        self.assertEqual(servfail(b"\x12\x34"), b"\x12\x34\x80\x02" + bytes(8))  # an id and nothing more: still answered
+        response = bytearray(query("www.example.com."))
+        response[2] |= 0x80
+        self.assertIsNone(servfail(bytes(response)))
+
+
+class BrokenViewSourceTest(unittest.TestCase):
+    """A view source that raises used to leave the query without a reply, and the exception was only counted."""
+
+    def make(self, **options):
+        self.errors = []
+        self.broken = True
+
+        def view():
+            if self.broken:
+                raise RuntimeError("boom")
+            return VIEW
+
+        frontend = DnsFrontend("127.0.0.1", 0, view, on_error=lambda where, failure: self.errors.append((where, type(failure).__name__, str(failure))), **options)
+        frontend.start()
+        self.addCleanup(frontend.stop)
+        return frontend
+
+    def test_udp_is_answered_with_servfail_and_the_error_is_reported(self):
+        frontend = self.make()
+        data, _ = udp_ask(frontend.address, query("www.example.com.", msg_id=7))
+        message, _ = decode_message(data)
+        self.assertEqual((message.header.id, message.header.rcode), (7, RCODE_SERVFAIL))
+        self.assertEqual(self.errors, [("dns.resolve_udp", "RuntimeError", "boom")])
+        self.assertEqual(frontend.stats()["rcodes"].get(RCODE_SERVFAIL), 1)  # it is an answer like any other, counted by RCODE
+
+    def test_tcp_is_answered_with_servfail_and_the_connection_stays_usable(self):
+        frontend = self.make()
+        with socket.create_connection(frontend.address, timeout=2.0) as sock:
+            tcp_send(sock, query("www.example.com.", msg_id=8))
+            self.assertEqual(decode_message(tcp_read(sock))[0].header.rcode, RCODE_SERVFAIL)
+            self.broken = False
+            tcp_send(sock, query("www.example.com.", msg_id=9))
+            self.assertEqual(decode_message(tcp_read(sock))[0].header.rcode, RCODE_NOERROR)
+        self.assertEqual([where for where, _, _ in self.errors], ["dns.resolve_tcp"])
+
+    def test_a_hook_that_raises_changes_nothing(self):
+        frontend = DnsFrontend("127.0.0.1", 0, lambda: 1 / 0, on_error=lambda where, failure: 1 / 0)
+        frontend.start()
+        self.addCleanup(frontend.stop)
+        data, _ = udp_ask(frontend.address, query("www.example.com."))
+        self.assertEqual(decode_message(data)[0].header.rcode, RCODE_SERVFAIL)
+
+
+class _Door:
+    """A socket whose ``method`` fails with ``code`` while ``failing`` is set, and counts the calls that failed."""
+
+    def __init__(self, real, method, code):
+        self._real, self._method, self._code = real, method, code
+        self.failing, self.failed = True, 0
+
+    def __getattr__(self, name):
+        target = getattr(self._real, name)
+        if name != self._method:
+            return target
+
+        def call(*args):
+            if self.failing:
+                self.failed += 1
+                time.sleep(0.001)  # a failing call that came back at once would be a spin without this: the point of the test is how often it is called
+                raise OSError(self._code, "injected")
+            return target(*args)
+        return call
+
+
+class _DoorFrontend(DnsFrontend):
+    """A front end whose TCP listener, or UDP socket, is a ``_Door`` from the start."""
+
+    def __init__(self, *args, door=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._door_spec, self.door = door, None
+
+    def _spawn(self, target, name):
+        wrapped = {"dns-tcp-acceptor": "_tcp", "dns-udp-reader": "_udp"}.get(name)
+        if wrapped is not None and self._door_spec is not None and self._door_spec[0] == wrapped:
+            self.door = _Door(getattr(self, wrapped), self._door_spec[1], self._door_spec[2])
+            setattr(self, wrapped, self.door)
+        super()._spawn(target, name)
+
+
+class FailingDoorTest(unittest.TestCase):
+    """An accept or a receive that fails at once (no descriptors left) used to be tried again with no wait: a thread at 100% of a CPU."""
+
+    def start(self, door):
+        frontend = _DoorFrontend("127.0.0.1", 0, lambda: VIEW, door=door)
+        frontend.start()
+        self.addCleanup(frontend.stop)
+        return frontend
+
+    def test_a_failing_accept_backs_off_and_the_acceptor_recovers(self):
+        frontend = self.start(("_tcp", "accept", errno.EMFILE))
+        # The listener is readable only when someone connects, but accept() on a Python socket blocks up to its timeout, so the thread calls it all the time.
+        time.sleep(0.8)
+        door = frontend.door
+        self.assertLess(door.failed, 12, "the acceptor did not wait between failures")  # 50, 100, 200, 400 ms...
+        self.assertEqual(frontend.stats()["accept_errors"], door.failed)
+        door.failing = False
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(frontend.address, timeout=2.0) as sock:
+                    tcp_send(sock, query("www.example.com."))
+                    self.assertEqual(decode_message(tcp_read(sock))[0].header.rcode, RCODE_NOERROR)
+                    return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("the acceptor did not recover")
+
+    def test_a_failing_receive_backs_off_and_the_reader_recovers(self):
+        frontend = self.start(("_udp", "recvfrom", errno.EMFILE))
+        time.sleep(0.8)
+        door = frontend.door
+        self.assertLess(door.failed, 12, "the reader did not wait between failures")
+        self.assertEqual(frontend.stats()["recv_errors"], door.failed)
+        door.failing = False
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            try:
+                data, _ = udp_ask(frontend.address, query("www.example.com."), timeout=0.5)
+                self.assertEqual(decode_message(data)[0].header.rcode, RCODE_NOERROR)
+                return
+            except socket.timeout:
+                pass
+        self.fail("the reader did not recover")
+
+    def test_a_listener_that_is_closed_ends_the_acceptor(self):
+        frontend = self.start(("_tcp", "accept", errno.EBADF))
+        time.sleep(0.3)
+        acceptor = [t for t in frontend._threads if t.name == "dns-tcp-acceptor"][0]
+        self.assertFalse(acceptor.is_alive())
+
+
+class TcpLimitsTest(unittest.TestCase):
+    def make(self, **options):
+        self.errors = []
+        frontend = DnsFrontend("127.0.0.1", 0, lambda: VIEW, on_error=lambda where, failure: self.errors.append((where, type(failure).__name__)), **options)
+        frontend.start()
+        self.addCleanup(frontend.stop)
+        return frontend
+
+    def connect(self, frontend, source="127.0.0.1"):
+        sock = socket.create_connection(frontend.address, timeout=2.0, source_address=(source, 0))
+        self.addCleanup(sock.close)
+        return sock
+
+    def test_the_defaults_are_small(self):
+        parameters = inspect.signature(DnsFrontend).parameters
+        self.assertEqual((parameters["max_tcp"].default, parameters["max_tcp_per_address"].default, parameters["tcp_first_byte_s"].default), (16, 4, 2.0))
+
+    def test_an_address_over_its_share_is_closed_at_once_and_the_others_are_not_hurt(self):
+        frontend = self.make(max_tcp=8, max_tcp_per_address=2)
+        mine = [self.connect(frontend), self.connect(frontend)]
+        time.sleep(0.2)  # let the acceptor take both
+        third = self.connect(frontend)
+        third.settimeout(1.0)
+        started = time.monotonic()
+        self.assertEqual(third.recv(1), b"")
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(frontend.stats()["tcp_refused_per_address"], 1)
+        self.assertEqual(frontend.stats().get("tcp_rejected", 0), 0)  # the node as a whole had room: it was the address
+        other = self.connect(frontend, "127.0.0.2")  # another address has its own share
+        tcp_send(other, query("www.example.com."))
+        self.assertIsNotNone(tcp_read(other))
+        tcp_send(mine[0], query("www.example.com."))
+        self.assertIsNotNone(tcp_read(mine[0]))
+        mine[0].close()
+        time.sleep(0.3)
+        again = self.connect(frontend)  # the place of the address was given back
+        tcp_send(again, query("www.example.com."))
+        self.assertIsNotNone(tcp_read(again))
+
+    def test_idle_connections_of_one_address_do_not_close_tcp_for_the_others(self):
+        frontend = self.make(max_tcp=4, max_tcp_per_address=2, tcp_first_byte_s=5.0)
+        for _ in range(2):
+            self.connect(frontend)  # the connections that say nothing
+        for _ in range(10):
+            self.connect(frontend)  # and the ones over the share
+        time.sleep(0.2)
+        other = self.connect(frontend, "127.0.0.2")
+        tcp_send(other, query("www.example.com."))
+        self.assertIsNotNone(tcp_read(other))
+
+    def test_a_connection_that_sends_nothing_is_closed_after_the_first_byte_timeout(self):
+        frontend = self.make(tcp_first_byte_s=0.3, tcp_idle_s=5.0)
+        silent = self.connect(frontend)
+        silent.settimeout(3.0)
+        started = time.monotonic()
+        self.assertEqual(silent.recv(1), b"")
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(frontend.stats().get("tcp_errors", 0), 0)
+
+    def test_a_connection_that_has_sent_is_held_for_the_idle_time_not_the_first_byte_time(self):
+        frontend = self.make(tcp_first_byte_s=0.3, tcp_idle_s=5.0)
+        sock = self.connect(frontend)
+        tcp_send(sock, query("www.example.com."))
+        self.assertIsNotNone(tcp_read(sock))
+        time.sleep(0.8)  # well beyond the first byte time
+        tcp_send(sock, query("www.example.com."))
+        self.assertIsNotNone(tcp_read(sock))
+
+    def test_a_thread_that_cannot_be_started_costs_that_connection_and_not_the_acceptor(self):
+        frontend = self.make(max_tcp=2, max_tcp_per_address=2)
+        real = dns_frontend.threading
+        failing = threading.Event()
+        failing.set()
+
+        class Shim:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            @staticmethod
+            def Thread(*args, **kwargs):
+                if failing.is_set() and kwargs.get("name") == "dns-tcp-conn":
+                    return mock.Mock(start=mock.Mock(side_effect=RuntimeError("can't start new thread")))
+                return real.Thread(*args, **kwargs)
+
+        with mock.patch.object(dns_frontend, "threading", Shim()):
+            for _ in range(6):  # more than max_tcp and the share: a place that was not given back would show
+                victim = self.connect(frontend)
+                victim.settimeout(2.0)
+                self.assertEqual(victim.recv(1), b"")
+            self.assertEqual(frontend.stats()["thread_start_errors"], 6)
+            failing.clear()
+            sock = self.connect(frontend)
+            tcp_send(sock, query("www.example.com."))
+            self.assertEqual(decode_message(tcp_read(sock))[0].header.rcode, RCODE_NOERROR)
+        self.assertEqual([failure for failure in self.errors if failure == ("dns.tcp_acceptor", "RuntimeError")], [("dns.tcp_acceptor", "RuntimeError")] * 6)
 
 
 class StandaloneTest(unittest.TestCase):
@@ -327,6 +579,53 @@ class StandaloneTest(unittest.TestCase):
                     with self.assertRaises(ValueError) as context:
                         load_view(specs)
                     self.assertIn(expected, str(context.exception))
+
+    def test_a_bare_port_is_the_loopback_address_and_every_interface_must_be_asked_for(self):
+        self.assertEqual(parse_listen("5300"), ("127.0.0.1", 5300))
+        self.assertEqual(parse_listen("127.0.0.1:5300"), ("127.0.0.1", 5300))
+        self.assertEqual(parse_listen("0.0.0.0:5300"), ("0.0.0.0", 5300))
+        self.assertEqual(parse_listen(":5300"), ("", 5300))
+        self.assertEqual(parse_listen("[::1]:5300"), ("::1", 5300))
+        self.assertEqual(parse_listen("0"), ("127.0.0.1", 0))
+
+    def test_a_listen_value_that_is_not_a_port_is_refused(self):
+        for bad in ("", "abc", "127.0.0.1:", "127.0.0.1:99999", "127.0.0.1:\u00b2", "-1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_listen(bad)
+
+    def test_the_start_up_line_says_which_interface_is_used(self):
+        self.assertEqual(describe_interface("127.0.0.1"), "interface 127.0.0.1")
+        for wildcard in ("", "0.0.0.0", "::"):
+            self.assertEqual(describe_interface(wildcard), "all interfaces")
+
+    def test_main_with_a_bare_port_listens_on_the_loopback_address_only_and_says_so(self):
+        import contextlib
+        import io
+
+        class Interrupted:
+            def wait(self):
+                raise KeyboardInterrupt
+
+        class Shim:  # only the module of the launcher sees it: the front end needs the real Event
+            Event = Interrupted
+
+        with tempfile.TemporaryDirectory() as directory:
+            zone = self.write(directory, "a.zone", ZONE)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(standalone, "threading", Shim()):
+                self.assertEqual(main(["--listen", "0", "--zone", zone]), 0)
+        self.assertIn("127.0.0.1", out.getvalue())
+        self.assertIn("interface 127.0.0.1", out.getvalue())
+        self.assertNotIn("all interfaces", out.getvalue())
+
+    def test_main_refuses_a_listen_value_that_is_not_a_port(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()) as err:
+            zone = self.write(directory, "a.zone", ZONE)
+            self.assertEqual(main(["--listen", "host:abc", "--zone", zone]), 1)
+        self.assertIn("--listen", err.getvalue())
 
     def test_main_refuses_a_bad_zone_without_starting(self):
         with tempfile.TemporaryDirectory() as directory:

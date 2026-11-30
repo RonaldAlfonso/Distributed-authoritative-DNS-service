@@ -259,6 +259,20 @@ class BlankRestartTest(RayCase):
         self.assertEqual(c.stats(follower)["recovered_entries"], 0)  # nothing was on disk
         self.assertTrue(c.wait_until(lambda: dig(c.dns_port(follower), "blank.example.com") == "10.0.0.8", 20))
 
+    def test_a_kill_is_a_crash_and_the_old_process_answers_nothing_after_it(self):
+        """``ray.kill`` is asynchronous (calls sent right after it were served by the old process); ``RayCluster.kill`` ends the worker with SIGKILL."""
+        c = self.cluster
+        follower = next(i for i in c.ids if i != self.leader)
+        boot_before = c.stats(follower)["boot_ms"]
+        c.kill(follower)
+        for _ in range(20):  # calls sent at once, as the experiment did
+            try:
+                stats = c.stats(follower)
+            except Exception:
+                continue  # the actor is unavailable: what a crash looks like
+            self.assertNotEqual(stats["boot_ms"], boot_before, "the old process answered after the kill")
+        self.assertTrue(c.wait_until(lambda: restarted_and_fresh(c, follower, boot_before), 40))
+
 
 def http(port, method, path, body=None):
     request = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=None if body is None else json.dumps(body).encode(), method=method)

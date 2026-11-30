@@ -1,0 +1,92 @@
+{
+  "name": "SC-15 a node of three gets an empty disk while the other two that held an acknowledged entry are not both up",
+  "nodes": 3,
+  "seed": 15,
+  "fault_ids": [
+    "F2"
+  ],
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 2,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 3000,
+      "do": "isolate",
+      "node": "$follower2"
+    },
+    {
+      "at": 6000,
+      "do": "kill",
+      "node": "$leader"
+    },
+    {
+      "at": 6000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 6100,
+      "do": "damage_disk",
+      "node": "$follower",
+      "how": "wipe_all"
+    },
+    {
+      "at": 6200,
+      "do": "heal"
+    },
+    {
+      "at": 6300,
+      "do": "restart",
+      "node": "$follower"
+    },
+    {
+      "at": 14000,
+      "do": "restart",
+      "node": "$leader"
+    }
+  ],
+  "end": 30000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 20
+    },
+    {
+      "check": "regime",
+      "node": "$follower2",
+      "between": [
+        9000,
+        13500
+      ],
+      "not": "fresh"
+    },
+    {
+      "check": "leader_elected",
+      "within_ms": 8000,
+      "after": 14000
+    },
+    {
+      "check": "converged",
+      "within_ms": 12000,
+      "after": 14000
+    }
+  ]
+}

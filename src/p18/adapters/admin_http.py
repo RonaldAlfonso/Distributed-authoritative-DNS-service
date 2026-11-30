@@ -1,6 +1,6 @@
 """The administrative HTTP endpoint (component A4; docs/design/data-persistence-security.md section 7.1).
 
-HTTP/1.1 with JSON bodies, on its own port, so that DNS keeps answering when administration is down.
+HTTP/1.0 with JSON bodies (the wire of ``httpserve``: one request on each connection, ``Connection: close``), on its own port, so that DNS keeps answering when administration is down.
 
 | Request                   | Meaning                                                      | Grant needed            |
 |---------------------------|--------------------------------------------------------------|-------------------------|
@@ -22,8 +22,10 @@ request, before it reaches the core: on the leader that is before the entry is a
 node refuses a write anyway.
 
 **Audit** (DS-03 8.5). With an ``AuditLog`` every request gets one record, refused and unauthenticated ones included,
-written and flushed before the answer goes out; if it cannot be written the answer is 500. Every method goes through
-the same path, so a PUT is audited too.
+written before the answer goes out; if it cannot be written the answer is 500. Every method goes through the same path,
+so a PUT is audited too. A record of a request that changed or could have changed something (accepted, rejected, unknown,
+refused) is flushed to disk before the answer; the record of a read that was answered is only appended and is made
+durable by the next flush or at most a second later (``audit_log``).
 
 Without ``keys`` there is no authentication: everyone who can reach the port is the administrator ``principal``. This is
 for development and tests only, so the server then listens on the loopback address only. ``curl`` works in that mode:
@@ -35,9 +37,16 @@ The server is ``httpserve.HttpServer``: a fixed pool of workers and a bounded qu
 head and on the body, and a limit on the size of a body, so a client that is slow or sends too much cannot hold the node, and sixteen writers at
 once are at most ``workers`` calls on the loop of the node, the others waiting in the queue or being told 429 ``rate_limited`` (DS-03 8.6, 7.1). A write waits for its outcome up to ``write_timeout`` seconds; if no outcome comes
 the answer is 504, and the administrator reads ``GET /v1/ops/{id}`` or sends the same request again (R5.1).
+
+**The body of a zone is encoded once.** ``GET /v1/zones/{zone}`` builds a dictionary of every record and encodes it, which for a zone of ten thousand records
+costs tens of milliseconds on a worker, holding the interpreter lock; eight pollers at once made the leader miss its heartbeats. The zone is an immutable
+value and its version and hash identify its content, so the encoded body is kept for ``(apex, version, hash, regime)`` in a small LRU, and a miss is built
+under a lock so that readers who come at the same moment build it once. The body is encoded compactly (the C encoder; no indentation) for this route only.
+``on_error(where, failure)`` is told of every exception a handler caught (``admin.handler``, ``admin.audit``) as well as of those of the server.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import threading
@@ -47,12 +56,17 @@ import urllib.parse
 from p18.core import admin, audit, auth
 from p18.core.names import parse_name
 from p18.core.state import valid_op_id
+from p18.core.zonehash import zone_hash_hex
 
 from . import httpserve, observability
+from .errorhook import report
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
+RETRY_AFTER_STATUSES = (429, 503)  # the answers that say "not now": the node is busy, has no leader, or is not ready (DS-02 5.2)
+RETRY_AFTER_S = 1  # one second: about a heartbeat and a half of waiting is no use, and an election takes one to two
 REFUSAL_AUDIT_PER_SECOND = 20  # records for what the server refuses before the handler, per second; the rest are counted in the next record
+ZONE_CACHE_ENTRIES = 8  # encoded bodies of ``GET /v1/zones/{zone}`` that are kept: a few zones, in the regimes a poller sees them in
 
 
 def load_keys(path: str) -> tuple[auth.Keys | None, str | None]:
@@ -94,6 +108,12 @@ def _audit_outcome(method: str, status: int, body) -> tuple[str, str | None]:
     return "refused", code  # a POST to no route, or another method
 
 
+def _compact(body: dict) -> bytes:
+    """The body of a big answer, encoded with the C encoder (no indentation, which makes the encoder fall back to Python code: 35 ms against 8 ms for
+    ten thousand records), keys sorted, and a line feed at the end like the other answers."""
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
 def _reject_float(text):
     raise ValueError("numbers must be integers")
 
@@ -114,21 +134,24 @@ def _pairs(pairs):
 class AdminHttp:
     def __init__(self, runtime, host: str = "127.0.0.1", port: int = 0, principal: str = "admin", write_timeout: float = 10.0,
                  max_body: int = admin.MAX_REQUEST_BYTES, keys: auth.Keys | None = None, wall_s=time.time,
-                 audit=None, workers: int = httpserve.WORKERS, queue_size: int = httpserve.QUEUE_SIZE) -> None:
+                 audit=None, workers: int = httpserve.WORKERS, queue_size: int = httpserve.QUEUE_SIZE, on_error=None) -> None:
         """``keys`` turns on signed requests. ``principal`` is the identity of every request when there are none.
         ``wall_s`` is the node's wall clock in seconds, against which the time of a request is checked. ``audit`` (an
         ``AuditLog``) gets one record for every request, written before the answer (DS-03 8.5). ``workers`` requests are served at once and
-        ``queue_size`` wait for a worker; a connection that finds the queue full gets 429 at once."""
+        ``queue_size`` wait for a worker; a connection that finds the queue full gets 429 at once. ``on_error`` is told of the exceptions the handlers catch."""
         if keys is None and host not in LOOPBACK:
             raise ValueError("without a key file the administrative interface listens on the loopback address only")
         self._runtime, self._principal, self._write_timeout, self._max_body = runtime, principal, write_timeout, max_body
         self._keys, self._wall_s, self._audit = keys, wall_s, audit
+        self.on_error = on_error
+        self._zone_lock = threading.Lock()  # held while an encoded body is built, so that concurrent misses build it once
+        self._zone_cache: collections.OrderedDict = collections.OrderedDict()  # (apex, version, hash, regime) -> encoded body, the least recently used first
         self._failures = auth.FailureLimit()  # failed authentications per address (DS-03 8.6)
         self._failures_lock = threading.Lock()  # requests are answered on several threads
         self._refusal_lock = threading.Lock()
         self._refusal_second, self._refusal_written, self._refusal_suppressed = 0, 0, 0  # the budget of audit records for what the server refuses
         self._server = httpserve.HttpServer(host, port, self._handle, workers=workers, queue_size=queue_size, timeout=SOCKET_TIMEOUT_S, overload=self._overloaded,
-                                            refusal=self._refused_before_the_handler)
+                                            refusal=self._refused_before_the_handler, on_error=self._report)
 
     @property
     def address(self) -> tuple:
@@ -184,10 +207,16 @@ class AdminHttp:
         status, body = admin.refusal_response(auth.RATE_LIMITED)
         return self._response(status, body, None)
 
+    def _report(self, where: str, failure: BaseException) -> None:
+        report(self.on_error, where, failure)
+
     @staticmethod
     def _response(status: int, body, signer=None) -> httpserve.Response:
-        data = json.dumps(body, sort_keys=True, indent=1).encode("utf-8") + b"\n"
+        """``body`` is a dictionary, encoded here, or ``bytes`` already encoded (the body of a zone, kept in the cache)."""
+        data = body if isinstance(body, bytes) else json.dumps(body, sort_keys=True, indent=1).encode("utf-8") + b"\n"
         headers = [("Content-Type", "application/json")]
+        if status in RETRY_AFTER_STATUSES:
+            headers.append(("Retry-After", str(RETRY_AFTER_S)))  # no leader yet, or a node that is not ready, or too busy: the client waits and tries again
         if signer is not None:
             headers.append((auth.HEADER_RESPONSE_SIGNATURE, signer(status, data)))
         return httpserve.Response(status, headers, data)
@@ -199,10 +228,13 @@ class AdminHttp:
         try:
             status, body, signer = self._answer(request, route)
         except Exception as failure:  # a bug in a handler must answer 500, not kill the thread silently
+            self._report("admin.handler", failure)
             status, body = 500, {"error": "internal error", "detail": type(failure).__name__}
+            request.audit_info["failure"] = type(failure).__name__  # the audit record says what failed, as the body does and no more
         try:
             self._record(request, status, body)
         except Exception as failure:  # no answer goes out without its record (DS-03 8.5)
+            self._report("admin.audit", failure)
             status, body, signer = 500, {"error": "the audit record could not be written", "detail": type(failure).__name__}, None
         return self._response(status, body, signer)
 
@@ -259,13 +291,31 @@ class AdminHttp:
             return
         info = request.audit_info
         outcome, code = _audit_outcome(request.command, status, body)
+        if code is None and "failure" in info:
+            code = "internal_error:%s" % info["failure"]
         op_id, kind, zone = info.get("op", (None, None, None))
         written = outcome in ("accepted", "rejected")
         self._audit.write(audit.Entry(
             time_ms=int(self._wall_s() * 1000), node=self._audit.node, remote=request.client_address[0],
             method=request.command, path=request.path, status=status, outcome=outcome, code=code,
             key=info.get("key"), principal=info.get("principal"), op_id=op_id, kind=kind, zone=zone,
-            version=body.get("version") if written else None, index=body.get("index") if written else None))
+            version=body.get("version") if written else None, index=body.get("index") if written else None),
+            durable=outcome != "read")  # a read changed nothing: its record is made durable by the next flush, not by an fsync of its own (audit_log)
+
+    def _zone_body(self, zone, regime: str) -> bytes:
+        """The encoded body of ``GET /v1/zones/{zone}``: from the cache if this very zone was encoded in this regime, else built (once, whoever asks at
+        the same moment) and kept. The key is what identifies the content of the zone: its apex, its version and its hash."""
+        key = (zone.apex.to_text(), zone.version, zone_hash_hex(zone), regime)
+        with self._zone_lock:
+            cached = self._zone_cache.get(key)
+            if cached is not None:
+                self._zone_cache.move_to_end(key)
+                return cached
+            body = _compact(admin.zone_json(zone, regime))
+            self._zone_cache[key] = body
+            while len(self._zone_cache) > ZONE_CACHE_ENTRIES:
+                self._zone_cache.popitem(last=False)
+            return body
 
     def _not_allowed(self, request, body, caller):
         return 405, {"error": "method not allowed"}
@@ -324,7 +374,7 @@ class AdminHttp:
                 return 503, {"error": "the node did not answer"}
             if found is None:
                 return 404, {"zone": zone.to_text(), "status": "not_found", "regime": status["regime"]}
-            return 200, admin.zone_json(found, status["regime"])
+            return 200, self._zone_body(found, status["regime"])
         if len(parts) == 3 and parts[1] == "ops":
             if not valid_op_id(parts[2]):
                 return admin.refusal_response("malformed", "id is 1 to 64 characters from A-Z a-z 0-9 - _")
