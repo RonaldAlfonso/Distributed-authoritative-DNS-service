@@ -57,6 +57,7 @@ from p18.core.state import valid_op_id
 from p18.core.zonehash import zone_hash_hex
 
 from . import httpserve, observability
+from .errorhook import report
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
@@ -131,15 +132,16 @@ def _pairs(pairs):
 class AdminHttp:
     def __init__(self, runtime, host: str = "127.0.0.1", port: int = 0, principal: str = "admin", write_timeout: float = 10.0,
                  max_body: int = admin.MAX_REQUEST_BYTES, keys: auth.Keys | None = None, wall_s=time.time,
-                 audit=None, workers: int = httpserve.WORKERS, queue_size: int = httpserve.QUEUE_SIZE) -> None:
+                 audit=None, workers: int = httpserve.WORKERS, queue_size: int = httpserve.QUEUE_SIZE, on_error=None) -> None:
         """``keys`` turns on signed requests. ``principal`` is the identity of every request when there are none.
         ``wall_s`` is the node's wall clock in seconds, against which the time of a request is checked. ``audit`` (an
         ``AuditLog``) gets one record for every request, written before the answer (DS-03 8.5). ``workers`` requests are served at once and
-        ``queue_size`` wait for a worker; a connection that finds the queue full gets 429 at once."""
+        ``queue_size`` wait for a worker; a connection that finds the queue full gets 429 at once. ``on_error`` is told of the exceptions the handlers catch."""
         if keys is None and host not in LOOPBACK:
             raise ValueError("without a key file the administrative interface listens on the loopback address only")
         self._runtime, self._principal, self._write_timeout, self._max_body = runtime, principal, write_timeout, max_body
         self._keys, self._wall_s, self._audit = keys, wall_s, audit
+        self.on_error = on_error
         self._zone_lock = threading.Lock()  # held while an encoded body is built, so that concurrent misses build it once
         self._zone_cache: collections.OrderedDict = collections.OrderedDict()  # (apex, version, hash, regime) -> encoded body, the least recently used first
         self._failures = auth.FailureLimit()  # failed authentications per address (DS-03 8.6)
@@ -147,7 +149,7 @@ class AdminHttp:
         self._refusal_lock = threading.Lock()
         self._refusal_second, self._refusal_written, self._refusal_suppressed = 0, 0, 0  # the budget of audit records for what the server refuses
         self._server = httpserve.HttpServer(host, port, self._handle, workers=workers, queue_size=queue_size, timeout=SOCKET_TIMEOUT_S, overload=self._overloaded,
-                                            refusal=self._refused_before_the_handler)
+                                            refusal=self._refused_before_the_handler, on_error=self._report)
 
     @property
     def address(self) -> tuple:
@@ -203,6 +205,9 @@ class AdminHttp:
         status, body = admin.refusal_response(auth.RATE_LIMITED)
         return self._response(status, body, None)
 
+    def _report(self, where: str, failure: BaseException) -> None:
+        report(self.on_error, where, failure)
+
     @staticmethod
     def _response(status: int, body, signer=None) -> httpserve.Response:
         """``body`` is a dictionary, encoded here, or ``bytes`` already encoded (the body of a zone, kept in the cache)."""
@@ -221,10 +226,13 @@ class AdminHttp:
         try:
             status, body, signer = self._answer(request, route)
         except Exception as failure:  # a bug in a handler must answer 500, not kill the thread silently
+            self._report("admin.handler", failure)
             status, body = 500, {"error": "internal error", "detail": type(failure).__name__}
+            request.audit_info["failure"] = type(failure).__name__  # the audit record says what failed, as the body does and no more
         try:
             self._record(request, status, body)
         except Exception as failure:  # no answer goes out without its record (DS-03 8.5)
+            self._report("admin.audit", failure)
             status, body, signer = 500, {"error": "the audit record could not be written", "detail": type(failure).__name__}, None
         return self._response(status, body, signer)
 
@@ -281,6 +289,8 @@ class AdminHttp:
             return
         info = request.audit_info
         outcome, code = _audit_outcome(request.command, status, body)
+        if code is None and "failure" in info:
+            code = "internal_error:%s" % info["failure"]
         op_id, kind, zone = info.get("op", (None, None, None))
         written = outcome in ("accepted", "rejected")
         self._audit.write(audit.Entry(
