@@ -88,7 +88,7 @@ Limits keep entries, snapshots and applying time bounded. They are checked when 
 
 ### 4.1 Operation kinds
 
-An **operation** is one request of the administrator. Every operation has a client-chosen **ID** (1 to 64 characters from `A-Z a-z 0-9 - _`; UUIDs are the recommendation) and may carry `if_version`, a precondition on the version of its zone. If the version is different when the operation is applied, it is rejected with `version_mismatch`. This is optimistic concurrency, which gives two administrators a clear error instead of a silent overwrite (R9.3; A15 of the synthesis).
+An **operation** is one request of the administrator. Every operation has a client-chosen **ID** (1 to 64 characters from `A-Z a-z 0-9 - _`; UUIDs are the recommendation) and, except `create_zone`, may carry `if_version`, a precondition on the version of its zone (`create_zone` has none: it needs a zone that does not exist, and one that carries `if_version` is Refused as malformed). If the version is different when the operation is applied, it is rejected with `version_mismatch`. This is optimistic concurrency, which gives two administrators a clear error instead of a silent overwrite (R9.3; A15 of the synthesis).
 
 | Kind | Fields | Effect |
 |------|--------|--------|

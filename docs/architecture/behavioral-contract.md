@@ -54,7 +54,7 @@ Extended errors (RFC 8914) are added only when the query carried an OPT record. 
 
 ### 4.1 Operations
 
-Every operation carries an **operation ID** chosen by the client (1 to 64 characters from `A-Z a-z 0-9 - _`; a UUID is the recommendation) and may carry `if_version`, a condition on the version of its zone.
+Every operation carries an **operation ID** chosen by the client (1 to 64 characters from `A-Z a-z 0-9 - _`; a UUID is the recommendation) and, except `create_zone`, may carry `if_version`, a condition on the version of its zone. `create_zone` has none, since there is no version before the zone exists: it is Rejected (`zone_exists`) when the zone is there, and a `create_zone` that carries `if_version` is Refused as malformed (400).
 
 | Operation | Effect |
 |-----------|--------|
