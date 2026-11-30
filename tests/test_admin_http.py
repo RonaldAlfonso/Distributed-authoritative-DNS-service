@@ -272,12 +272,23 @@ class BackpressureTest(HttpCase):
                 answer = sock.recv(4096)
             self.assertTrue(answer.startswith(b"HTTP/1.0 429 "), answer[:40])
             self.assertIn(b"rate_limited", answer)
+            self.assertIn(b"Retry-After: 1\r\n", answer)
             self.assertEqual(server.stats()["overloaded"], 1)
         finally:
             release.set()
             server.stop()
             for sock in sockets:
                 sock.close()
+
+
+class RetryAfterTest(unittest.TestCase):
+    def test_the_answers_that_say_not_now_say_how_long_to_wait_and_the_others_do_not(self):
+        for status in (429, 503):
+            with self.subTest(status):
+                self.assertIn(("Retry-After", "1"), AdminHttp._response(status, {"code": "no_leader"}).headers)
+        for status in (200, 400, 401, 403, 404, 409, 413, 421):
+            with self.subTest(status):
+                self.assertNotIn("Retry-After", [name for name, _ in AdminHttp._response(status, {}).headers])
 
 
 class SafetyTest(unittest.TestCase):

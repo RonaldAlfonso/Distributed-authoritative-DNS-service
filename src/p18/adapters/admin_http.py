@@ -52,6 +52,8 @@ from . import httpserve, observability
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
+RETRY_AFTER_STATUSES = (429, 503)  # the answers that say "not now": the node is busy, has no leader, or is not ready (DS-02 5.2)
+RETRY_AFTER_S = 1  # one second: about a heartbeat and a half of waiting is no use, and an election takes one to two
 REFUSAL_AUDIT_PER_SECOND = 20  # records for what the server refuses before the handler, per second; the rest are counted in the next record
 
 
@@ -188,6 +190,8 @@ class AdminHttp:
     def _response(status: int, body, signer=None) -> httpserve.Response:
         data = json.dumps(body, sort_keys=True, indent=1).encode("utf-8") + b"\n"
         headers = [("Content-Type", "application/json")]
+        if status in RETRY_AFTER_STATUSES:
+            headers.append(("Retry-After", str(RETRY_AFTER_S)))  # no leader yet, or a node that is not ready, or too busy: the client waits and tries again
         if signer is not None:
             headers.append((auth.HEADER_RESPONSE_SIGNATURE, signer(status, data)))
         return httpserve.Response(status, headers, data)

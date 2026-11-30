@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-RAFT_PARAMS = ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch", "snapshot_chunk")
+RAFT_PARAMS = ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "quorum_timeout_ms", "stale_window_ms", "max_batch", "snapshot_chunk")
 NODE_PARAMS = ("snapshot_every", "log_keep", "hint_every_ms", "segment_size")  # of the node and its files, not of the log: DS-03 6.3, 6.4
 PARAMS = RAFT_PARAMS + NODE_PARAMS
 REGIMES = ("fresh", "stale", "expired", "starting", "down")

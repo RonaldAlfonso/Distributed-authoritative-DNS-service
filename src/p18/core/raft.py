@@ -11,7 +11,8 @@ What it adds to the classic algorithm, all from ADR 0001:
   * the vote rule that ignores a candidate while a leader was heard within the minimum
     election timeout (section 4.4), plus Pre-Vote, so a node that was cut off cannot raise the term
     and depose a healthy leader when it returns (not needed for safety, see the spike results);
-  * a leader that steps down when a majority has not acknowledged it for `stepdown_ms`;
+  * a leader that stops claiming to be current when a majority has not acknowledged it for `stepdown_ms`, and gives up the role when that lasts
+    `quorum_ms` (two timers: not being able to prove it is current is cheap and passes by itself, giving up the role is an election);
   * a freshness lease and the three regimes Fresh, Stale and Expired (section 4.5, DS-02).
 """
 import hashlib
@@ -31,10 +32,19 @@ class Config:
     election_min_ms: int = 1000
     election_max_ms: int = 2000
     lease_ms: int = 300
-    stepdown_ms: int = 300
+    stepdown_ms: int = 300  # S: how old the acknowledgement of a majority may be for the leader to count as current (the freshness of a leader)
     stale_window_ms: int = 30000
     max_batch: int = 64
     snapshot_chunk: int = 256 * 1024  # octets of a snapshot in one InstallSnapshot (AR-01 4.2)
+    # Q: how long a leader goes without the acknowledgement of a majority before it gives up the role. None: four fifths of election_min_ms (never below
+    # stepdown_ms), the time after which the rest of the group may elect another leader, so that the old one has stopped claiming the role by then.
+    quorum_timeout_ms: Optional[int] = None
+
+    @property
+    def quorum_ms(self) -> int:
+        if self.quorum_timeout_ms is not None:
+            return self.quorum_timeout_ms
+        return max(self.stepdown_ms, self.election_min_ms * 4 // 5)
 
     def problems(self) -> list:
         """What makes the configuration impossible to run: a node with any of these does not start. They are the shapes that break the protocol
@@ -43,6 +53,8 @@ class Config:
         for name in ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch", "snapshot_chunk"):
             if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
                 found.append("%s must be a whole number above zero" % name)
+        if self.quorum_timeout_ms is not None and (not isinstance(self.quorum_timeout_ms, int) or self.quorum_timeout_ms < 1):
+            found.append("quorum_timeout_ms must be a whole number above zero, or none")
         if found:
             return found
         if self.election_max_ms < self.election_min_ms:
@@ -59,6 +71,10 @@ class Config:
         found = []
         if self.stepdown_ms + self.lease_ms + margin_ms >= self.election_min_ms:
             found.append("stepdown_ms + lease_ms + %d ms of margin (%d) is not below election_min_ms (%d): the lease has no room for message delay" % (margin_ms, self.stepdown_ms + self.lease_ms + margin_ms, self.election_min_ms))
+        if self.quorum_ms < self.stepdown_ms:
+            found.append("quorum_timeout_ms (%d) is below stepdown_ms (%d): the leader gives up the role before it stops counting as current" % (self.quorum_ms, self.stepdown_ms))
+        if self.quorum_ms >= self.election_min_ms:
+            found.append("quorum_timeout_ms (%d) is not below election_min_ms (%d): a leader cut off from the group still claims the role when another is elected" % (self.quorum_ms, self.election_min_ms))
         if self.lease_ms < 2 * self.heartbeat_ms:
             found.append("lease_ms (%d) is below twice heartbeat_ms (%d): one lost heartbeat makes a node flap between fresh and stale" % (self.lease_ms, self.heartbeat_ms))
         if self.stale_window_ms < 3 * self.election_max_ms:
@@ -130,7 +146,10 @@ class AppendEntries:
     prev_term: int
     entries: Tuple[Entry, ...]
     commit: int
-    ready: bool  # the leader has committed an entry of its own term, so `commit` is exact
+    # The leader can prove that it is current: it committed an entry of its own term (so `commit` is exact) and a majority acknowledged it within
+    # stepdown_ms. A follower is fresh only on such a heartbeat, so a leader that lost its majority stops extending leases after stepdown_ms, as soon
+    # as it stops counting as current, and not only when it gives up the role (quorum_ms).
+    ready: bool
     sent_at: float  # the leader's own time, echoed back so it can date the acknowledgement
 
 
@@ -281,8 +300,9 @@ class RaftNode:
 
     # ------------------------------------------------------------------ freshness
 
-    def _majority_acked(self, now):
-        recent = sum(1 for p in self.peers if self.ack_sent_at.get(p, -1e18) >= now - self.cfg.stepdown_ms)
+    def _majority_acked(self, now, window):
+        """True if a majority (this node counts) acknowledged a message sent within the last ``window`` ms."""
+        recent = sum(1 for p in self.peers if self.ack_sent_at.get(p, -1e18) >= now - window)
         return recent + 1 >= self.quorum
 
     def is_fresh(self, now):
@@ -290,7 +310,7 @@ class RaftNode:
         if self.role == LEADER:
             # A leader serves reads only after it committed an entry of its own term, so its
             # state includes everything committed before, and only while a majority follows it.
-            return self.commit_index >= self.term_start_index and self._majority_acked(now)
+            return self.commit_index >= self.term_start_index and self._majority_acked(now, self.cfg.stepdown_ms)
         return self.lease_until > now and self.leader_ready and self.last_applied >= self.announced_commit
 
     def regime(self, now):
@@ -307,7 +327,9 @@ class RaftNode:
         if self.election_deadline is None:
             self._reset_election(now)
         if self.role == LEADER:
-            if not self._majority_acked(now):
+            if not self._majority_acked(now, self.cfg.quorum_ms):
+                # Not for the short window of the freshness: a pause of the loop of a few hundred ms (a large zone, a snapshot, the disk) leaves the leader
+                # not current for a moment, which passes by itself, and used to cost an election and seconds without a leader.
                 self.role = FOLLOWER
                 self.leader_id = None
                 self.last_leader_contact = None
@@ -323,6 +345,10 @@ class RaftNode:
                 self._reset_election(now)  # it does not stand: its log may lack entries a majority acknowledged
             else:
                 out += self._start_prevote(now)
+        if self.role == FOLLOWER and self.leader_id is not None and not self._heard_leader(now):
+            # Nothing from it for the minimum election timeout, after which the rest of the group may elect another (ADR 0001, 4.4). The node no longer
+            # knows who leads, and says so (``no_leader``, DS-02 5.2) instead of sending its clients to a node that may be gone until its own election starts.
+            self.leader_id = None
         if self.is_fresh(now):
             self.last_current = now
             if self.joining:
@@ -466,7 +492,7 @@ class RaftNode:
             return self._snapshot_message(peer, now)
         self.snap_out.pop(peer, None)
         entries = tuple(self.log[prev - self.base:prev - self.base + self.cfg.max_batch])
-        ready = self.commit_index >= self.term_start_index
+        ready = self.is_fresh(now)
         return peer, AppendEntries(self.term, self.id, prev, self._term_at(prev), entries,
                                    self.commit_index, ready, now)
 
