@@ -112,6 +112,28 @@ class RateLimitedNodeTest(unittest.TestCase):
         refused = self.ask("127.0.0.1")  # even a good request: no signature is checked any more
         self.assertEqual((refused.status, refused.body["code"], refused.signed), (429, "rate_limited", False))
 
+    def unreadable(self, source="127.0.0.1", raw=b"NOT AN HTTP REQUEST\r\n\r\n"):
+        """A connection whose head cannot be read: the server refuses it before the handler, and the sender signed nothing."""
+        host, port = self.runtime.admin_address
+        with socket.create_connection((host, port), timeout=10, source_address=(source, 0)) as sock:
+            sock.sendall(raw)
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        return int(data.split(b" ", 2)[1])
+
+    def test_a_head_that_cannot_be_read_counts_as_a_failure_like_a_bad_signature(self):
+        """DS-03 8.6: what the server refuses before the handler (a malformed head here) is counted against the address, so a flood of heads that cost
+        their sender nothing is blocked like a flood of bad signatures. The 429 that it then gets is not counted again."""
+        statuses = [self.unreadable() for _ in range(20)]
+        self.assertEqual(set(statuses), {400})
+        refused = self.ask("127.0.0.1")  # a good, signed request: the address is blocked
+        self.assertEqual((refused.status, refused.body["code"]), (429, "rate_limited"))
+        self.assertEqual(self.ask("127.0.0.2").status, 200, "another address is not affected")
+
     def test_a_good_request_from_another_address_still_works(self):
         for _ in range(20):
             self.bad()
