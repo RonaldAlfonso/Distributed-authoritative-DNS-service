@@ -39,7 +39,8 @@ All durations are measured on the node's own **monotonic clock** while the proce
 | H | Heartbeat interval of the leader | 100 ms |
 | E_min, E_max | Range of the randomized election timeout | 1000 ms to 2000 ms |
 | L | Freshness lease of a node | 300 ms |
-| S | Time without majority contact after which a leader steps down | 300 ms |
+| S | Time without majority acknowledgement after which a leader stops counting as current and stops granting leases | 300 ms |
+| Q | Time without majority acknowledgement after which a leader gives up the role | 800 ms (four fifths of E_min when not set) |
 | μ | Margin for message delay and clock drift | 200 ms |
 | W | Stale window: how long after it last proved current a node keeps answering from its data | 30 s in tests; larger in a deployment |
 | τ | Longest interval between persisting the time a node was last current | 1 s |
@@ -50,6 +51,7 @@ Constraints:
 2. **L ≥ 2 × H.** A lease must survive the loss of one heartbeat, or nodes would flap between states.
 3. **W ≥ 3 × E_max.** A normal leader election must not by itself expire any node.
 4. **Message delay below μ.** A follower counts its lease from the time it receives a heartbeat. A heartbeat delayed by more than μ could extend a lease past the safe point [ADR 4.5].
+5. **S ≤ Q < E_min.** S is the time that matters for safety: after S the leader is not current, and its heartbeats say so, so no lease it granted outlives S + L (constraint 1). Q is about liveness only. Giving up the role costs an election and one to two seconds without a leader, and a pause of the leader's loop of a few hundred ms (a large zone read, a snapshot, the disk) is a reason to be not current for a moment and not a reason to lose the role. Q is therefore longer than S and shorter than E_min, so that the old leader has stopped claiming the role by the time the others may elect another. A configuration that breaks it runs, and the node says so in its log.
 
 The spike ran these values with drift up to 2% and delays up to 60 ms and found no stale answer from a fresh node. Breaking constraint 1 on purpose produced failures only when the sum clearly passed E_min, so the constraint is on the safe side and not tight. Keep the margin [measured: [spike results](../architecture/raft-spike-results.md)].
 
@@ -106,8 +108,8 @@ The regime applies to the whole node, because there is one log. It is the ADR's 
 | **Stale** | It is not fresh and the time since `last_current` is at most W | The node cannot prove it is current. It answers from the last version it has applied |
 | **Expired** | The time since `last_current` is greater than W | The node must not answer from its data |
 
-- **Lease.** A node holds a lease for L after it receives a valid message from the leader of the current term whose log check it accepts [ADR 4.5]. A leader holds its own lease while a majority has acknowledged it within S. When it cannot, it steps down.
-- **Ready leader.** A new leader does not know the true commit index until the no-op entry of its term commits. Until then its heartbeats are marked *not ready*, a node that receives them is not fresh, and the leader itself is not fresh. Without this rule the spike found followers that were fresh while an entry from an earlier term had been committed [measured: [spike results](../architecture/raft-spike-results.md)].
+- **Lease.** A node holds a lease for L after it receives a valid message from the leader of the current term whose log check it accepts [ADR 4.5]. A leader holds its own lease while a majority has acknowledged it within S. When it cannot, it is not Fresh, and its heartbeats are marked *not ready*, so that the lease it granted before is the last one (constraint 1). If that lasts for Q it steps down.
+- **Ready leader.** A new leader does not know the true commit index until the no-op entry of its term commits. Until then its heartbeats are marked *not ready*, a node that receives them is not fresh, and the leader itself is not fresh. The same mark is used when a leader that was ready no longer has a majority acknowledgement within S. Without this rule the spike found followers that were fresh while an entry from an earlier term had been committed [measured: [spike results](../architecture/raft-spike-results.md)].
 - **Catching up.** A node with a valid lease but behind the announced commit index is not fresh: it is stale, with reason catching up, until it has applied the commit index.
 - **`last_current`.** It is the end of the last lease during which the node was fresh. While the node is fresh it is persisted at least every τ and when the node stops being fresh [ADR 4.3].
 - **Restart.** After a restart the node is Starting while it loads. Then its regime follows from the persisted `last_current`: the age is the current wall-clock time minus that value, never negative. If the age is at most W the node is Stale, otherwise Expired. It becomes Fresh only after it hears a leader and catches up. This is what BIND did: the expiry time survived a restart and a restart did not extend staleness [D2 E1: measured X7]. Because the persisted value is at most τ older than the truth, a restart can only overestimate the age, which errs on the side of not answering.
@@ -154,16 +156,16 @@ A log with entries the leader does not have is **not** divergent. That is the no
 | Stale | Expired | The time since `last_current` exceeds W |
 | Any | Starting | The process restarts |
 
-Roles (follower, candidate, leader) are independent of the regime. A leader is Fresh while it keeps its lease. When it steps down it becomes a Stale follower.
+Roles (follower, candidate, leader) are independent of the regime. A leader is Fresh while it keeps its lease. When it is not, it stays the leader (Stale) until Q, and then becomes a Stale follower.
 
 ### 5.2 Administrative requests by node state
 
 | Node state | Administrative write | Administrative read (status, zone content) |
 |------------|----------------------|--------------------------------------------|
 | Leader with a majority | Processed: Accepted, Rejected, or duplicate | Answered, with the regime and versions |
-| Leader that has lost its majority, before stepping down | Appended but cannot commit. After the write timeout: Unknown | Answered |
+| Leader that has lost its majority, before stepping down (up to Q) | Appended but cannot commit. After the write timeout: Unknown | Answered |
 | Follower | Refused (not the leader), with the leader's identity when known | Answered |
-| No leader known | Refused (no leader) | Answered |
+| No leader known: no heartbeat for E_min, an election in progress, or a node that is joining and has heard none | Refused (no leader), with `Retry-After` | Answered |
 | Expired or Starting | Refused (not ready) | Answered (starting: after the interface is up) |
 
 The status view is available in every state, including when the DNS answers are SERVFAIL, because it is how the administrator learns why (R7, R10.3).
