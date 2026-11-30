@@ -35,9 +35,16 @@ The server is ``httpserve.HttpServer``: a fixed pool of workers and a bounded qu
 head and on the body, and a limit on the size of a body, so a client that is slow or sends too much cannot hold the node, and sixteen writers at
 once are at most ``workers`` calls on the loop of the node, the others waiting in the queue or being told 429 ``rate_limited`` (DS-03 8.6, 7.1). A write waits for its outcome up to ``write_timeout`` seconds; if no outcome comes
 the answer is 504, and the administrator reads ``GET /v1/ops/{id}`` or sends the same request again (R5.1).
+
+**The body of a zone is encoded once.** ``GET /v1/zones/{zone}`` builds a dictionary of every record and encodes it, which for a zone of ten thousand records
+costs tens of milliseconds on a worker, holding the interpreter lock; eight pollers at once made the leader miss its heartbeats. The zone is an immutable
+value and its version and hash identify its content, so the encoded body is kept for ``(apex, version, hash, regime)`` in a small LRU, and a miss is built
+under a lock so that readers who come at the same moment build it once. The body is encoded compactly (the C encoder; no indentation) for this route only.
+``on_error(where, failure)`` is told of every exception a handler caught (``admin.handler``, ``admin.audit``) as well as of those of the server.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import threading
@@ -47,6 +54,7 @@ import urllib.parse
 from p18.core import admin, audit, auth
 from p18.core.names import parse_name
 from p18.core.state import valid_op_id
+from p18.core.zonehash import zone_hash_hex
 
 from . import httpserve, observability
 
@@ -55,6 +63,7 @@ SOCKET_TIMEOUT_S = 10.0
 RETRY_AFTER_STATUSES = (429, 503)  # the answers that say "not now": the node is busy, has no leader, or is not ready (DS-02 5.2)
 RETRY_AFTER_S = 1  # one second: about a heartbeat and a half of waiting is no use, and an election takes one to two
 REFUSAL_AUDIT_PER_SECOND = 20  # records for what the server refuses before the handler, per second; the rest are counted in the next record
+ZONE_CACHE_ENTRIES = 8  # encoded bodies of ``GET /v1/zones/{zone}`` that are kept: a few zones, in the regimes a poller sees them in
 
 
 def load_keys(path: str) -> tuple[auth.Keys | None, str | None]:
@@ -96,6 +105,12 @@ def _audit_outcome(method: str, status: int, body) -> tuple[str, str | None]:
     return "refused", code  # a POST to no route, or another method
 
 
+def _compact(body: dict) -> bytes:
+    """The body of a big answer, encoded with the C encoder (no indentation, which makes the encoder fall back to Python code: 35 ms against 8 ms for
+    ten thousand records), keys sorted, and a line feed at the end like the other answers."""
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
 def _reject_float(text):
     raise ValueError("numbers must be integers")
 
@@ -125,6 +140,8 @@ class AdminHttp:
             raise ValueError("without a key file the administrative interface listens on the loopback address only")
         self._runtime, self._principal, self._write_timeout, self._max_body = runtime, principal, write_timeout, max_body
         self._keys, self._wall_s, self._audit = keys, wall_s, audit
+        self._zone_lock = threading.Lock()  # held while an encoded body is built, so that concurrent misses build it once
+        self._zone_cache: collections.OrderedDict = collections.OrderedDict()  # (apex, version, hash, regime) -> encoded body, the least recently used first
         self._failures = auth.FailureLimit()  # failed authentications per address (DS-03 8.6)
         self._failures_lock = threading.Lock()  # requests are answered on several threads
         self._refusal_lock = threading.Lock()
@@ -188,7 +205,8 @@ class AdminHttp:
 
     @staticmethod
     def _response(status: int, body, signer=None) -> httpserve.Response:
-        data = json.dumps(body, sort_keys=True, indent=1).encode("utf-8") + b"\n"
+        """``body`` is a dictionary, encoded here, or ``bytes`` already encoded (the body of a zone, kept in the cache)."""
+        data = body if isinstance(body, bytes) else json.dumps(body, sort_keys=True, indent=1).encode("utf-8") + b"\n"
         headers = [("Content-Type", "application/json")]
         if status in RETRY_AFTER_STATUSES:
             headers.append(("Retry-After", str(RETRY_AFTER_S)))  # no leader yet, or a node that is not ready, or too busy: the client waits and tries again
@@ -270,6 +288,20 @@ class AdminHttp:
             method=request.command, path=request.path, status=status, outcome=outcome, code=code,
             key=info.get("key"), principal=info.get("principal"), op_id=op_id, kind=kind, zone=zone,
             version=body.get("version") if written else None, index=body.get("index") if written else None))
+    def _zone_body(self, zone, regime: str) -> bytes:
+        """The encoded body of ``GET /v1/zones/{zone}``: from the cache if this very zone was encoded in this regime, else built (once, whoever asks at
+        the same moment) and kept. The key is what identifies the content of the zone: its apex, its version and its hash."""
+        key = (zone.apex.to_text(), zone.version, zone_hash_hex(zone), regime)
+        with self._zone_lock:
+            cached = self._zone_cache.get(key)
+            if cached is not None:
+                self._zone_cache.move_to_end(key)
+                return cached
+            body = _compact(admin.zone_json(zone, regime))
+            self._zone_cache[key] = body
+            while len(self._zone_cache) > ZONE_CACHE_ENTRIES:
+                self._zone_cache.popitem(last=False)
+            return body
 
     def _not_allowed(self, request, body, caller):
         return 405, {"error": "method not allowed"}
@@ -328,7 +360,7 @@ class AdminHttp:
                 return 503, {"error": "the node did not answer"}
             if found is None:
                 return 404, {"zone": zone.to_text(), "status": "not_found", "regime": status["regime"]}
-            return 200, admin.zone_json(found, status["regime"])
+            return 200, self._zone_body(found, status["regime"])
         if len(parts) == 3 and parts[1] == "ops":
             if not valid_op_id(parts[2]):
                 return admin.refusal_response("malformed", "id is 1 to 64 characters from A-Z a-z 0-9 - _")
