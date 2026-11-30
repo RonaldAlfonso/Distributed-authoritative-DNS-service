@@ -221,6 +221,11 @@ class NodeRuntime:
         if self._thread.is_alive():  # a thread that was never started cannot be joined
             self._thread.join(timeout=2.0)
         self._fail_pending()
+        if self._audit is not None:
+            try:
+                self._audit.flush()  # the records of reads that were not flushed yet (audit_log): a stop is the last chance to make them durable
+            except Exception as failure:  # noqa: BLE001 stopping must finish, and the disk that failed is the news
+                self.report_error("runtime.audit_flush", failure)
         closer = getattr(self._files, "close", None)  # a store on the file system keeps descriptors open for the files it appends to (``FsFileStore``)
         if closer is not None:
             try:

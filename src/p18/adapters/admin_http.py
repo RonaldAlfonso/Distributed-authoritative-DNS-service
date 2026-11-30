@@ -22,8 +22,10 @@ request, before it reaches the core: on the leader that is before the entry is a
 node refuses a write anyway.
 
 **Audit** (DS-03 8.5). With an ``AuditLog`` every request gets one record, refused and unauthenticated ones included,
-written and flushed before the answer goes out; if it cannot be written the answer is 500. Every method goes through
-the same path, so a PUT is audited too.
+written before the answer goes out; if it cannot be written the answer is 500. Every method goes through the same path,
+so a PUT is audited too. A record of a request that changed or could have changed something (accepted, rejected, unknown,
+refused) is flushed to disk before the answer; the record of a read that was answered is only appended and is made
+durable by the next flush or at most a second later (``audit_log``).
 
 Without ``keys`` there is no authentication: everyone who can reach the port is the administrator ``principal``. This is
 for development and tests only, so the server then listens on the loopback address only. ``curl`` works in that mode:
@@ -297,7 +299,9 @@ class AdminHttp:
             time_ms=int(self._wall_s() * 1000), node=self._audit.node, remote=request.client_address[0],
             method=request.command, path=request.path, status=status, outcome=outcome, code=code,
             key=info.get("key"), principal=info.get("principal"), op_id=op_id, kind=kind, zone=zone,
-            version=body.get("version") if written else None, index=body.get("index") if written else None))
+            version=body.get("version") if written else None, index=body.get("index") if written else None),
+            durable=outcome != "read")  # a read changed nothing: its record is made durable by the next flush, not by an fsync of its own (audit_log)
+
     def _zone_body(self, zone, regime: str) -> bytes:
         """The encoded body of ``GET /v1/zones/{zone}``: from the cache if this very zone was encoded in this regime, else built (once, whoever asks at
         the same moment) and kept. The key is what identifies the content of the zone: its apex, its version and its hash."""
