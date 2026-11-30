@@ -130,7 +130,7 @@ All durations are on each node's own monotonic clock and are never compared betw
 | S | Time without a majority after which a leader is not current and stops granting leases | 300 ms |
 | Q | Time without a majority after which a leader gives up the role | 800 ms |
 | μ | Margin for message delay and clock drift | 200 ms |
-| W | Stale window | 30 s in tests; larger in a deployment |
+| W | Stale window | 30 s by default (`raft.Config.stale_window_ms`); the tests and the experiments set it lower (5 s in the SC-05 scenarios and in EXP-1, EXP-3 and EXP-4), and no launcher sets a larger one: a deployment sets it in the Raft configuration of its nodes |
 | τ | Longest interval between records of the last time the node was current | 1 s |
 
 They must satisfy S + L + μ < E_min, S ≤ Q < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3).
