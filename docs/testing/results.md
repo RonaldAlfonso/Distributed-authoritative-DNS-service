@@ -4,6 +4,8 @@ The numbers of the experiments of the test plan (`docs/testing/test-plan.md` sec
 
 Each section below was written by `python -m p18.adapters.experiments` (see its docstring for the command) and gives the conditions: the level (the simulator, where time is simulated and the seed fixes the run, or Ray, where every node is a process and time is real), the commit, the versions and the load of the machine. **Results are never replaced: a rerun adds a section with its date.**
 
+**Which code these numbers come from.** The sections dated 2026-11-21 and 22 are from before the audits of 27 and 29 November (pull requests #104 and #106), and their commits are not in `main`. Those audits changed things that the numbers depend on, so every experiment that runs on Ray was run again on 2026-11-30 and its section is added at the end, with the notes of that day. The older sections are kept as they were (test plan 8.3).
+
 How to read them:
 
 - A time at level 2 is simulated milliseconds. The simulator delays every message by 1 to 30 ms and its clocks drift by up to 1%; it says nothing about the speed of Python or of the machine. Level 3 is the one that includes them, on one laptop, which is one failure domain (test plan section 10).
@@ -215,3 +217,105 @@ These runs came after the node learned to write snapshots and hints and to catch
 - **EXP-7.** One node answers 16 000 queries per second over UDP with p99 0.7 ms, all answered, no REFUSED and no malformed answer. At 24 000 per second the queue fills and the node sheds: 66% are answered, the rest are REFUSED, and the p99 of the ones answered is 140 ms. The generator and the node share the cores of one laptop, so the knee between 16 000 and 24 000 per second depends on both. **The first section of 24 000 and more counted the shed answers as malformed**: a REFUSED that sheds load has no question section by design (R3.12), and the generator took it for a bad answer. It was fixed (`rate_probe` counts it as REFUSED) and the three rates were run again, in the section after it. Both are kept.
 - **Acceptance on Ray.** Every scenario file that runs on Ray passed 5 of 5 runs (27 files; the two points of SC-07 that exist only in the simulator are not on Ray): SC-01 to 06, SC-07a, b, e to h, SC-08a and b, SC-09a to e, SC-10, SC-11a and b, SC-12a and b, SC-13a and b, and SC-03b.
 - **Differences from the plan.** EXP-3 on Ray has the sizes 100 and 1000 only, and three runs of each. EXP-7 runs 10 s at each rate and not 30 s, one run.
+
+### EXP-4 on Ray, 2026-11-30
+
+| Nodes | Runs | Kills of the leader | No leader again | Time without a Fresh leader p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|
+| 3 | 6 | 30 | 0 | 1339 / 1812 / 1870 / 1870 | 2500 ms | yes |
+
+Question: How long is there no leader? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 2.2, 2.3, 2.8.
+
+### EXP-1 on Ray, 2026-11-30
+
+| Nodes | Load | Runs | Changes seen | Never visible | Per node p50 / p95 / p99 / max (ms) | Visible on every node p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|---|---|
+| 3 | idle | 5 | 855 | 0 | 45 / 108 / 110 / 111 | 67 / 109 / 111 / 111 | 500 ms | yes |
+| 3 | burst | 5 | 300 | 0 | 7 / 26 / 114 / 115 | 12 / 50 / 114 / 115 | 2000 ms | yes |
+| 5 | idle | 5 | 1425 | 0 | 48 / 107 / 110 / 115 | 67 / 108 / 110 / 115 | 500 ms | yes |
+| 5 | burst | 5 | 500 | 0 | 7 / 35 / 99 / 102 | 19 / 62 / 102 / 102 | 2000 ms | yes |
+
+Question: How long from Accepted to visible? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 2.9, 2.8, 2.9. Each run lasts 30 s.
+
+### EXP-2 on Ray, 2026-11-30
+
+| Scenario | Runs | Answers by class (every node) | Authoritative or stale until W after the fault | Authoritative or stale on the majority side | Missing on the majority side | SERVFAIL before expiry | Pass |
+|---|---|---|---|---|---|---|---|
+| sc-02-leader-crash | 5 | authoritative 7899, stale 1169 | 100.00% | 100.00% | 1 | 0 | yes |
+| sc-05a-minority-with-old-leader | 5 | authoritative 38076, servfail 3786, stale 6313 | 100.00% | 100.00% | 5 | 0 | yes |
+| sc-05b-minority-without-leader | 5 | authoritative 39400, servfail 3789, stale 4970 | 100.00% | 100.00% | 4 | 0 | yes |
+| sc-05c-three-nodes-two-and-one | 5 | authoritative 24449, servfail 1882, stale 2487 | 100.00% | 100.00% | 4 | 0 | yes |
+
+Question: How available are answers during failures? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.9, 2.5, 2.7.
+
+### EXP-5 on Ray, 2026-11-30
+
+| Scenario | Runs | Stale answers | Age of the data p50 / p95 / p99 / max (ms) | Limit | Pass |
+|---|---|---|---|---|---|
+| sc-05a-minority-with-old-leader | 5 | 1298 | 440 / 3380 / 3678 / 3927 | 5500 ms | yes |
+| sc-05b-minority-without-leader | 5 | 993 | 2734 / 4981 / 5182 / 5232 | 5500 ms | yes |
+| sc-05c-three-nodes-two-and-one | 5 | 496 | 2687 / 4935 / 5135 / 5178 | 5500 ms | yes |
+
+Question: How old can a stale answer be? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.5, 2.0, 2.4.
+
+### EXP-3 on Ray, 2026-11-30
+
+| Entries | Away | Reads | Runs | Never fresh | Restart to Fresh p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|---|
+| 100 | 2 s | the whole log | 3 | 0 | 518 / 617 / 617 / 617 | 4000 ms | yes |
+| 100 | 2 s | a snapshot and the log after it | 3 | 0 | 620 / 622 / 622 / 622 | 4000 ms | yes |
+| 100 | 10 s | the whole log | 3 | 0 | 533 / 634 / 634 / 634 | 4000 ms | yes |
+| 100 | 10 s | a snapshot and the log after it | 3 | 0 | 531 / 544 / 544 / 544 | 4000 ms | yes |
+| 1000 | 2 s | the whole log | 3 | 0 | 630 / 732 / 732 / 732 | 4000 ms | yes |
+| 1000 | 2 s | a snapshot and the log after it | 3 | 0 | 526 / 529 / 529 / 529 | 4000 ms | yes |
+| 1000 | 10 s | the whole log | 3 | 0 | 742 / 825 / 825 / 825 | 4000 ms | yes |
+| 1000 | 10 s | a snapshot and the log after it | 3 | 0 | 543 / 645 / 645 / 645 | 4000 ms | yes |
+
+Question: How long does recovery take? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.8, 2.2, 2.3.
+
+### EXP-6 on Ray, 2026-11-30
+
+| In flight | Writes | Runs | Accepted in each run | Refused by the limit of the leader | Writes per second (median / best of the runs) | Latency of a write, p50 of the runs (median / max, ms) | Latency p99 of the runs (median / max, ms) |
+|---|---|---|---|---|---|---|---|
+| 1 | 1000 | 3 | 1000, 1000, 1000 | 0, 0, 0 | 211 / 231 | 4.1 / 4.3 | 8.3 / 9.3 |
+| 4 | 1000 | 3 | 726, 680, 605 | 274, 320, 395 | 326 / 351 | 10.1 / 11.0 | 21.2 / 25.9 |
+| 16 | 1000 | 3 | 110, 93, 70 | 890, 907, 930 | 100 / 100 | 19.4 / 24.7 | 34.2 / 39.7 |
+
+Question: What does administration cost? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 2.9, 2.2, 2.4. Limit of the leader: 100 writes a second.
+
+### EXP-6 on Ray, 2026-11-30
+
+| In flight | Writes | Runs | Accepted in each run | Refused by the limit of the leader | Writes per second (median / best of the runs) | Latency of a write, p50 of the runs (median / max, ms) | Latency p99 of the runs (median / max, ms) |
+|---|---|---|---|---|---|---|---|
+| 1 | 1000 | 3 | 1000, 1000, 1000 | 0, 0, 0 | 180 / 198 | 4.9 / 5.7 | 9.2 / 13.8 |
+| 4 | 1000 | 3 | 1000, 1000, 1000 | 0, 0, 0 | 294 / 308 | 12.2 / 13.4 | 28.4 / 32.0 |
+| 16 | 1000 | 3 | 1000, 1000, 1000 | 0, 0, 0 | 357 / 377 | 43.5 / 50.5 | 72.0 / 80.1 |
+
+Question: What does administration cost? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 4.5, 2.7, 2.6. Limit of the leader: none.
+
+### EXP-7 on Ray, 2026-11-30
+
+| Rate asked | Achieved | Answered | REFUSED | SERVFAIL | Malformed | p50 (ms) | p99 (ms) | Max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 500 /s | 500 /s | 100.0% | 0 | 0 | 0 | 0.50 | 0.82 | 1.18 |
+| 1000 /s | 1000 /s | 100.0% | 0 | 0 | 0 | 0.41 | 0.75 | 2.41 |
+| 2000 /s | 2000 /s | 100.0% | 0 | 0 | 0 | 0.27 | 0.73 | 18.08 |
+| 4000 /s | 4000 /s | 100.0% | 0 | 0 | 0 | 0.21 | 0.54 | 1.48 |
+| 8000 /s | 7999 /s | 100.0% | 0 | 0 | 0 | 0.21 | 0.59 | 3.22 |
+| 16000 /s | 15999 /s | 100.0% | 0 | 0 | 0 | 0.31 | 4.36 | 10.81 |
+
+Question: What does one node serve? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.5, 2.0, 2.2.
+
+
+## Notes on the runs of 2026-11-30
+
+These runs are of `main` at `32e1944` (the commit that each section names) with the changes of three pull requests of that day applied: a read that the node cannot answer is 503 and not 404, the leader limits writes to 100 a second, and the demonstration explains the crash. The first changes the code that answers `GET /v1/ops` and the second the code that the writes of EXP-6 go through; the third does not touch what is measured. EXP-1 ran 30 s per run and not 60, and EXP-6 ran with the limit and without it.
+
+- **Conditions of the machine.** A laptop with 15 GB of memory, of which about 1.5 GB were free during the runs, and a disk that was 95% full (Ray warns of it in its log). The first run of every scenario at level 3 (`P18_LEVEL3=all`) passed all of them except SC-07a and SC-07b, and in both the observer reports `OutOfMemoryError: ... killed due to the node running low on memory`: Ray killed workers, and the checks that failed are the ones about a node that was supposed to be there. The two were run again alone, with SC-05a and SC-15, and passed. The numbers below were taken on the same machine, and its load average is in each section.
+- **EXP-4.** 30 kills of the leader on 3 nodes: p99 1.87 s and worst case 1.87 s, under the 2.5 s of the plan. On 2026-11-22 it was 1.76 s: the leader still takes about 1.3 s to be replaced, and the new rule (the old leader keeps the role until Q) does not slow the election of the others.
+- **EXP-1.** All four rows pass. On 3 nodes idle no change was left unseen (on 2026-11-21 six were, a problem of the measure explained above, and not of the node).
+- **EXP-2 and EXP-5.** Every scenario passes. The oldest Stale answer is 5.23 s old (W is 5 s, the limit is W plus 500 ms), as on 2026-11-21 (5.21 s): separating S (when the leader stops counting as current) from Q (when it gives up the role) did not change how old a Stale answer can be.
+- **EXP-3.** Restart to Fresh is 0.5 to 0.8 s for logs of 100 and 1000 entries, with the whole log or with a snapshot, after 2 or 10 s away: the same as on 2026-11-22. A node that restarts with its files is not *joining*, so the new rule should not apply to it, and the numbers agree.
+- **EXP-6.** What the limit does is visible in the two tables. With no limit, one writer gets 180 writes per second, four get 294 and sixteen get 357, and all 1000 writes of every run were accepted (on 2026-11-21 it was 66, 130 and 122). With the default limit of 100 a second (and a burst of 1000), one writer is under it and gets 211; four in flight use up the burst that the same group has left after the first row and the leader refuses 274 to 395 of 1000 with 429; sixteen are held at 100 writes per second, 70 to 110 accepted of 1000. The refusals are the 429 `rate_limited` that the contract promises (a write that was refused was not applied), and no write failed for another reason. PR #106 measured 587 writes per second with 16 clients on its own harness; this one reaches 357, and the difference was not looked into. What the limit is for is in the behavioral contract, 4.3 and 7.1.
+- **EXP-7.** One node answers 16 000 queries per second with all of them answered and no REFUSED or malformed answer; p99 is 4.4 ms at that rate, against 0.7 ms on 2026-11-22. The difference was not looked into: the machine was short of memory (first note), and nothing in the path of a query changed since.
+- **Not run again.** The simulator versions of EXP-1 and EXP-4 (they do not depend on Ray), and the 5 of 5 runs of every scenario of the acceptance of 2026-11-22: the scenarios ran once each, at level 3.
