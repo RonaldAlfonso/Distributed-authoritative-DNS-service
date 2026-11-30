@@ -22,6 +22,7 @@ from dataclasses import dataclass
 
 from .codec import A, AAAA, MX, SOA, TXT, NameData
 from .codec import TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_MX, TYPE_NS, TYPE_SOA, TYPE_TXT
+from .dnscanon import name_order_key
 from .names import Name, make_name, parse_name
 from .zone import MAX_TTL, Zone, ZoneError, make_rrset, make_zone
 
@@ -403,8 +404,10 @@ def _rdata_text(rtype: int, rd) -> str:
 
 
 def format_zone(zone: Zone) -> str:
-    """Master-file text of the zone: the SOA first, then the other record sets. ``load_zone`` reads it back."""
-    rrsets = sorted(zone.rrsets(), key=lambda rs: not (rs.name == zone.apex and rs.rtype == TYPE_SOA))
+    """Master-file text of the zone: the SOA first, then the other record sets in canonical order (names as in RFC 4034 6.1, then type). The order
+    does not depend on how the node came to hold the zone, so the text is the same on every replica that holds the same version. ``load_zone`` reads
+    it back."""
+    rrsets = sorted(zone.rrsets(), key=lambda rs: (not (rs.name == zone.apex and rs.rtype == TYPE_SOA), name_order_key(rs.name), rs.rtype))
     lines = ["$ORIGIN " + zone.apex.to_text()]
     for rs in rrsets:
         for rd in rs.rdata:

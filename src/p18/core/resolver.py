@@ -250,7 +250,7 @@ def _answer_from_zones(zones, divergent, zone: Zone, qname: Name, qtype: int) ->
             name, zone = target, next_zone
             continue
         if qtype == TYPE_ANY:
-            matches = list(here.values())
+            matches = [here[rtype] for rtype in sorted(here)]  # by type: the order a replica built its zone in is not the answer's business
         else:
             match = here.get(qtype)
             matches = [match] if match is not None else []

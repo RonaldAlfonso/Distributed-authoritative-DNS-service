@@ -137,6 +137,14 @@ Mixed.Case 60 A 192.0.2.7
             self.assertEqual(twin.name.to_text(), rs.name.to_text())
         self.assertEqual(format_zone(again), format_zone(zone))
 
+    def test_the_text_does_not_depend_on_the_order_the_zone_was_built_in(self):
+        """Two replicas that hold the same version may have reached it by a different path (the log or a snapshot): they must give the same text."""
+        lines = ["www A 192.0.2.1", "b.www AAAA 2001:db8::1", "mail A 192.0.2.9", "www TXT \"x\"", "alias CNAME www", "a.b.c A 192.0.2.3"]
+        forward = load(HEAD + "\n".join(lines) + "\n")
+        backward = load(HEAD + "\n".join(reversed(lines)) + "\n")
+        self.assertEqual(format_zone(forward), format_zone(backward))
+        self.assertEqual(format_zone(forward).splitlines()[1].split()[3], "SOA")
+
     def test_format_puts_the_soa_first(self):
         zone = load(HEAD + "www A 192.0.2.1\n")
         lines = format_zone(zone).splitlines()
