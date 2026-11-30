@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import signal
 import socket
 import time
 
@@ -186,12 +187,26 @@ class RayCluster:
         fields = {k: data[k] for k in ("status", "code", "version", "index", "detail", "leader", "duplicate") if k in data}
         return nodemod.AdminOutcome(**fields)
 
+    def _sigkill(self, node_id: str) -> bool:
+        """End the worker process of a node with SIGKILL, from the driver (the workers are on this machine). ``ray.kill`` is asynchronous: calls sent a
+        few milliseconds after it are still served by the old process, so it is not a crash (initial experiment, section 5). False if the process could
+        not be found, which is the case of a node that is already down."""
+        try:
+            pid = self.ray.get(self.actors[node_id].pid.remote(), timeout=2.0)
+            os.kill(pid, signal.SIGKILL)
+            return True
+        except Exception:  # the actor is dead or not answering, or the process is gone already
+            return False
+
     def kill(self, node_id: str) -> None:
-        """Kill the actor's process. Ray starts it again, with an empty memory and the same name and DNS port."""
-        self.ray.kill(self.actors[node_id], no_restart=False)
+        """Crash the actor's process (SIGKILL). Ray starts it again, with an empty memory and the same name and DNS port."""
+        if not self._sigkill(node_id):
+            self.ray.kill(self.actors[node_id], no_restart=False)
 
     def stop_node(self, node_id: str) -> None:
-        """Kill the actor's process and do not start it again: the node is down until ``start_node``."""
+        """Crash the actor's process (SIGKILL) and do not start it again: the node is down until ``start_node``. ``ray.kill`` then tells Ray not to
+        restart it and frees its name."""
+        self._sigkill(node_id)
         self.ray.kill(self.actors[node_id], no_restart=True)
 
     def start_node(self, node_id: str, timeout: float = 30.0) -> None:

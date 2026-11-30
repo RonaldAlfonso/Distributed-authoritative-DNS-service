@@ -174,6 +174,10 @@ def make_actor_class(ray):
         def ping(self) -> str:
             return self._node_id
 
+        def pid(self) -> int:
+            """The process id of this worker, so that the driver can end it with SIGKILL (``RayCluster.kill``)."""
+            return os.getpid()
+
         def admin(self, op_bytes: bytes, op_id: str, principal: str = "admin", timeout: float = 10.0) -> dict:
             if self._runtime is None:
                 return {"status": "refused", "code": "not_ready", "detail": self._stopped}
