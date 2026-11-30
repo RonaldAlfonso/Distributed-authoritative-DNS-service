@@ -15,6 +15,10 @@ Rules, in the order the failures come:
 - A length above ``MAX_FRAME``, a message that stops half way for ``READ_TIMEOUT_S`` and the connection above the limit are closed.
   The server holds at most ``MAX_CONNECTIONS`` connections, one thread each.
 - Counters (``stats()``) say how many frames were sent, dropped and received, and how many connections were refused or closed.
+- Nothing ends a thread and nothing is lost. An accept that fails is counted (``accept_errors``) and tried again after a wait that doubles up to a
+  second; a thread that cannot be started (``thread_start_errors``) costs that connection and not the acceptor. Every exception a catch-all
+  caught is passed to ``on_error(where, failure)`` when the owner gave one (``errorhook.report``): ``transport.send``, ``transport.accept``,
+  ``transport.serve`` and ``transport.deliver``.
 """
 from __future__ import annotations
 
@@ -25,6 +29,8 @@ import threading
 import time
 
 from p18.core import msg
+
+from .errorhook import report
 
 MAX_FRAME = msg.MAX_BODY + 4096  # the header, the body and the MAC, with room
 CONNECT_TIMEOUT_S = 0.5
@@ -38,7 +44,8 @@ _LENGTH = struct.Struct(">I")
 class TcpTransport:
     """The sending side. ``peers`` maps a node ID to ``(host, port)`` of its ``PeerServer``."""
 
-    def __init__(self, peers: dict) -> None:
+    def __init__(self, peers: dict, on_error=None) -> None:
+        self.on_error = on_error  # an attribute, so that the owner may set it after the transport is made
         self._peers = dict(peers)
         self._sockets: dict = {}
         self._failed_at: dict = {}
@@ -46,6 +53,13 @@ class TcpTransport:
         self._counts = {"sent": 0, "dropped": 0, "connects": 0, "connect_errors": 0}
 
     def send(self, dst: str, frame: bytes) -> None:
+        try:
+            self._send(dst, frame)
+        except Exception as failure:  # noqa: BLE001 this method never raises: a frame lost is what the protocol expects of a network
+            self._count("dropped")
+            report(self.on_error, "transport.send", failure)
+
+    def _send(self, dst: str, frame: bytes) -> None:
         address = self._peers.get(dst)
         if address is None or len(frame) > MAX_FRAME:
             self._count("dropped")
@@ -104,7 +118,8 @@ class TcpTransport:
 class PeerServer:
     """The receiving side: ``deliver(frame)`` is called, in the thread of the connection, for every whole frame."""
 
-    def __init__(self, host: str, port: int, deliver) -> None:
+    def __init__(self, host: str, port: int, deliver, on_error=None) -> None:
+        self.on_error = on_error  # an attribute, so that the owner may set it after the server is made
         self._deliver = deliver
         self._listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -115,7 +130,7 @@ class PeerServer:
         self._thread = threading.Thread(target=self._accept, name="p18-peers", daemon=True)
         self._lock = threading.Lock()
         self._open = set()
-        self._counts = {"received": 0, "accepted": 0, "refused": 0, "closed_bad": 0}
+        self._counts = {"received": 0, "accepted": 0, "refused": 0, "closed_bad": 0, "accept_errors": 0, "thread_start_errors": 0}
 
     @property
     def address(self):
@@ -161,6 +176,7 @@ class PeerServer:
                 if self._stop.is_set() or failure.errno in (errno.EBADF, errno.ENOTSOCK, errno.EINVAL):  # the listener was closed
                     return
                 self._count("accept_errors")
+                report(self.on_error, "transport.accept", failure)
                 self._stop.wait(min(1.0, 0.05 * 2 ** min(failures, 8)))
                 failures += 1
                 continue
@@ -173,8 +189,19 @@ class PeerServer:
                 self._count("refused")
                 sock.close()
                 continue
+            try:
+                threading.Thread(target=self._serve, args=(sock,), name="p18-peer-conn", daemon=True).start()
+            except Exception as failure:  # no threads left: this connection is lost, and the acceptor must not be
+                self._count("thread_start_errors")
+                report(self.on_error, "transport.accept", failure)
+                with self._lock:
+                    self._open.discard(sock)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                continue
             self._count("accepted")
-            threading.Thread(target=self._serve, args=(sock,), name="p18-peer-conn", daemon=True).start()
 
     def _serve(self, sock) -> None:
         try:
@@ -193,10 +220,12 @@ class PeerServer:
                 self._count("received")
                 try:
                     self._deliver(frame)
-                except Exception:  # a bug in the receiver must not end the connection of a healthy peer
-                    pass
+                except Exception as failure:  # a bug in the receiver must not end the connection of a healthy peer
+                    report(self.on_error, "transport.deliver", failure)
         except (OSError, EOFError):
             return
+        except Exception as failure:  # noqa: BLE001 the thread ends here, and the failure is not lost
+            report(self.on_error, "transport.serve", failure)
         finally:
             with self._lock:
                 self._open.discard(sock)

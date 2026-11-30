@@ -1,9 +1,11 @@
 """The inter-node transport over TCP (``adapters/tcptransport.py``): real sockets on the loopback address."""
+import errno
 import socket
 import struct
 import threading
 import time
 import unittest
+from unittest import mock
 
 from p18.adapters import tcptransport
 from p18.adapters.tcptransport import PeerServer, TcpTransport
@@ -191,6 +193,104 @@ class TransportTest(unittest.TestCase):
             t.join()
         self.assertTrue(wait_for(lambda: self.received.count() == 800))
         self.assertEqual(len(set(self.received.frames)), 800)
+
+
+class _Door:
+    """The listening socket, with an accept that fails a number of times first."""
+
+    def __init__(self, real, errors):
+        self._real, self.errors = real, list(errors)
+
+    def accept(self):
+        if self.errors:
+            raise OSError(self.errors.pop(0), "injected")
+        return self._real.accept()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class HardeningTest(unittest.TestCase):
+    """The acceptor and the threads of the receiving side go on after what used to end them, and what they catch is reported."""
+
+    def make(self, deliver=None, **options):
+        self.received = Receiver()
+        self.errors = []
+        server = PeerServer("127.0.0.1", 0, deliver or self.received, on_error=lambda where, failure: self.errors.append((where, type(failure).__name__)), **options)
+        return server
+
+    def start(self, server):
+        server.start()
+        self.addCleanup(server.stop)
+        transport = TcpTransport({"n2": ("127.0.0.1", server.address[1])})
+        self.addCleanup(transport.stop)
+        return transport
+
+    def test_an_accept_that_fails_is_counted_reported_and_tried_again(self):
+        """The count of ``accept_errors`` was missing from the table of counters, so the first failed accept raised a KeyError that ended the acceptor."""
+        server = self.make()
+        server._listener = _Door(server._listener, [errno.EMFILE, errno.ENFILE, errno.ECONNABORTED])
+        transport = self.start(server)
+        transport.send("n2", b"hello")
+        self.assertTrue(wait_for(lambda: self.received.count() == 1), "the acceptor did not recover")
+        self.assertEqual(server.stats()["accept_errors"], 3)
+        self.assertEqual([where for where, _ in self.errors], ["transport.accept"] * 3)
+
+    def test_a_thread_that_cannot_be_started_costs_that_connection_and_not_the_acceptor(self):
+        server = self.make()
+        real = tcptransport.threading
+        failing = threading.Event()
+        failing.set()
+
+        class Shim:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            @staticmethod
+            def Thread(*args, **kwargs):
+                if failing.is_set() and kwargs.get("name") == "p18-peer-conn":
+                    return mock.Mock(start=mock.Mock(side_effect=RuntimeError("can't start new thread")))
+                return real.Thread(*args, **kwargs)
+
+        with mock.patch.object(tcptransport, "threading", Shim()):
+            transport = self.start(server)
+            lost = [socket.create_connection(server.address, timeout=2.0) for _ in range(3)]
+            self.addCleanup(lambda: [s.close() for s in lost])
+            for sock in lost:
+                self.assertTrue(closed_by_peer(sock))
+            self.assertEqual(server.stats()["thread_start_errors"], 3)
+            self.assertEqual(server.stats()["connections"], 0)  # the places were given back
+            failing.clear()
+            transport.send("n2", b"after")
+            self.assertTrue(wait_for(lambda: self.received.count() == 1))
+        self.assertEqual(self.errors, [("transport.accept", "RuntimeError")] * 3)
+
+    def test_a_receiver_that_raises_is_reported_and_a_hook_that_raises_changes_nothing(self):
+        calls = []
+
+        def deliver(frame):
+            calls.append(frame)
+            if frame == b"bad":
+                raise RuntimeError("a bug")
+
+        server = self.make(deliver)
+        transport = self.start(server)
+        transport.send("n2", b"bad")
+        transport.send("n2", b"good")
+        self.assertTrue(wait_for(lambda: calls == [b"bad", b"good"]))
+        self.assertEqual(self.errors, [("transport.deliver", "RuntimeError")])
+        server.on_error = lambda where, failure: 1 / 0
+        transport.send("n2", b"bad")
+        transport.send("n2", b"last")
+        self.assertTrue(wait_for(lambda: calls == [b"bad", b"good", b"bad", b"last"]))
+
+    def test_send_reports_what_it_could_not_catch_before_and_still_never_raises(self):
+        errors = []
+        transport = TcpTransport({"n2": ("127.0.0.1", 1)}, on_error=lambda where, failure: errors.append((where, str(failure))))
+        with mock.patch.object(transport, "_connect", side_effect=ValueError("a bug in connect")):
+            transport.send("n2", b"x")
+        self.assertEqual(errors, [("transport.send", "a bug in connect")])
+        self.assertEqual(transport.stats()["dropped"], 1)
 
 
 if __name__ == "__main__":

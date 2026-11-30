@@ -78,7 +78,7 @@ def shape(status: dict, stats: dict, wall_ms: int) -> dict:
             "aa_share": round(aa / answered, 4) if answered else None,
             "udp": dns.get("udp_received", 0),
             "tcp": dns.get("tcp_queries", 0),
-            "shed": dns.get("udp_queue_full", 0) + dns.get("tcp_rejected", 0),
+            "shed": dns.get("udp_queue_full", 0) + dns.get("tcp_rejected", 0) + dns.get("tcp_refused_per_address", 0),
         },
         "operations": {"applied_by_code": applied_by_code, "answered_by_status": replied_by_status},
         "runtime": {
