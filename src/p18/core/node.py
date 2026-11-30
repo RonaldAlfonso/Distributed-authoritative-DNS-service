@@ -556,8 +556,12 @@ class NodeCore:
         wire = tuple((message.prev_index + 1 + k, e.term, command_from_bytes(e.command)) for k, e in enumerate(entries))
         if any(command.malformed for _, _, command in wire):
             return None  # the log holds an entry nobody can read: it is not sent, and the caller counts it
+        # The zone hashes ride on the heartbeats, which carry no entries, and not on the messages that carry them: a node that is being sent entries is
+        # behind, and its hashes would be compared at other versions and ignored (``_check_digests``). With 64 zones the hashes are 7 KB, more than
+        # most entries, and every write sent them to every peer.
+        digests = () if wire else tuple(self.state.digests()[: msg.MAX_DIGESTS])
         return msg.AppendEntries(message.term, message.leader, message.prev_index, message.prev_term, wire, message.commit,
-                                 message.ready, round(message.sent_at * 1000), tuple(self.state.digests()[: msg.MAX_DIGESTS]))
+                                 message.ready, round(message.sent_at * 1000), digests)
 
     def _send_all(self, sends, now: float) -> None:
         for dst, message in sends:

@@ -20,6 +20,7 @@ caller. A damaged entry is not a bug of the caller: it is rejected as ``malforme
 """
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -265,6 +266,9 @@ class StateCapture:
         return data
 
 
+_GENERATIONS = itertools.count(1)  # taken one at a time, which is atomic
+
+
 class ReplicatedState:
     """The zones and the deduplication table of one node, changed only by ``apply``."""
 
@@ -273,11 +277,18 @@ class ReplicatedState:
         self._max_zones = max_zones
         self._dedup = DedupTable(cap)
         self.last_applied = 0
-        self.generation = 0  # grows every time the zones change, so a caller can tell cheaply
+        self.generation = next(_GENERATIONS)  # a number nobody else has: the zones of this state as they are now (see ``new_generation``)
+        self._digests: tuple | None = None  # (generation, digests) as of the last call of ``digests``
 
     def zones(self) -> Mapping[Name, Zone]:
         """A read-only snapshot of the zones. It never changes afterwards: a later change builds a new mapping."""
         return MappingProxyType(self._zones)
+
+    def new_generation(self) -> None:
+        """Say that the zones changed. A generation is taken from one counter for all the states of the process, so that two different zone sets never
+        have the same one: a state that replaces another (a snapshot installed from the leader) started at zero as the old one did, and a view built
+        from the old zones could be taken for current."""
+        self.generation = next(_GENERATIONS)
 
     def lookup(self, op_id: str) -> DedupRecord | None:
         return self._dedup.get(op_id)
@@ -290,12 +301,16 @@ class ReplicatedState:
         return self._dedup.items()
 
     def digests(self) -> list[tuple[str, int, str]]:
-        """``(zone, version, hash)`` for every zone, in canonical name order: what a leader sends in its heartbeats."""
-        out = []
-        for apex in sorted(self._zones, key=name_order_key):
-            zone = self._zones[apex]
-            out.append((apex.to_text(), zone.version, zone_hash_hex(zone)))
-        return out
+        """``(zone, version, hash)`` for every zone, in canonical name order: what a leader sends in its heartbeats. Built again only after the zones
+        changed: the sort and the texts of the names cost more than the hashes, which are kept up to date by the zones themselves."""
+        cached = self._digests
+        if cached is None or cached[0] != self.generation:
+            out = []
+            for apex in sorted(self._zones, key=name_order_key):
+                zone = self._zones[apex]
+                out.append((apex.to_text(), zone.version, zone_hash_hex(zone)))
+            cached = self._digests = (self.generation, tuple(out))
+        return list(cached[1])
 
     def apply(self, index: int, term: int, command: Command) -> Outcome | None:
         """Apply the next committed entry. Returns its outcome, or None for a no-op entry."""
@@ -392,7 +407,7 @@ class ReplicatedState:
         copy = dict(self._zones)
         change(copy)
         self._zones = copy
-        self.generation += 1
+        self.new_generation()
 
     # --- snapshots -----------------------------------------------------------------------------
 

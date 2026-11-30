@@ -150,7 +150,7 @@ def corrupt_record(state, zone, name, address: str) -> str | None:
     if error is not None:
         return str(error)
     state._zones = {**state._zones, zone: changed.with_version(good.version)}
-    state.generation += 1
+    state.new_generation()
     return None
 
 

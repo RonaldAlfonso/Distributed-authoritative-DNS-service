@@ -120,3 +120,28 @@ class GroupCommitTest(unittest.TestCase):
         replies = [x for x in core.handle(nodemod.AdminBatch(now, requests)) if isinstance(x, nodemod.AdminReply)]
         self.assertEqual(sorted(x.req_id for x in replies), [0, 1, 2, 3, 4])
         self.assertEqual({x.outcome.status for x in replies}, {"accepted"}, "the entries commit and apply inside the one write")
+
+
+class DigestsOnHeartbeatsTest(unittest.TestCase):
+    def test_the_zone_hashes_ride_on_the_heartbeats_and_not_on_the_frames_that_carry_entries(self):
+        sim, leader = stable()
+        seen = {"heartbeat": [], "entries": []}
+        original = sim._send
+
+        def spy(src, dst, frame, original=original):
+            envelope, error = msg.decode_frame(frame, sim.cluster, sim.key)
+            if error is None and src == leader and isinstance(envelope.message, msg.AppendEntries):
+                seen["entries" if envelope.message.entries else "heartbeat"].append(len(envelope.message.digests))
+            original(src, dst, frame)
+
+        sim._send = spy
+        ids = sim.admin_many(leader, writes(3))
+        sim.run_for(500)
+        self.assertTrue(all(sim.outcomes(r) for r in ids))
+        self.assertTrue(seen["entries"] and seen["heartbeat"])
+        self.assertEqual(set(seen["entries"]), {0})
+        self.assertEqual(set(seen["heartbeat"]), {1}, "one zone")
+
+
+if __name__ == "__main__":
+    unittest.main()
