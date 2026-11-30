@@ -172,6 +172,28 @@ class KeyToolTest(unittest.TestCase):
         self.assertIn("missing", err)
 
 
+class NodeArgumentTest(unittest.TestCase):
+    """``--node HOST:PORT``: str.isdigit() is true for "\u00b2" and for digits of other scripts, which int() then refuses with a ValueError."""
+
+    def run_main(self, node):
+        from p18.adapters.admin_client import main
+
+        out, err = io.StringIO(), io.StringIO()
+        return main(["--node", node, "--credentials", "/nonexistent", "status"], out, err), err.getvalue()
+
+    def test_a_port_that_is_not_ascii_digits_is_refused_with_the_usage_message(self):
+        for node in ("127.0.0.1:\u00b2", "127.0.0.1:\u0663\u0663", "127.0.0.1:\uff18\uff10", "127.0.0.1:", "127.0.0.1:8x", ":80", "127.0.0.1"):
+            with self.subTest(node=node):
+                code, err = self.run_main(node)
+                self.assertEqual(code, 2)
+                self.assertIn("--node is HOST:PORT", err)
+
+    def test_a_good_port_gets_as_far_as_the_credentials(self):
+        code, err = self.run_main("127.0.0.1:8800")
+        self.assertEqual(code, 2)
+        self.assertIn("credentials", err)  # the node argument was accepted; the file is what is missing
+
+
 class ClientTest(unittest.TestCase):
     """The client against three nodes that read a key file made by the tool."""
 

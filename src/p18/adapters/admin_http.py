@@ -1,6 +1,6 @@
 """The administrative HTTP endpoint (component A4; docs/design/data-persistence-security.md section 7.1).
 
-HTTP/1.1 with JSON bodies, on its own port, so that DNS keeps answering when administration is down.
+HTTP/1.0 with JSON bodies (the wire of ``httpserve``: one request on each connection, ``Connection: close``), on its own port, so that DNS keeps answering when administration is down.
 
 | Request                   | Meaning                                                      | Grant needed            |
 |---------------------------|--------------------------------------------------------------|-------------------------|

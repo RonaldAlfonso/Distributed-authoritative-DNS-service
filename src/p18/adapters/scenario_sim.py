@@ -309,6 +309,10 @@ def run_scenario(scenario: Scenario, run_dir: str | None = None) -> Report:
     if 2 not in scenario.levels:
         report.results.append(CheckResult("levels", False, "this scenario runs only at level %s" % ", ".join(str(l) for l in scenario.levels)))
         return report
+    if run_dir is not None:
+        from .run_record import check_new
+
+        check_new(run_dir)  # before the run and not after it: a directory that holds the files of an earlier run is refused at once
     run = _Run(scenario, record_events=run_dir is not None)
     problem = run.start()
     if problem:

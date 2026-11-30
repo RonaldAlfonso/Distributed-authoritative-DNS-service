@@ -11,7 +11,8 @@ from unittest import mock
 
 from p18.adapters import dns_frontend
 from p18.adapters.dns_frontend import DnsFrontend, servfail
-from p18.adapters.standalone import load_view, main
+from p18.adapters import standalone
+from p18.adapters.standalone import describe_interface, load_view, main, parse_listen
 from p18.core.codec import (
     A,
     CLASS_IN,
@@ -578,6 +579,53 @@ class StandaloneTest(unittest.TestCase):
                     with self.assertRaises(ValueError) as context:
                         load_view(specs)
                     self.assertIn(expected, str(context.exception))
+
+    def test_a_bare_port_is_the_loopback_address_and_every_interface_must_be_asked_for(self):
+        self.assertEqual(parse_listen("5300"), ("127.0.0.1", 5300))
+        self.assertEqual(parse_listen("127.0.0.1:5300"), ("127.0.0.1", 5300))
+        self.assertEqual(parse_listen("0.0.0.0:5300"), ("0.0.0.0", 5300))
+        self.assertEqual(parse_listen(":5300"), ("", 5300))
+        self.assertEqual(parse_listen("[::1]:5300"), ("::1", 5300))
+        self.assertEqual(parse_listen("0"), ("127.0.0.1", 0))
+
+    def test_a_listen_value_that_is_not_a_port_is_refused(self):
+        for bad in ("", "abc", "127.0.0.1:", "127.0.0.1:99999", "127.0.0.1:\u00b2", "-1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_listen(bad)
+
+    def test_the_start_up_line_says_which_interface_is_used(self):
+        self.assertEqual(describe_interface("127.0.0.1"), "interface 127.0.0.1")
+        for wildcard in ("", "0.0.0.0", "::"):
+            self.assertEqual(describe_interface(wildcard), "all interfaces")
+
+    def test_main_with_a_bare_port_listens_on_the_loopback_address_only_and_says_so(self):
+        import contextlib
+        import io
+
+        class Interrupted:
+            def wait(self):
+                raise KeyboardInterrupt
+
+        class Shim:  # only the module of the launcher sees it: the front end needs the real Event
+            Event = Interrupted
+
+        with tempfile.TemporaryDirectory() as directory:
+            zone = self.write(directory, "a.zone", ZONE)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(standalone, "threading", Shim()):
+                self.assertEqual(main(["--listen", "0", "--zone", zone]), 0)
+        self.assertIn("127.0.0.1", out.getvalue())
+        self.assertIn("interface 127.0.0.1", out.getvalue())
+        self.assertNotIn("all interfaces", out.getvalue())
+
+    def test_main_refuses_a_listen_value_that_is_not_a_port(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()) as err:
+            zone = self.write(directory, "a.zone", ZONE)
+            self.assertEqual(main(["--listen", "host:abc", "--zone", zone]), 1)
+        self.assertIn("--listen", err.getvalue())
 
     def test_main_refuses_a_bad_zone_without_starting(self):
         with tempfile.TemporaryDirectory() as directory:

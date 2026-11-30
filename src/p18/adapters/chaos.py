@@ -16,6 +16,8 @@ SETTLE_STEP_MS = 50
 
 
 def generate(seed: int, nodes: int = 3, chaos_ms: int = 20000, settle_ms: int = 20000, stale_window_ms: int = 5000) -> dict:
+    if nodes < 3:  # the partitions need two sides that are not empty, and a group of fewer than three nodes cannot lose one and still have a majority
+        raise ValueError("chaos needs at least 3 nodes")
     rng = random.Random(seed)
     names = ["n%d" % i for i in range(nodes)]
     faults: list = []
