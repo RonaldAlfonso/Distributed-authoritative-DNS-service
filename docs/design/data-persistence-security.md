@@ -276,7 +276,7 @@ HTTP with JSON bodies. The wire format is the plain HTTP/1.0 subset that `curl`,
 | `GET /v1/status` | Role, regime, applied index, zone versions and the zone states of DS-02 4.5, with reasons (R7.1, R10.3) | Any node, in every regime |
 | `GET /v1/metrics` | The metrics of the node as one JSON object (R10.1): role, term, indexes, recovery time, the lag of each follower on the leader, the state of each zone with its reason and when it began, queries by RCODE and the share answered with authority, operations by outcome, queues, drops and `fsync` time. Counts are since the process started | Any node, in every regime. Needs `read` on some zone, like `/v1/status` |
 
-When the node has stopped (its loop ended, and `GET /v1/status` says why), every other `GET` answers 503 `not_ready` with the reason, and a write is refused `not_ready` at once: a 404 would tell the administrator that an operation was never accepted, and that is the answer he needs most when it is not known. `GET /v1/metrics` still answers, with what the process still knows.
+When the node has stopped (its loop ended, and `GET /v1/status` says why), every other `GET` answers 503 `not_ready` with the reason, and a write is refused `not_ready` at once: a 404 would tell the administrator that an operation was never accepted, and that is the answer he needs most when it is not known. The same holds for a node that is only busy: a read that the node cannot answer in time (the queue of the loop is full, or the time is up) answers 503 "the node did not answer" with `Retry-After`, and only a read that the loop answered with "no such zone or operation" is a 404. `GET /v1/metrics` still answers, with what the process still knows.
 
 | Outcome | HTTP status |
 |---------|-------------|
