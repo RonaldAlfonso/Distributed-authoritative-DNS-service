@@ -2,10 +2,10 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Draft for review. Phase 1 artifact 4 of the course ("middleware dependency map") |
+| Status | Delivered with Phase 1 (1 December 2026). Phase 1 artifact 4 of the course ("middleware dependency map") |
 | Scope | The Phase 1 prototype, on Ray 2.60 (the group of nodes of `p18.adapters.ray_demo` and `RayCluster`) |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending |
+| Reviewer | Ronald Alfonso Pérez (pull request #105) |
 | Related | [architecture](architecture.md) (AD1, AD2, AD5, sections 2.4 and 4.4), [prototype results](prototype-results.md), [results of the experiments](../testing/results.md), [component map](component-map.md) section 3 (superseded by this document) |
 
 The question of Phase 1 is not whether Ray can solve the problem but **what Ray had to do** for the application code to work across processes. This document answers it from the code and from what was measured, for every distributed requirement of the service, and says what each one would need once Ray is removed.

@@ -2,10 +2,10 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Draft for review. Phase 1 artifact 2 of the course ("architecture diagram") |
+| Status | Delivered with Phase 1 (1 December 2026). Phase 1 artifact 2 of the course ("architecture diagram") |
 | Scope | The Phase 1 prototype: a group of nodes, each a Ray actor, on one machine (`python -m p18.adapters.ray_demo`, `RayCluster`) |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending |
+| Reviewer | Ronald Alfonso Pérez (pull request #105) |
 | Related | [architecture](architecture.md) (modules, one node at run time), [middleware dependency map](ray-dependency-map.md) (what each Ray call is for), [behavioral contract](behavioral-contract.md), [initial experiment](initial-experiment.md) |
 
 The diagrams are Mermaid, so they render on GitHub and in most editors. The course asks for the logical components of the application **and** the Ray runtime components they depend on. Section 1 draws both, section 2 says which line is which, and sections 3 and 4 follow two paths through them: a change, and the death of a node.

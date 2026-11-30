@@ -2,10 +2,10 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Draft for review. Phase 1 artifact 3 of the course ("behavioral/API contract"). Frozen at the exit gate of Phase 1 (section 9) |
+| Status | Delivered with Phase 1 (1 December 2026). Phase 1 artifact 3 of the course ("behavioral/API contract"). Frozen at the exit gate of Phase 1 (section 9) |
 | Scope | What a client of the service can rely on, with no reference to Ray or to any other runtime |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending |
+| Reviewer | Ronald Alfonso Pérez (pull request #105) |
 | Sources | This document gathers and does not replace: [requirements](../requirements/requirements-and-scope.md) (RQ-01), [semantics](../design/semantics.md) (DS-02), [data, persistence and security](../design/data-persistence-security.md) (DS-03), [ADR 0001](../adr/0001-replication-and-failure-model.md). Where they differ, they win and this document is wrong |
 
 The contract is written in terms of the problem: *answer a DNS query*, *create a zone*, *change a record set*, *ask what happened to an operation*, *ask why a node does not answer*. A client never names an actor, holds a reference to a remote object or depends on how the nodes are started. Section 8 lists the few places where the Phase 1 prototype goes beyond the contract and says that they are not part of it.

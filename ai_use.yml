@@ -4,6 +4,17 @@ ai_use:
   used: true
   tools:
     - Claude Code (Anthropic, Claude models)
+  activities:
+    - architecture and design discussion (ADRs, design documents)
+    - implementation (replicated log, DNS, persistence, administrative interface, Ray adapters)
+    - test generation
+    - debugging and audit of the code
+    - reading and summarizing the course material and the cited RFCs
+  verification:
+    - public deterministic tests (python3 -m unittest discover -s tests)
+    - seeded sweeps of the deterministic simulator and the fault and workload scenarios (SC-00 to SC-15) on the simulator and on Ray
+    - experiments with the prediction written before the run (docs/architecture/initial-experiment.md)
+    - manual review of every change by the author and by the other member in the pull request
   members:
     - name: Camilo Humberto Pérez Fleita
       tools:

@@ -2,10 +2,10 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Draft for review. The prediction (section 3) was written before the first run. The results (sections 4 and 5) were added after it and do not change it |
+| Status | Delivered with Phase 1 (1 December 2026). The prediction (section 3) was written before the first run. The results (sections 4 and 5) were added after it and do not change it |
 | Scope | Phase 1 artifact 5 of the course ("initial experiment"). Ray 2.60, one machine |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending |
+| Reviewer | Ronald Alfonso Pérez (pull request #105) |
 | Related | [middleware dependency map](ray-dependency-map.md) section 5 (the row "a call in flight when the actor dies: not measured"), [prototype results](prototype-results.md) sections 2 and 3, [architecture](architecture.md) section 4.4 |
 | Code | `src/p18/adapters/experiment_inflight.py` (`python -m p18.adapters.experiment_inflight`; `--hold` and `--max-restarts` for the extra runs of sections 4 and 6) |
 
