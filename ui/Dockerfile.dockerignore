@@ -1,0 +1,9 @@
+# Next to the Dockerfile, so that nothing outside ui/ has to change: only src/ and ui/ go into the image, without the tests.
+**
+!src
+!ui
+ui/tests
+ui/Dockerfile
+ui/Dockerfile.dockerignore
+**/__pycache__
+**/*.pyc

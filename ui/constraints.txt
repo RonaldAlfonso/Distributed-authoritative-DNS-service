@@ -1,0 +1,21 @@
+# The Python packages of the image of the console, at the versions that it was tested with: ray and everything that pip pulls in for it.
+# `pip install -c constraints.txt ray==X` can only choose these, so a build next year gives the same environment as one today.
+# To update them: build the image without the constraint, run `docker run --rm --entrypoint pip <image> freeze`, and paste it here.
+PyYAML==6.0.4
+attrs==26.1.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click==8.5.1
+filelock==4.1.0
+idna==3.20
+jsonschema-specifications==2025.9.1
+jsonschema==4.26.0
+msgpack==1.2.4
+packaging==26.3
+protobuf==7.36.2
+ray==2.60.0
+referencing==0.37.0
+requests==2.34.2
+rpds-py==0.30.0
+typing_extensions==4.16.0
+urllib3==2.8.0
