@@ -12,8 +12,10 @@ forget everything stamped by a correct one, and a retry was then applied a secon
 
 The cap must be larger than the operations that can be applied while an ID is still in use: the
 replay window of a signed request (300 s) and the longest a client keeps retrying, at the most
-the group can write. A node writes some 130 operations per second (EXP-6), so 100 000 cover
-about 770 s. It is a proposal of DS-03, and it is also the size of the snapshot.
+the group can write. That is bounded by the leader: it appends at most ``NodeConfig.max_write_rate`` operations a second
+(100) with a burst of ``write_burst`` (1000), and a signature is valid for 600 s (twice the window), so at most 61 000 operations pass
+while a copy of a request can arrive. Without that limit 587 writes per second (EXP-6) covered 170 s. It is a proposal of DS-03, and it is also
+the size of the snapshot.
 """
 from __future__ import annotations
 

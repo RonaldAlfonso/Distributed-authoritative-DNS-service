@@ -296,6 +296,11 @@ class ReplicatedState:
     def dedup_size(self) -> int:
         return len(self._dedup)
 
+    @property
+    def dedup_cap(self) -> int:
+        """How many operation IDs the table keeps."""
+        return self._dedup._cap
+
     def dedup_items(self) -> list:
         """The remembered IDs and their records in the order applied: what a snapshot of the table holds."""
         return self._dedup.items()
