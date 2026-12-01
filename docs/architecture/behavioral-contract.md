@@ -133,7 +133,7 @@ All durations are on each node's own monotonic clock and are never compared betw
 | W | Stale window | 30 s in tests; larger in a deployment |
 | τ | Longest interval between records of the last time the node was current | 1 s |
 
-They must satisfy S + L + μ < E_min, S ≤ Q < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3).
+They must satisfy S + L + μ < E_min, S ≤ Q < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3). The node refuses to start when S + L ≥ E_min, when Q < S or when Q ≥ E_min. The margin μ, L ≥ 2 × H and W ≥ 3 × E_max it only reports, as the event `config_advice`, and runs: the tests use values below them (the fast timers of the tests leave less than 200 ms of margin), and a deployment that does not meet them has weaker guarantees, the margin μ being the one that the safety of the leases leans on.
 
 ### 6.2 The regimes
 
@@ -194,3 +194,4 @@ This document is **frozen** when the Phase 1 exit gate is answered. After that, 
 | 2026-11-27 | First version, gathered from RQ-01, DS-02, DS-03 and ADR 0001 | Phase 1 artifact 3 |
 | 2026-11-27 | Retention of operation IDs by log order and no clock (4.3); 16 384 octets of rdata per set (4.1); C11 stops on lost acknowledged entries; section 7.1 | Audit of 2026-11-27: the findings that changed what is promised |
 | 2026-11-29 | C8 is conditional on the delay of heartbeats; S and Q (6.1); a node that lost its disk joins and does not vote (section 7); `no_leader` with `Retry-After` while no leader is known; read records of the audit file are flushed within a second; TCP DNS limited to 16 connections and 4 for one address; more known limits in 7.1 | Second audit of 2026-11-29: the findings that changed what is promised |
+| 2026-11-30 | The node refuses to start when Q < S or Q >= E_min, and 6.1 says which of the constraints it enforces and which it only reports | Review of 2026-11-30: the contract said "must" for all of them and the node only checked S + L < E_min |
