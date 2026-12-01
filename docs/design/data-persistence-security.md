@@ -88,7 +88,7 @@ Limits keep entries, snapshots and applying time bounded. They are checked when 
 
 ### 4.1 Operation kinds
 
-An **operation** is one request of the administrator. Every operation has a client-chosen **ID** (1 to 64 characters from `A-Z a-z 0-9 - _`; UUIDs are the recommendation) and may carry `if_version`, a precondition on the version of its zone. If the version is different when the operation is applied, it is rejected with `version_mismatch`. This is optimistic concurrency, which gives two administrators a clear error instead of a silent overwrite (R9.3; A15 of the synthesis).
+An **operation** is one request of the administrator. Every operation has a client-chosen **ID** (1 to 64 characters from `A-Z a-z 0-9 - _`; UUIDs are the recommendation) and, except `create_zone`, may carry `if_version`, a precondition on the version of its zone (`create_zone` has none: it needs a zone that does not exist, and one that carries `if_version` is Refused as malformed). If the version is different when the operation is applied, it is rejected with `version_mismatch`. This is optimistic concurrency, which gives two administrators a clear error instead of a silent overwrite (R9.3; A15 of the synthesis).
 
 | Kind | Fields | Effect |
 |------|--------|--------|
@@ -398,9 +398,9 @@ Each node keeps the file on its own disk, next to the store (`p18.adapters.audit
 
 ### 8.6 Limits on failed requests [Could]
 
-A node counts failed authentications per remote address. After 20 failures in one minute it answers `rate_limited` to that address for the next minute without checking signatures. This bounds the cost of guessing and of flooding with bad signatures.
+A node counts failures per remote address: failed authentications, and the requests that the server refuses before the handler because the head is malformed, too long or late. After 20 failures in one minute it answers `rate_limited` to that address for the next minute without checking signatures. This bounds the cost of guessing and of flooding with bad signatures.
 
-Built (`p18.core.auth.FailureLimit`, used by the endpoint with the node's wall clock): a failure is `unauthenticated` or `bad_time`. A `forbidden` refusal does not count, since its signature was right. A blocked address is refused before its body is read, and its request is still audited (8.5), so a flood from one address costs one audit record per request but no signature check. A good request does not wipe the count, and when the block ends the count starts again. At most 4096 addresses are watched: past that, the ones whose failures are older than the window are forgotten first, then the ones watched longest, so many addresses cannot make the table grow without end. The count is per node and lives in memory: a restart forgets it.
+Built (`p18.core.auth.FailureLimit`, used by the endpoint with the node's wall clock): a failure is `unauthenticated` or `bad_time`, or a request that the server refuses before the handler (a head that is malformed, too long or late; `AdminHttp._refused_before_the_handler`, pinned by `tests/test_admin_rate_limit.py`). A `forbidden` refusal does not count, since its signature was right, and neither does a 429, which is the server's own doing. A blocked address is refused before its body is read, and its request is still audited (8.5), so a flood from one address costs one audit record per request but no signature check. A good request does not wipe the count, and when the block ends the count starts again. At most 4096 addresses are watched: past that, the ones whose failures are older than the window are forgotten first, then the ones watched longest, so many addresses cannot make the table grow without end. The count is per node and lives in memory: a restart forgets it.
 
 ### 8.7 Messages between nodes (R4.5)
 
