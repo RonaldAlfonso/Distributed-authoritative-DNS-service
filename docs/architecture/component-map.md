@@ -69,7 +69,7 @@ Four kinds of part: the **portable core** (no Ray, no sockets, no clock), the **
 | ID | Adapter | Responsibility | Notes |
 |----|---------|----------------|-------|
 | A1 | `dns-frontend` | UDP and TCP sockets, two-octet length framing over TCP, UDP truncation, bounded queue with a fixed worker pool and explicit rejection when full | Not Ray. Course material: bounded queues and backpressure, never an unbounded queue (Conference 3) |
-| A2 | `ray-node` | A Ray Actor wrapping the core for one node. Executes the actions the core returns. The Actor serializes its calls, so the core needs no locks | **[assumption]** Actor state is lost if it dies, so state comes back from persistence (C6, A5) |
+| A2 | `ray-node` | A Ray Actor wrapping the core for one node. Executes the actions the core returns. The Actor runs its calls on 32 threads (`max_concurrency=32`) and hands them to the single loop thread of the core, so the core needs no locks | **[assumption]** Actor state is lost if it dies, so state comes back from persistence (C6, A5) |
 | A3 | `ray-cluster` | Driver that starts N nodes, places them, applies the test topology and restarts failed nodes | **[assumption]** Ray reschedules Tasks on node death but does not restore Actor state |
 | A4 | `admin-api` | Network endpoint that receives administrative operations and hands them to C7 | Protocol decided in DS-03 |
 | A5 | `storage-fs` | Implements the storage port on the file system | |

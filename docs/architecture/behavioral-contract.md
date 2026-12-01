@@ -6,7 +6,7 @@
 | Scope | What a client of the service can rely on, with no reference to Ray or to any other runtime |
 | Author | Camilo Humberto Pérez Fleita |
 | Reviewer | Ronald Alfonso Pérez (pull request #105) |
-| Sources | This document gathers and does not replace: [requirements](../requirements/requirements-and-scope.md) (RQ-01), [semantics](../design/semantics.md) (DS-02), [data, persistence and security](../design/data-persistence-security.md) (DS-03), [ADR 0001](../adr/0001-replication-and-failure-model.md). Where they differ, they win and this document is wrong |
+| Sources | This document gathers and does not replace: [requirements](../requirements/requirements-and-scope.md) (RQ-01), [semantics](../design/semantics.md) (DS-02), [data, persistence and security](../design/data-persistence-security.md) (DS-03), [ADR 0001](../adr/0001-replication-and-failure-model.md). Where they differ, this document is the one that holds, because it is the one that is frozen: a change in the others that alters what is promised goes through its change control (section 9) |
 
 The contract is written in terms of the problem: *answer a DNS query*, *create a zone*, *change a record set*, *ask what happened to an operation*, *ask why a node does not answer*. A client never names an actor, holds a reference to a remote object or depends on how the nodes are started. Section 8 lists the few places where the Phase 1 prototype goes beyond the contract and says that they are not part of it.
 
@@ -64,7 +64,7 @@ Every operation carries an **operation ID** chosen by the client (1 to 64 charac
 | `delete_rrset` | Removes a record set |
 | `batch` | Up to 100 `put_rrset` and `delete_rrset` on one zone: all of them or none |
 
-An operation that would break a validity rule is **Rejected**, and the same on every node. The rules: a CNAME shares its name with no other data; the apex has no CNAME; the apex keeps its SOA and at least one NS; NS records only at the apex; no wildcard owner names; rdata must parse for its type; the zone must exist (or not, for `create_zone`); `if_version` must match; limits hold (64 zones, 10 000 records in a zone, 64 values and 16 384 octets of rdata in a set).
+A request is checked twice. When the node **parses** it, what is wrong with the request itself is **Refused** (400 `malformed`) and never enters the log: rdata that does not parse for its type, a record set with more than 64 values or more than 16 384 octets of rdata, a TTL out of range, a type that is not supported, a name that is not valid. When the operation is **applied**, a validity rule that breaks is **Rejected** (409), and the same on every node: a CNAME shares its name with no other data; the apex has no CNAME; the apex keeps its SOA and at least one NS; NS records only at the apex; no wildcard owner names; the zone must exist (or not, for `create_zone`); `if_version` must match; limits of the group hold (64 zones, 10 000 records in a zone).
 
 The SOA serial is **derived** from the zone version, which is the log index of the last change. A serial sent by the administrator is ignored. It is the same on every node.
 
@@ -133,7 +133,7 @@ All durations are on each node's own monotonic clock and are never compared betw
 | W | Stale window | 30 s by default (`raft.Config.stale_window_ms`); the tests and the experiments set it lower (5 s in the SC-05 scenarios and in EXP-1, EXP-3 and EXP-4), and no launcher sets a larger one: a deployment sets it in the Raft configuration of its nodes |
 | τ | Longest interval between records of the last time the node was current | 1 s |
 
-They must satisfy S + L + μ < E_min, S ≤ Q < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3).
+They must satisfy S + L + μ < E_min, S ≤ Q < E_min, L ≥ 2 × H and W ≥ 3 × E_max (DS-02 section 3). The node enforces S + L < E_min when it starts and refuses a configuration that breaks it. The rest it reports as advice (the event `config_advice` of the node) and runs: a deployment that does not meet them has weaker guarantees, and the margin μ of S + L + μ < E_min is the one that the safety of the leases leans on.
 
 ### 6.2 The regimes
 
@@ -172,7 +172,7 @@ Found by the audits of 2026-11-27 and 2026-11-29, and not removed. Each says wha
 - **A node that stops stays stopped.** On damage or on an internal error the node stops, says why (status, metrics, events) and refuses writes. Starting it again is for the operator or the supervisor.
 - **Hostile clients on the administrative interface.** One address cannot take the workers (32 connections waiting for a head, 5 s to send it), but many addresses together can fill the table (256). A slow body holds a worker for up to 10 s. Refusals before the handler are recorded at most 20 a second.
 - **Large snapshots on a follower.** A follower decodes the snapshot it installs in its loop: with a very full table of operation IDs that takes seconds, during which it neither answers nor votes.
-- **The inter-node channel of Phase 1 is Ray's** and is trusted (DS-03 8.7). The TCP transport (`delivery-2`) accepts frames before it authenticates them and has no idle limit on its connections.
+- **The inter-node channel of Phase 1 is Ray's** and is trusted (DS-03 8.7). The TCP transport (`p18.adapters.tcptransport`, in `main` and tested, and not used by the Ray prototype) accepts frames before it authenticates them and has no idle limit on its connections.
 - **Python.** The encoding of a snapshot runs on a thread of the same process and shares the interpreter lock with the loop: it no longer stops the loop, but it slows it while it runs.
 
 ## 8. Where the prototype goes beyond the contract
@@ -198,3 +198,4 @@ This document is **frozen** when the Phase 1 exit gate is answered. After that, 
 | 2026-11-30 | `GET /v1/ops/{id}`, `GET /v1/zones/{zone}`: a node that cannot answer in time says 503 with `Retry-After`, not 404 (4.4) | Review of 2026-11-30: a client with an Unknown result could read a 404 as "never accepted" and send the change again under another ID |
 | 2026-11-30 | The leader appends at most 100 operations a second (429 `rate_limited` beyond it), and 4.3 says why an ID is not forgotten while a copy of its request is valid; 7.1 lists the limit | Review of 2026-11-30: with 587 writes a second the table covered 170 s, less than the signature window, and the contract said 770 s |
 | 2026-11-30 | `if_version` is on every operation except `create_zone` (4.1); the metrics do not report the propagation delay, which is computed from the event files (5); the block after 20 failures counts the heads that cannot be read as well as the failed authentications (4.5); W is 30 s by default and no launcher sets another (6.1) | Review of 2026-11-30: four places where the contract said what the code does not do |
+| 2026-11-30 | Section 1: where this document and the design documents differ, this one holds. 4.1 separates what is Refused when the request is parsed (400) from what is Rejected when it is applied (409). 6.1 says which parameter constraints the node enforces and which it only reports. 7.1: the TCP transport is in `main` | Review of 2026-11-30 of the delivered Phase 1: the document said things that the code does not do |

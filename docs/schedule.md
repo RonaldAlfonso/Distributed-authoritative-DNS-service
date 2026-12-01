@@ -1,12 +1,12 @@
-# Work plan (draft)
+# Work plan
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft**. Dates are not set |
+| Status | The plan of 2026-11-15 and its progress on 2026-11-30. The first delivery (Phase 1) is due on 2026-12-01 at 23:59 (UTC−4); the dates of the second delivery are not set |
 | Issue | ST-02 (schedule part) |
 | Scope | First delivery (Python with Ray) in detail, later layers and the second delivery in outline |
 | Inputs | [ADR 0002](adr/0002-language-and-tooling.md) (proposed), [component map](architecture/component-map.md) (draft), [DNS standards survey](state-of-the-art/dns-standards.md) |
-| State on | 2026-11-15 |
+| State on | 2026-11-30 (the triage in section 2 is the one of 2026-11-15, and says so) |
 
 ## 1. How the work is organized
 
@@ -20,6 +20,8 @@ The code track does not wait for the whole documents track. Layer L1 (single-nod
 **Sizes** are rough effort for one person and will be revised once the first WPs are done: **S** under a day, **M** one to three days, **L** more than three days.
 
 ## 2. Issue triage
+
+The state column is the one of 2026-11-15, when the plan was written. Since then the issues SA-01 to SA-06, RQ-01, DS-01 to DS-03, AR-01 and TS-01 are closed with their documents merged. ST-01 (the language of the second delivery) and ST-02 (this plan and the Phase 1 deliverables, see [phase1](phase1.md)) are open.
 
 | Issue | State | Next action | Blocker |
 |-------|-------|-------------|---------|
@@ -78,7 +80,7 @@ Each of these becomes detailed WPs when its design documents are closed.
 
 Starts when the first delivery is accepted. The core (C1 to C8) is translated and must pass the same golden vectors and scenarios. The Ray adapters are replaced by our own runtime. See the component map for the part-by-part delta.
 
-### Progress on 2026-11-21
+### Progress on 2026-11-30
 
 | Layer | State |
 |-------|-------|
@@ -86,7 +88,8 @@ Starts when the first delivery is accepted. The core (C1 to C8) is translated an
 | L1 Single-node DNS (WP1.1 to WP1.5) | Done and merged: codec, zone model, resolver, UDP and TCP front end, golden vectors, `dig` conformance and the comparison with BIND |
 | L2 Persistence and versions | Done and merged: `FileStore` and its two implementations, record framing, canonical JSON, `Store` with the log, snapshots, hint and `meta`, `recover` (DS-03 6.5), crash and damaged-disk tests of the store. **Built:** the node writes snapshots and hints, the log is compacted, and a node behind the log of its leader installs a snapshot |
 | L3 Simple replication | Done and merged: replicated state machine, message codec, node core and node simulator, runtime, Ray actors and cluster launcher, administrative HTTP endpoint |
-| L4 Fault tolerance | Built and in review: the scenario files (29) and the runner on the simulator and on Ray, the fault injector inside a node (network, clock, pause, a crash at a point of a write, a damaged, failing or slow disk, a flood), the evidence of a run, random faults (SC-90), catch-up by snapshot (the node writes snapshots and the hint, the log is compacted, `InstallSnapshot`), and the experiments EXP-1 to EXP-7 ([results](testing/results.md)). Every scenario that runs on Ray passed 5 of 5 runs. Open: the election timeouts give a split-vote tail on the simulator (see the notes of the results; no parameter changed) |
+| L4 Fault tolerance | Built and merged: the scenario files (35) and the runner on the simulator and on Ray, the fault injector inside a node (network, clock, pause, a crash at a point of a write, a damaged, failing or slow disk, a flood), the evidence of a run, random faults (SC-90), catch-up by snapshot (the node writes snapshots and the hint, the log is compacted, `InstallSnapshot`), and the experiments EXP-1 to EXP-7 ([results](testing/results.md)). Every scenario that runs on Ray passed 5 of 5 runs on 2026-11-21, and passed again on 2026-11-30 after the two rounds of hardening (PR #104 and #106), with SC-15 added. Open: the election timeouts give a split-vote tail on the simulator (see the notes of the results; no parameter changed) |
+| Phase 1 deliverables | Done: the working Ray prototype, the [architecture diagram](architecture/architecture-diagram.md), the [behavioral contract](architecture/behavioral-contract.md), the [middleware dependency map](architecture/ray-dependency-map.md), the [initial experiment](architecture/initial-experiment.md) and `ai_use.yml`. They are listed in [phase1](phase1.md) |
 | L5 Observability and admin security | Done. Admin security: signed and authorized requests at the endpoint, a signing client and a key tool, the audit log with its chain check, and the limit on failed requests (DS-03 8.2 to 8.6); SEC-01 to SEC-10 pass against a running node. Observability: operation IDs in the events, the state of each zone with reason and start (DS-02 4.5), `GET /v1/metrics`, and `python -m p18.adapters.observability` for the propagation delay and the life of an operation from the event files |
 
 ## 4. Working rules
@@ -96,7 +99,7 @@ Starts when the first delivery is accepted. The core (C1 to C8) is translated an
 - The first delivery is the complete working system of P18, built on what Ray provides. Nothing else is prebuilt: besides Ray, only the Python standard library is used, and everything else is written by the team.
 - The core uses only the Python standard library. Ray appears only under `adapters/`.
 - Tests use the standard library `unittest`. A WP is done when its tests pass, its documents are updated and it is reviewed.
-- Implementation issues do not exist yet. Before the code track grows, the team should create one issue per WP so branches, pull requests and commits can reference them.
+- Some work packages have an issue (WP2.1 to WP2.3 and most of WP5); the other pull requests refer to the issue of the document that they implement.
 
 ## 5. Plan B
 
