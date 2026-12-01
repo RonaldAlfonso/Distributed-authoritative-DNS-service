@@ -25,5 +25,10 @@ ai_use:
         - Writing study material outside the repository
       review: Every change is read, run and tested by the member before it is committed. The design decisions are recorded in docs/adr and docs/design with their alternatives.
     - name: Ronald Alfonso Pérez
-      tools: []   # TO FILL IN by Ronald: the tools he used, or an empty list if none
-      used_for: []
+      tools:
+        - Claude Code (Anthropic, Claude models)
+      used_for:
+        - Drafting and reviewing code, tests and design documents (core, adapters, administrative interface, scenarios and experiments)
+        - Reading and summarizing the course material and the standards (RFCs) cited in the design documents
+        - Writing study material outside the repository
+      review: Every change is read, run and tested by the member before it is committed. The design decisions are recorded in docs/adr and docs/design with their alternatives.
