@@ -1,34 +1,33 @@
 # Disclosure of the use of AI assistants and coding agents (course: Sistemas Distribuidos 2026).
-# One entry per team member. Each member is responsible for the correctness of what they submit and must be able to explain and defend all of it.
+# One entry for the whole team: the two members use the assistant in the same way.
+# "You may delegate work to AI, but you may not delegate responsibility for correctness": each member answers for everything that is submitted
+# and can explain and defend all of it.
 ai_use:
   used: true
+  team:
+    - Camilo Humberto Pérez Fleita
+    - Ronald Alfonso Pérez
   tools:
     - Claude Code (Anthropic, Claude models)
+    - Claude artifacts (pages that Claude makes and publishes on claude.ai)
+  how_we_use_it: >-
+    We use Claude to understand every possible way out of a decision before we take it. For each design or implementation choice (the replication
+    protocol and the failure model, how fresh an answer has to be, the language and the tooling) it lays out the alternatives, what each one costs and
+    what each one gives up, and we choose from that, with what the conferences of the course say. We also use it to make artifacts and documents
+    (architecture diagrams, tables of what depends on what, timelines of a failure, pages that can be explored) that, together with the conferences,
+    let us see each problem in a more graphic way and so decide better. The decisions that come out of it are recorded in docs/adr and docs/design
+    with the alternatives that were left aside.
   activities:
-    - architecture and design discussion (ADRs, design documents)
-    - implementation (replicated log, DNS, persistence, administrative interface, Ray adapters)
+    - architecture and design discussion, with the alternatives of each decision (ADRs, design documents)
+    - artifacts and documents that explain a problem graphically (diagrams, tables, pages that can be explored)
+    - implementation (replicated log, DNS, persistence, administrative interface, Ray adapters, a visual console)
     - test generation
     - debugging and audit of the code
     - reading and summarizing the course material and the cited RFCs
+    - study material outside the repository
   verification:
-    - public deterministic tests (python3 -m unittest discover -s tests)
+    - public deterministic tests (python3 -m unittest discover -s tests) and the tests of the console (PYTHONPATH=src:ui python3 -m unittest discover -s ui/tests -t ui)
     - seeded sweeps of the deterministic simulator and the fault and workload scenarios (SC-00 to SC-15) on the simulator and on Ray
     - experiments with the prediction written before the run (docs/architecture/initial-experiment.md)
-    - manual review of every change by the author and by the other member in the pull request
-  members:
-    - name: Camilo Humberto Pérez Fleita
-      tools:
-        - Claude Code (Anthropic, Claude models)
-      used_for:
-        - Drafting and reviewing code, tests and design documents (core, adapters, administrative interface, scenarios and experiments)
-        - Reading and summarizing the course material and the standards (RFCs) cited in the design documents
-        - Writing study material outside the repository
-      review: Every change is read, run and tested by the member before it is committed. The design decisions are recorded in docs/adr and docs/design with their alternatives.
-    - name: Ronald Alfonso Pérez
-      tools:
-        - Claude Code (Anthropic, Claude models)
-      used_for:
-        - Drafting and reviewing code, tests and design documents (core, adapters, administrative interface, scenarios and experiments)
-        - Reading and summarizing the course material and the standards (RFCs) cited in the design documents
-        - Writing study material outside the repository
-      review: Every change is read, run and tested by the member before it is committed. The design decisions are recorded in docs/adr and docs/design with their alternatives.
+    - the console driven in a browser against a real group of Ray nodes, also inside Docker
+    - every change is read, run and tested by its author before it is committed, and each pull request is opened for review by the other member
