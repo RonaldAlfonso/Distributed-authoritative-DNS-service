@@ -285,6 +285,22 @@ class QueueTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual((outcome.status, outcome.code), ("refused", "rate_limited"))
 
+    def test_a_read_that_the_node_cannot_answer_raises_and_is_not_a_missing_thing(self):
+        from p18.adapters.noanswer import NoAnswer
+        from p18.core.names import parse_name
+
+        runtime = self.runtime()  # the loop is not running: nobody takes the request
+        with self.assertRaises(NoAnswer):
+            runtime.read("op", op_id="x", timeout=0.2)
+        with self.assertRaises(NoAnswer):
+            runtime.read("zone", parse_name("example.com.")[0], timeout=0.2)
+        while not runtime._admin_inbox.full():  # the two reads above left their requests in it
+            runtime._admin_inbox.put_nowait(nodemod.AdminRead(0, -1, "admin", "status"))
+        started = time.monotonic()
+        with self.assertRaises(NoAnswer):  # a full queue does not wait
+            runtime.read("op", op_id="x", timeout=5.0)
+        self.assertLess(time.monotonic() - started, 0.5)
+
     def test_an_admin_call_that_gets_no_answer_returns_unknown(self):
         runtime = self.runtime()  # the loop is not running
         outcome = runtime.admin(create(), "z", timeout=0.2)

@@ -97,8 +97,11 @@ def shape(status: dict, stats: dict, wall_ms: int) -> dict:
 
 def collect(runtime, wall_ms=None) -> dict | None:
     """The metrics document of a running node, or None if the node did not answer its status in time."""
-    status = runtime.read("status")
-    if status is None:
+    from .noanswer import NoAnswer
+
+    try:
+        status = runtime.read("status")
+    except NoAnswer:
         return None
     import time
 

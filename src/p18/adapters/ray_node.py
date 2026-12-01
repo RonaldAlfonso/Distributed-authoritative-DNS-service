@@ -37,6 +37,7 @@ from .errorhook import report
 from .faults import Faults
 from .filefaults import FaultyFileStore, MeteredFileStore
 from .jsonl_sink import JsonlSink
+from .noanswer import NoAnswer
 from .runtime import NodeRuntime, RecoveryError
 from .storage_fs import FsFileStore
 from .storage_mem import MemFileStore
@@ -202,7 +203,11 @@ def make_actor_class(ray):
             name, error = zone_argument(zone)
             if error is not None:
                 return {"error": error}
-            data = self._runtime.read(what, name, timeout=timeout, op_id=op_id)
+            try:
+                data = self._runtime.read(what, name, timeout=timeout, op_id=op_id)
+            except NoAnswer as error:
+                # ``None`` stays "there is no such thing". The status has always answered None when the node did not answer.
+                return None if what == "status" else {"error": "the node did not answer: %s" % error}
             if what == "zone" and data is not None:
                 return {"apex": data.apex.to_text(), "version": data.version, "records": data.record_count}
             return data

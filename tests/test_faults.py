@@ -4,6 +4,7 @@ import time
 import unittest
 
 from p18.adapters.faults import DriftClock, Faults
+from p18.adapters.noanswer import NoAnswer
 from p18.adapters.runtime import monotonic_ms
 from p18.core import raft
 from p18.core.view import Regime, regime
@@ -188,7 +189,8 @@ class GroupTest(unittest.TestCase):
         c.runtimes[follower].fault({"do": "pause"})
         with self.assertRaises(Exception):
             c.dig(follower, "www.example.com.")  # no answer: the socket times out
-        self.assertIsNone(c.runtimes[follower].read("status", timeout=0.3))
+        with self.assertRaises(NoAnswer):  # a paused node answers nothing: the read says so, it does not say "not found"
+            c.runtimes[follower].read("status", timeout=0.3)
         self.assertEqual(c.runtimes[leader].admin(put("www.example.com.", 2), "w2").code, "applied")  # two of three still commit
         c.runtimes[follower].fault({"do": "resume"})
         self.assertTrue(wait_for(lambda: c.runtimes[follower]._core.raft.last_applied == c.runtimes[leader]._core.raft.last_applied, 10.0))
