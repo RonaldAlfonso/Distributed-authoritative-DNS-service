@@ -88,6 +88,25 @@ one, and 2 for arguments that cannot be used.
     dig @127.0.0.1 -p 5300 www.example.test. +norecurse
     python3 -m p18.adapters.clients --node 5300 --clients 4 --seconds 5
 
+### A visual console
+
+`ui/` holds a console that does all of the above from a page. It starts the group of nodes and draws it as it comes up (the leader, the followers, a node
+that is down), creates zones and writes records as the administrator, runs the simulated clients, and shows what every node answered. Every button runs one of
+the commands of this section and shows the line before it runs it, so nothing is hidden behind the page. The page is in English and Spanish. It is a tool next
+to the service and not a part of it: nothing in `src/` knows about it.
+
+The easiest way to start it needs only Docker, because the image holds Python, Ray and the prototype:
+
+    docker build -f ui/Dockerfile -t p18-console .
+    docker run --rm --init --stop-timeout 60 -p 127.0.0.1:8080:8080 -v p18-data:/data p18-console
+
+It prints an address with a token, `http://127.0.0.1:8080/?t=...`: open that one. Without Docker, with Ray installed in the interpreter that you use:
+
+    python3 ui/server.py
+
+(`--ray-python PATH` if Ray is in another environment). [ui/README.md](ui/README.md) has the options, what each button runs, where each thing on the screen
+comes from, and what is not built: the buttons that kill a node or cut the network between nodes.
+
 ## Development
 
 The first delivery is written in Python 3.10 or newer. The core uses only the standard library.

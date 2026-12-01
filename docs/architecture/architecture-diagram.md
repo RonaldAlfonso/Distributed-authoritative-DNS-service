@@ -80,6 +80,7 @@ What the picture says:
 - **Ray carries two things:** the frames between nodes (`peer.deliver.remote(frame)`, our bytes inside a Ray call) and the control of the driver (create, kill, read status). It also owns the life of the process: it starts it, names it and starts it again.
 - **The core is pure.** `core/` imports no Ray, no sockets, no threads, no time. `tests/test_boundaries.py` fails if it does.
 - **All the durable state is ours.** The disk belongs to the node and is not Ray's. Ray's only state for a node is a name and a process.
+- **The console is not in the picture.** `ui/` is a page that runs the commands of the README and reads `GET /v1/status`. It uses the service as an administrator and a client do, on the sockets of the node, so it adds no component to it. See [ui/README.md](../../ui/README.md).
 
 ## 2. Which application component depends on which Ray component
 
