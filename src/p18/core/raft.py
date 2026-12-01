@@ -49,7 +49,8 @@ class Config:
 
     def problems(self) -> list:
         """What makes the configuration impossible to run: a node with any of these does not start. They are the shapes that break the protocol
-        itself (a lease that outlives the wait for an election, a timer of zero), not a matter of how well it performs."""
+        itself (a lease that outlives the wait for an election, a leader that keeps the role after the others may elect another, a timer of zero),
+        not a matter of how well it performs."""
         found = []
         for name in ("heartbeat_ms", "election_min_ms", "election_max_ms", "lease_ms", "stepdown_ms", "stale_window_ms", "max_batch", "snapshot_chunk"):
             if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
@@ -64,6 +65,10 @@ class Config:
             # A follower that can reach only a deposed leader keeps answering as current for a lease after the leader stops hearing a majority, which takes
             # stepdown_ms; another leader can be elected after election_min_ms. If the two add up to more, both can serve as current at once (DS-02 3, constraint 1).
             found.append("stepdown_ms + lease_ms (%d) must be below election_min_ms (%d)" % (self.stepdown_ms + self.lease_ms, self.election_min_ms))
+        if self.quorum_ms < self.stepdown_ms:
+            found.append("quorum_timeout_ms (%d) must not be below stepdown_ms (%d): the leader would give up the role before it stops counting as current" % (self.quorum_ms, self.stepdown_ms))
+        if self.quorum_ms >= self.election_min_ms:
+            found.append("quorum_timeout_ms (%d) must be below election_min_ms (%d): a leader cut off from the group would still claim the role when another is elected" % (self.quorum_ms, self.election_min_ms))
         return found
 
     def advice(self, margin_ms: int = 200) -> list:
@@ -72,10 +77,6 @@ class Config:
         found = []
         if self.stepdown_ms + self.lease_ms + margin_ms >= self.election_min_ms:
             found.append("stepdown_ms + lease_ms + %d ms of margin (%d) is not below election_min_ms (%d): the lease has no room for message delay" % (margin_ms, self.stepdown_ms + self.lease_ms + margin_ms, self.election_min_ms))
-        if self.quorum_ms < self.stepdown_ms:
-            found.append("quorum_timeout_ms (%d) is below stepdown_ms (%d): the leader gives up the role before it stops counting as current" % (self.quorum_ms, self.stepdown_ms))
-        if self.quorum_ms >= self.election_min_ms:
-            found.append("quorum_timeout_ms (%d) is not below election_min_ms (%d): a leader cut off from the group still claims the role when another is elected" % (self.quorum_ms, self.election_min_ms))
         if self.lease_ms < 2 * self.heartbeat_ms:
             found.append("lease_ms (%d) is below twice heartbeat_ms (%d): one lost heartbeat makes a node flap between fresh and stale" % (self.lease_ms, self.heartbeat_ms))
         if self.stale_window_ms < 3 * self.election_max_ms:

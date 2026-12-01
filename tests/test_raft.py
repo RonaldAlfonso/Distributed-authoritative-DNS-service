@@ -198,8 +198,12 @@ class LeaderTimersTest(unittest.TestCase):
 
     def test_a_configuration_that_cannot_work_is_refused_and_a_poor_one_is_advised_against(self):
         self.assertEqual(Config(quorum_timeout_ms=0).problems(), ["quorum_timeout_ms must be a whole number above zero, or none"])
-        self.assertTrue(any("quorum_timeout_ms" in text for text in Config(quorum_timeout_ms=100).advice()))
-        self.assertTrue(any("quorum_timeout_ms" in text for text in Config(quorum_timeout_ms=1200).advice()))
+        self.assertTrue(any("quorum_timeout_ms" in text for text in Config(quorum_timeout_ms=100).problems()), "Q below S: the leader gives up the role before it stops counting as current")
+        self.assertTrue(any("quorum_timeout_ms" in text for text in Config(quorum_timeout_ms=1200).problems()), "Q not below the shortest election timeout")
+        self.assertTrue(any("quorum_timeout_ms" in text for text in Config(quorum_timeout_ms=1000).problems()), "Q equal to it is not below it")
+        self.assertEqual(Config(quorum_timeout_ms=300).problems(), [], "Q equal to S is allowed")
+        self.assertEqual(Config(quorum_timeout_ms=999).problems(), [])
+        self.assertEqual(Config().problems(), [])
         self.assertEqual(Config().advice(), [])
 
 
