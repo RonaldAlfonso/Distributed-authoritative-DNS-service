@@ -307,15 +307,37 @@ Question: What does administration cost? Commit `32e1944963`, Python 3.10.12, Ra
 Question: What does one node serve? Commit `32e1944963`, Python 3.10.12, Ray 2.60.0, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.5, 2.0, 2.2.
 
 
+### EXP-4 on the simulator, 2026-11-30
+
+| Nodes | Runs | Kills of the leader | No leader again | Time without a Fresh leader p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|
+| 3 | 200 | 1000 | 0 | 1400 / 1900 / 3000 / 4300 | 2500 ms | NO |
+| 5 | 200 | 1000 | 0 | 1300 / 1700 / 2500 / 3100 | 2500 ms | yes |
+
+Question: How long is there no leader? Commit `32e1944963`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.4, 1.3, 1.0.
+
+### EXP-1 on the simulator, 2026-11-30
+
+| Nodes | Load | Runs | Changes seen | Never visible | Per node p50 / p95 / p99 / max (ms) | Visible on every node p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|---|---|
+| 3 | idle | 20 | 14220 | 0 | 40 / 124 / 137 / 155 | 67 / 131 / 144 / 155 | 500 ms | yes |
+| 3 | burst | 20 | 1200 | 0 | 16 / 42 / 77 / 86 | 30 / 72 / 86 / 86 | 2000 ms | yes |
+| 5 | idle | 20 | 23700 | 0 | 54 / 123 / 139 / 158 | 74 / 135 / 146 / 158 | 500 ms | yes |
+| 5 | burst | 20 | 2000 | 0 | 23 / 59 / 75 / 85 | 32 / 75 / 85 / 85 | 2000 ms | yes |
+
+Question: How long from Accepted to visible? Commit `32e1944963`, Python 3.10.12, Linux-6.8.0-149-generic-x86_64-with-glibc2.35, load average 1.3, 1.4, 1.2. Each run lasts 120 s.
+
 ## Notes on the runs of 2026-11-30
 
 These runs are of `main` at `32e1944` (the commit that each section names) with the changes of three pull requests of that day applied: a read that the node cannot answer is 503 and not 404, the leader limits writes to 100 a second, and the demonstration explains the crash. The first changes the code that answers `GET /v1/ops` and the second the code that the writes of EXP-6 go through; the third does not touch what is measured. EXP-1 ran 30 s per run and not 60, and EXP-6 ran with the limit and without it.
 
-- **Conditions of the machine.** A laptop with 15 GB of memory, of which about 1.5 GB were free during the runs, and a disk that was 95% full (Ray warns of it in its log). The first run of every scenario at level 3 (`P18_LEVEL3=all`) passed all of them except SC-07a and SC-07b, and in both the observer reports `OutOfMemoryError: ... killed due to the node running low on memory`: Ray killed workers, and the checks that failed are the ones about a node that was supposed to be there. The two were run again alone, with SC-05a and SC-15, and passed. The numbers below were taken on the same machine, and its load average is in each section.
+- **Conditions of the machine.** A laptop with 15 GB of memory, of which about 1.5 GB were free during the runs, and a disk that was 95% full (Ray warns of it in its log). The first run of every scenario at level 3 (`P18_LEVEL3=all`) passed all of them except SC-07a and SC-07b, and in both the observer reports `OutOfMemoryError: ... killed due to the node running low on memory`: Ray killed workers, and the checks that failed are the ones about a node that was supposed to be there. The two were run again alone, with SC-05a and SC-15, and passed. A second run of the whole set lost SC-13a (`GetTimeoutError` of the calls to the nodes, `n0 did not stop`, no out-of-memory this time) and it passed when run alone. A third run of the whole set passed all 33 scenarios in one go (724 s). All three runs had between 1.5 and 2.2 GB of memory available, and the code of the second and the third is the same: the margin of this machine is small, and a run can lose a scenario to the load, which is why the failures are not in the same scenario. The numbers below were taken on the same machine, and its load average is in each section.
 - **EXP-4.** 30 kills of the leader on 3 nodes: p99 1.87 s and worst case 1.87 s, under the 2.5 s of the plan. On 2026-11-22 it was 1.76 s: the leader still takes about 1.3 s to be replaced, and the new rule (the old leader keeps the role until Q) does not slow the election of the others.
 - **EXP-1.** All four rows pass. On 3 nodes idle no change was left unseen (on 2026-11-21 six were, a problem of the measure explained above, and not of the node).
 - **EXP-2 and EXP-5.** Every scenario passes. The oldest Stale answer is 5.23 s old (W is 5 s, the limit is W plus 500 ms), as on 2026-11-21 (5.21 s): separating S (when the leader stops counting as current) from Q (when it gives up the role) did not change how old a Stale answer can be.
 - **EXP-3.** Restart to Fresh is 0.5 to 0.8 s for logs of 100 and 1000 entries, with the whole log or with a snapshot, after 2 or 10 s away: the same as on 2026-11-22. A node that restarts with its files is not *joining*, so the new rule should not apply to it, and the numbers agree.
 - **EXP-6.** What the limit does is visible in the two tables. With no limit, one writer gets 180 writes per second, four get 294 and sixteen get 357, and all 1000 writes of every run were accepted (on 2026-11-21 it was 66, 130 and 122). With the default limit of 100 a second (and a burst of 1000), one writer is under it and gets 211; four in flight use up the burst that the same group has left after the first row and the leader refuses 274 to 395 of 1000 with 429; sixteen are held at 100 writes per second, 70 to 110 accepted of 1000. The refusals are the 429 `rate_limited` that the contract promises (a write that was refused was not applied), and no write failed for another reason. PR #106 measured 587 writes per second with 16 clients on its own harness; this one reaches 357, and the difference was not looked into. What the limit is for is in the behavioral contract, 4.3 and 7.1.
 - **EXP-7.** One node answers 16 000 queries per second with all of them answered and no REFUSED or malformed answer; p99 is 4.4 ms at that rate, against 0.7 ms on 2026-11-22. The difference was not looked into: the machine was short of memory (first note), and nothing in the path of a query changed since.
-- **Not run again.** The simulator versions of EXP-1 and EXP-4 (they do not depend on Ray), and the 5 of 5 runs of every scenario of the acceptance of 2026-11-22: the scenarios ran once each, at level 3.
+- **EXP-4 on the simulator** does not meet the threshold on 3 nodes, as on 2026-11-21 and 22: p99 3.0 s with the limit at 2.5 s, over 1000 kills, and a worst case of 4.3 s (4.0 s on 2026-11-21). On 5 nodes p99 is 2.5 s and it passes. It is the tail of split votes that the notes of 2026-11-21 explain and the decision of 2026-11-22 accepts. The numbers are the same as then.
+- **EXP-1 on the simulator.** All four rows pass, with 20 runs of 120 s each and no change left unseen.
+- **Not run again.** The 5 of 5 runs of every scenario of the acceptance of 2026-11-22: each scenario ran once at level 3 in the third run of the set, and the first two runs are described above.
