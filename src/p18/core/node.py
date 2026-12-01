@@ -434,7 +434,9 @@ class NodeCore:
         if index is None:
             for k, (request, _) in enumerate(taken):
                 del self._waiters[first + k]
-                self._reply(request.req_id, AdminOutcome("refused", "not_leader"), request.op_id)
+                # The node was a leader a moment ago: it says who it knows now, as it does at the top of this method, and not a bare 421.
+                outcome = AdminOutcome("refused", "not_leader", leader=r.leader_id) if r.leader_id else AdminOutcome("refused", "no_leader")
+                self._reply(request.req_id, outcome, request.op_id)
             return
         self._count("admin_batch")
         for k, (request, _) in enumerate(taken):
