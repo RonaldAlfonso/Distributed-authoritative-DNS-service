@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P18 console</title>
+<link rel="stylesheet" href="style.css">
+<script src="i18n.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="mark" aria-hidden="true"></span><b>P18</b> <span class="sub" data-i18n="app.sub">DNS service console</span></div>
+  <div id="groupPill" class="pill s-stopped" role="status" aria-live="polite"><span class="dot"></span><span id="groupPillText">Group stopped</span></div>
+  <div class="grow"></div>
+  <div class="hint" data-i18n="app.hint">Every button runs the command it shows. Nothing here is simulated.</div>
+  <div class="lang" role="group" aria-label="Language" data-i18n-attr="aria-label:lang.label">
+    <button type="button" class="langbtn" data-lang="en" aria-pressed="false">EN</button>
+    <button type="button" class="langbtn" data-lang="es" aria-pressed="false">ES</button>
+  </div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+<div id="running" class="running" aria-live="polite" hidden></div>
+
+<main class="layout">
+  <aside class="controls" aria-label="Controls">
+
+    <section class="card" id="cardGroup">
+      <h2><span class="num">1</span> <span data-i18n="g.title">Group of nodes</span></h2>
+      <p class="help" data-i18n="g.help">Starts the nodes as Ray actors and keeps them up, as <code>ray_demo --no-demo</code>.</p>
+      <div class="row">
+        <label class="field narrow"><span data-i18n="g.nodes">Nodes</span>
+          <select id="nodes"></select>
+        </label>
+        <button id="btnStart" class="btn primary" data-i18n="g.start">Start group</button>
+        <button id="btnStop" class="btn" data-i18n="g.stop">Stop group</button>
+      </div>
+      <pre class="cmd" id="cmdStart" aria-label="Command that Start runs" data-i18n-attr="aria-label:g.cmd.aria"></pre>
+      <div id="groupLine" class="line"></div>
+    </section>
+
+    <section class="card" id="cardAdmin">
+      <h2><span class="num">2</span> <span data-i18n="a.title">Administrator</span></h2>
+      <p class="help" data-i18n="a.help">Signed requests to the leader with <code>admin_client submit</code>. Only the leader takes a write.</p>
+
+      <div class="block">
+        <button id="btnExample" class="btn wide" data-i18n="a.example">Create <code>example.test.</code> with ns1 and www</button>
+        <pre class="cmd" id="cmdExample"></pre>
+      </div>
+
+      <div class="block">
+        <div class="blocktitle" data-i18n="a.verify.title">Write and check every node</div>
+        <div class="row">
+          <label class="field grow"><span data-i18n="a.verify.addr">New address of <code>www</code></span><input id="vAddress" value="192.0.2.99" spellcheck="false" autocomplete="off"></label>
+          <button id="btnVerify" class="btn" data-i18n="a.verify.btn">Write, wait, ask all</button>
+        </div>
+        <pre class="cmd" id="cmdVerify"></pre>
+        <div class="err" id="errVerify"></div>
+      </div>
+
+      <div class="block">
+        <div class="blocktitle" data-i18n="a.any.title">Any operation</div>
+        <div class="grid2">
+          <label class="field"><span data-i18n="a.op">Operation</span><select id="aKind"></select></label>
+          <label class="field"><span data-i18n="a.to">Send to</span><select id="aNode"></select></label>
+          <label class="field span2"><span data-i18n="a.zone">Zone</span><input id="aZone" value="example.test." spellcheck="false" autocomplete="off"></label>
+          <label class="field" data-for="put_rrset delete_rrset"><span data-i18n="a.name">Name</span><input id="aName" value="www" spellcheck="false" autocomplete="off"></label>
+          <label class="field" data-for="put_rrset delete_rrset"><span data-i18n="a.type">Type</span><select id="aType"></select></label>
+          <label class="field" data-for="put_rrset create_zone"><span data-i18n="a.ttl">TTL</span><input id="aTtl" value="60" inputmode="numeric" autocomplete="off"></label>
+          <label class="field" data-for="create_zone"><span data-i18n="a.ns">Name server</span><input id="aNs" value="ns1" spellcheck="false" autocomplete="off"></label>
+          <label class="field span2" data-for="put_rrset"><span data-i18n="a.data">Data (one value per line or comma)</span><textarea id="aData" rows="2" spellcheck="false">192.0.2.50</textarea></label>
+        </div>
+        <button id="btnSubmit" class="btn wide" data-i18n="a.send">Send operation</button>
+        <pre class="cmd" id="cmdSubmit"></pre>
+        <div class="err" id="errSubmit"></div>
+      </div>
+    </section>
+
+    <section class="card" id="cardClients">
+      <h2><span class="num">3</span> <span data-i18n="c.title">Simulated clients</span></h2>
+      <p class="help" data-i18n="c.help">Resolvers that ask the nodes in turn over UDP, with <code>p18.adapters.clients</code>.</p>
+      <div class="grid3">
+        <label class="field"><span data-i18n="c.clients">Clients</span><input id="cClients" value="8" inputmode="numeric" autocomplete="off"></label>
+        <label class="field"><span data-i18n="c.seconds">Seconds</span><input id="cSeconds" value="10" inputmode="numeric" autocomplete="off"></label>
+        <label class="field"><span data-i18n="c.rate">Rate /s (0 = max)</span><input id="cQps" value="0" inputmode="numeric" autocomplete="off"></label>
+        <label class="field span2"><span data-i18n="c.name">Name</span><input id="cName" value="www.example.test." spellcheck="false" autocomplete="off"></label>
+        <label class="field"><span data-i18n="c.type">Type</span><select id="cType"></select></label>
+      </div>
+      <div class="expect">
+        <label class="check"><input type="checkbox" id="cCheck"> <span data-i18n="c.check">Check the data</span></label>
+        <input id="cExpect" value="192.0.2.10" spellcheck="false" autocomplete="off" aria-label="Expected data" data-i18n-attr="aria-label:c.expected" disabled>
+      </div>
+      <div class="chips" id="cNodes" aria-label="Nodes to ask" data-i18n-attr="aria-label:c.nodes.aria"></div>
+      <button id="btnClients" class="btn wide" data-i18n="c.run">Run clients</button>
+      <pre class="cmd" id="cmdClients"></pre>
+      <div class="err" id="errClients"></div>
+
+      <div class="block" id="digBlock">
+        <div class="blocktitle" data-i18n="d.title">One question with <code>dig</code></div>
+        <div class="row">
+          <label class="field narrow"><span data-i18n="d.node">Node</span><select id="dNode"></select></label>
+          <label class="field grow"><span data-i18n="d.name">Name</span><input id="dName" value="www.example.test." spellcheck="false" autocomplete="off"></label>
+          <button id="btnDig" class="btn" data-i18n="d.ask">Ask</button>
+        </div>
+        <pre class="cmd" id="cmdDig"></pre>
+      </div>
+    </section>
+  </aside>
+
+  <section class="stage" aria-label="Network" data-i18n-attr="aria-label:s.aria">
+    <div class="stagebar">
+      <div class="legend">
+        <span><i class="sw leader"></i><b data-i18n="l.leader">leader</b></span>
+        <span><i class="sw follower"></i><b data-i18n="l.follower">follower</b></span>
+        <span><i class="sw stale"></i><b data-i18n="l.stale">not fresh</b></span>
+        <span><i class="sw down"></i><b data-i18n="l.down">down</b></span>
+        <span class="legend-sep"></span>
+        <span><i class="dotl admin"></i><b data-i18n="l.admin">administrator</b></span>
+        <span><i class="dotl clients"></i><b data-i18n="l.clients">clients</b></span>
+        <span><i class="dotl repl"></i><b data-i18n="l.repl">replication</b></span>
+      </div>
+      <div class="caption" data-i18n="s.caption">Roles and indexes are read from each node's <code>GET /v1/status</code> once a second.</div>
+    </div>
+    <div class="canvas">
+      <svg id="net" viewBox="0 0 960 560" role="img" aria-label="The nodes of the group and the traffic between them" data-i18n-attr="aria-label:s.svg" preserveAspectRatio="xMidYMid meet">
+        <g id="gLinks"></g>
+        <g id="gActorLinks"></g>
+        <g id="gActors"></g>
+        <g id="gNodes"></g>
+        <g id="gBadges"></g>
+        <g id="gPulses"></g>
+      </svg>
+      <div id="empty" class="empty">
+        <div class="emptybox">
+          <div class="big" data-i18n="s.empty.title">No group yet</div>
+          <p data-i18n="s.empty.text">Press <b>Start group</b>. The nodes appear here as they come up, and the leader is the one that wins an election.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="bottom" aria-label="Details" data-i18n-attr="aria-label:b.aria">
+    <div class="tabs" role="tablist">
+      <button class="tab on" role="tab" data-tab="jobs" aria-selected="true"><span data-i18n="b.jobs">Commands</span> <span class="count" id="countJobs"></span></button>
+      <button class="tab" role="tab" data-tab="zones" aria-selected="false"><span data-i18n="b.zones">Zones</span> <span class="count" id="countZones"></span></button>
+      <button class="tab" role="tab" data-tab="node" aria-selected="false"><span data-i18n="b.node">Node</span> <span class="count" id="nodeTitle"></span></button>
+    </div>
+    <div class="pane on" id="paneJobs" role="tabpanel"></div>
+    <div class="pane" id="paneZones" role="tabpanel"></div>
+    <div class="pane" id="paneNode" role="tabpanel"></div>
+  </section>
+</main>
+
+<div id="toasts" class="toasts" aria-live="assertive"></div>
+<noscript>This console needs JavaScript. / Esta consola necesita JavaScript.</noscript>
+<script src="app.js"></script>
+</body>
+</html>
