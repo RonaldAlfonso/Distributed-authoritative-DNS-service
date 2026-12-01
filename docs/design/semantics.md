@@ -42,7 +42,7 @@ All durations are measured on the node's own **monotonic clock** while the proce
 | S | Time without majority acknowledgement after which a leader stops counting as current and stops granting leases | 300 ms |
 | Q | Time without majority acknowledgement after which a leader gives up the role | 800 ms (four fifths of E_min when not set) |
 | μ | Margin for message delay and clock drift | 200 ms |
-| W | Stale window: how long after it last proved current a node keeps answering from its data | 30 s in tests; larger in a deployment |
+| W | Stale window: how long after it last proved current a node keeps answering from its data | 30 s by default (`raft.Config.stale_window_ms`); the tests and the experiments set it lower, and no launcher sets a larger one: a deployment sets it in the Raft configuration of its nodes |
 | τ | Longest interval between persisting the time a node was last current | 1 s |
 
 Constraints:
@@ -128,7 +128,7 @@ For each node and zone, the status view reports one of four states, a reason, an
 
 **As built** (`core/zonestate.py`). A node that is Starting reports Stale with the reason "restarted": it has nothing it can vouch for yet. The reason is chosen in this order by what the node knows: it is the leader and has no majority ("leader without a majority"); it knows no leader ("no leader known"); it knows a commit it has not applied ("catching up"); it has not been Fresh since it started ("restarted"); else ("leader unreachable"). The state began when the lease ended (Stale), W after that (Unreachable), when the current run of being Fresh began (Current), or when the hash check failed (Divergent). The lag of a Current zone is `commit_index − last_applied` and the time the proof lasts is `lease_left_ms`.
 
-**Divergent.** The leader sends, with its messages, the zone version and a hash of the zone content at a committed index. A node that computes a different hash for the same version marks the zone divergent. This is a safety net: the replication is designed so it does not happen, and the check finds bugs and damaged disks [D3 E1: incremental hash; D4 E5: root hash as a fingerprint]. A divergent zone is answered as expired (section 6). The node asks for a snapshot, installs it as a whole, and returns to Current if the hashes then agree.
+**Divergent.** The leader sends, with its messages, the zone version and a hash of the zone content at a committed index. A node that computes a different hash for the same version marks the zone divergent. This is a safety net: the replication is designed so it does not happen, and the check finds bugs and damaged disks [D3 E1: incremental hash; D4 E5: root hash as a fingerprint]. A divergent zone is answered as expired (section 6). The node asks for a snapshot, installs it as a whole, and returns to Current if the hashes then agree. **Not built in Phase 1:** the node marks the zone and answers SERVFAIL for it, and an operator restarts the node on a snapshot (behavioral contract 7.1).
 
 A log with entries the leader does not have is **not** divergent. That is the normal result of a leader change. Uncommitted entries are removed and never applied [D4 E1].
 
@@ -271,7 +271,7 @@ Definition: divergent.
 1. A sends its messages with the pair (version 44, hash h) for `example.test`.
 2. C computes the hash of its copy of version 44 and gets h′ ≠ h.
 3. C marks `example.test` **Divergent** (reason: content mismatch) from this moment. It answers K1 to K3 for that zone with SERVFAIL and EDE 24. Other zones on C keep following C's regime.
-4. C asks A for a snapshot, installs it as a whole, and recomputes. The hash now equals h and the zone returns to **Current**.
+4. C asks A for a snapshot, installs it as a whole, and recomputes. The hash now equals h and the zone returns to **Current**. *(Not built in Phase 1: steps 1 to 3 are, and step 4 is done by an operator who restarts C on a snapshot. Behavioral contract 7.1.)*
 
 ### T6. Duplicate operation
 

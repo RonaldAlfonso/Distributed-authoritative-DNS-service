@@ -2,6 +2,8 @@
 
 14 issues in 4 milestones. Every issue ends in a document under `docs/`. An issue is done when its deliverable is in the repo and another team member has reviewed it through a pull request.
 
+State on 2026-11-30: the twelve issues of M0, M1 and M2 are closed and their tasks are done. In M3, ST-01 and ST-02 are open: the language of the second delivery is not decided, and the schedule is [schedule.md](schedule.md).
+
 ---
 
 # M0 · State of the art
@@ -12,9 +14,9 @@
 **Goal.** Make sure every system is analyzed with the same questions.
 
 **Tasks**
-- [ ] Create the survey template: summary, architecture, replication, flow of a change, behavior under failure, sources.
-- [ ] Fix the comparison criteria: who accepts writes, accepted vs. visible, consistency, failure and partition behavior, node recovery, idempotency, admin security, observability.
-- [ ] Source rule: every factual claim links to a source.
+- [x] Create the survey template: summary, architecture, replication, flow of a change, behavior under failure, sources.
+- [x] Fix the comparison criteria: who accepts writes, accepted vs. visible, consistency, failure and partition behavior, node recovery, idempotency, admin security, observability.
+- [x] Source rule: every factual claim links to a source.
 
 **Deliverable:** `docs/state-of-the-art/_template.md`
 
@@ -24,9 +26,9 @@
 **Goal.** Know what an authoritative server must do.
 
 **Tasks**
-- [ ] Summarize RFC 1034/1035 (zones, messages, name compression), 2181 and 2308 (negative responses).
-- [ ] Summarize how DNS itself replicates zones: SOA serial (RFC 1982), NOTIFY (1996), IXFR (1995), AXFR (5936).
-- [ ] List mandatory server behaviors (AA bit, RCODEs, truncation, CNAME) with the RFC section for each.
+- [x] Summarize RFC 1034/1035 (zones, messages, name compression), 2181 and 2308 (negative responses).
+- [x] Summarize how DNS itself replicates zones: SOA serial (RFC 1982), NOTIFY (1996), IXFR (1995), AXFR (5936).
+- [x] List mandatory server behaviors (AA bit, RCODEs, truncation, CNAME) with the RFC section for each.
 
 **Deliverable:** `docs/state-of-the-art/dns-standards.md`
 
@@ -36,9 +38,9 @@
 **Goal.** See how existing servers handle replication and recovery.
 
 **Tasks**
-- [ ] One survey entry per system using the template (BIND in more detail: SOA, NOTIFY, IXFR, expire).
-- [ ] One reproducible experiment with BIND (1 primary + 2 secondaries, inject a failure).
-- [ ] A "what this teaches us for P18" section in each entry.
+- [x] One survey entry per system using the template (BIND in more detail: SOA, NOTIFY, IXFR, expire).
+- [x] One reproducible experiment with BIND (1 primary + 2 secondaries, inject a failure).
+- [x] A "what this teaches us for P18" section in each entry.
 
 **Deliverable:** `docs/state-of-the-art/servers.md`
 
@@ -48,9 +50,9 @@
 **Goal.** See how it is done at scale and what guarantees replicated stores give.
 
 **Tasks**
-- [ ] Cloudflare and one more service (Route 53 or Google Cloud DNS), using public information only; separate "published" from "inferred".
-- [ ] etcd, Consul and ZooKeeper: consensus, local vs. linearizable reads, behavior without quorum.
-- [ ] Conclusion: what read guarantees an authoritative DNS needs.
+- [x] Cloudflare and one more service (Route 53 or Google Cloud DNS), using public information only; separate "published" from "inferred".
+- [x] etcd, Consul and ZooKeeper: consensus, local vs. linearizable reads, behavior without quorum.
+- [x] Conclusion: what read guarantees an authoritative DNS needs.
 
 **Deliverable:** `docs/state-of-the-art/managed-and-stores.md`
 
@@ -60,9 +62,9 @@
 **Goal.** Decide realistically how much to build by hand.
 
 **Tasks**
-- [ ] Paxos, Raft and VR: state to persist, election, log replication, snapshots, typical implementation bugs.
-- [ ] Alternatives: multi-master, LWW/CRDT, anti-entropy with Merkle trees, heartbeats and failure detectors.
-- [ ] Estimate the effort of a minimal Raft versus a primary with simple leader election.
+- [x] Paxos, Raft and VR: state to persist, election, log replication, snapshots, typical implementation bugs.
+- [x] Alternatives: multi-master, LWW/CRDT, anti-entropy with Merkle trees, heartbeats and failure detectors.
+- [x] Estimate the effort of a minimal Raft versus a primary with simple leader election.
 
 **Deliverable:** `docs/state-of-the-art/replication-and-failures.md`
 
@@ -72,9 +74,9 @@
 **Goal.** Turn the research into inputs for the design.
 
 **Tasks**
-- [ ] Systems × criteria matrix.
-- [ ] Lists: "adopt", "discard" and "open questions".
-- [ ] Cross-review between team members.
+- [x] Systems × criteria matrix.
+- [x] Lists: "adopt", "discard" and "open questions".
+- [x] Cross-review between team members.
 
 **Deliverable:** `docs/state-of-the-art/README.md`
 
@@ -88,8 +90,8 @@
 **Goal.** Turn the project catalog into verifiable requirements and bound the DNS subset to implement.
 
 **Tasks**
-- [ ] Table R1…Rn: one row per bullet of P18, with priority, owning module and associated test.
-- [ ] Decide the DNS subset: record types, UDP/TCP, truncation, wildcards, delegation, EDNS0, and what is out of scope.
+- [x] Table R1…Rn: one row per bullet of P18, with priority, owning module and associated test.
+- [x] Decide the DNS subset: record types, UDP/TCP, truncation, wildcards, delegation, EDNS0, and what is out of scope.
 
 **Deliverable:** `docs/requirements/requirements-and-scope.md`
 
@@ -99,8 +101,8 @@
 **Goal.** The central architectural decision, justified.
 
 **Tasks**
-- [ ] ADR with options, chosen decision, discarded alternatives and a plan B.
-- [ ] State the assumed failures (crashes, partitions, lost or duplicated messages) and the non-assumed ones (Byzantine).
+- [x] ADR with options, chosen decision, discarded alternatives and a plan B.
+- [x] State the assumed failures (crashes, partitions, lost or duplicated messages) and the non-assumed ones (Byzantine).
 
 **Deliverable:** `docs/adr/0001-replication-and-failure-model.md`
 
@@ -110,10 +112,10 @@
 **Goal.** The core deliverable: definitions precise enough to become tests.
 
 **Tasks**
-- [ ] Define accepted change, visible change and node ready to answer authoritatively.
-- [ ] Define stale, divergent and unreachable zone, and duplicate operation.
-- [ ] Node state machine and a state × query → response table (AA, RCODE), including the stale-data policy.
-- [ ] One event-trace example for each definition.
+- [x] Define accepted change, visible change and node ready to answer authoritatively.
+- [x] Define stale, divergent and unreachable zone, and duplicate operation.
+- [x] Node state machine and a state × query → response table (AA, RCODE), including the stale-data policy.
+- [x] One event-trace example for each definition.
 
 **Deliverable:** `docs/design/semantics.md`
 
@@ -123,9 +125,9 @@
 **Goal.** Close the remaining technical details before architecture.
 
 **Tasks**
-- [ ] Zone structure, version and its relation to the SOA serial, operation format and log entry format.
-- [ ] What is stored on disk, checksums, snapshots and the recovery procedure.
-- [ ] Authentication and authorization of the admin API, auditing and replay protection.
+- [x] Zone structure, version and its relation to the SOA serial, operation format and log entry format.
+- [x] What is stored on disk, checksums, snapshots and the recovery procedure.
+- [x] Authentication and authorization of the admin API, auditing and replay protection.
 
 **Deliverable:** `docs/design/data-persistence-security.md`
 
@@ -139,11 +141,11 @@
 **Goal.** Modules that can be built and tested independently.
 
 **Tasks**
-- [ ] Component diagram and the owner of each piece of state.
-- [ ] Interfaces between modules, with an abstract transport that can be replaced by a network simulator.
-- [ ] Inter-node messages, framing, timeouts and retries.
-- [ ] Sequences: successful change, node join or recovery, duplicate change, leader crash.
-- [ ] Test topology (3-5 nodes).
+- [x] Component diagram and the owner of each piece of state.
+- [x] Interfaces between modules, with an abstract transport that can be replaced by a network simulator.
+- [x] Inter-node messages, framing, timeouts and retries.
+- [x] Sequences: successful change, node join or recovery, duplicate change, leader crash.
+- [x] Test topology (3-5 nodes).
 
 **Deliverable:** `docs/architecture/architecture.md`
 
@@ -153,10 +155,10 @@
 **Goal.** Decide how the system will be shown to meet what it claims.
 
 **Tasks**
-- [ ] Failure scenarios with expected outcome: crash during a change, partition, leader crash, node returning after a long time, admin retry, two admins at once.
-- [ ] Reproducible fault injector design (loss, delay, partitions, crashes).
-- [ ] Metrics and experiments: propagation, availability under failure, recovery time.
-- [ ] DNS conformance cases using `dig` as the oracle.
+- [x] Failure scenarios with expected outcome: crash during a change, partition, leader crash, node returning after a long time, admin retry, two admins at once.
+- [x] Reproducible fault injector design (loss, delay, partitions, crashes).
+- [x] Metrics and experiments: propagation, availability under failure, recovery time.
+- [x] DNS conformance cases using `dig` as the oracle.
 
 **Deliverable:** `docs/testing/test-plan.md`
 

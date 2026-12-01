@@ -39,6 +39,7 @@ from .audit_log import AuditLog
 from .dns_frontend import DnsFrontend
 from .errorhook import SinkReporter, report
 from .faults import corrupt_record
+from .noanswer import NoAnswer
 
 FRAME_APPEND_ENTRIES = 5
 _ADMIN_QUEUE = 256
@@ -313,24 +314,34 @@ class NodeRuntime:
         return outcome if outcome is not None else nodemod.AdminOutcome("unknown", "unknown", detail="the node stopped: %s" % self.stopped_reason)
 
     def read(self, what: str = "status", zone: Name | None = None, timeout: float = 5.0, op_id: str | None = None):
+        """Ask the loop for a view of the node: ``"status"``, ``"zones"``, ``"zone"`` or ``"op"``. ``None`` means one thing: the loop answered and
+        there is no such zone or operation. A node that cannot answer (the queue is full, the time is up, the node stopped) raises ``NoAnswer``,
+        because a missing operation is evidence that it was never accepted and a busy node has no such evidence to give (DS-03 6.5)."""
         if self.stopped_reason is not None:  # the loop has ended: the status view still says why (DS-03 6.5, R7)
-            view = self._view
-            if what != "status":
-                return None
-            return {"node": self.config.node_id, "role": None, "regime": regime(view, self._clock()).value if view is not None else "down", "stopped": self.stopped_reason}
+            return self._stopped_read(what)
         future, req_id = self._new_future()
         try:
             self._admin_inbox.put_nowait(nodemod.AdminRead(0.0, req_id, "admin", what, zone, op_id))
         except queue.Full:
             self._drop_future(req_id)
-            return None
+            raise NoAnswer("the queue of the node is full") from None
         self._wake()
         self._release_if_stopped()
         try:
-            return future.result(timeout=timeout)
+            result = future.result(timeout=timeout)
         except Exception:
             self._drop_future(req_id)
-            return None
+            raise NoAnswer("no answer in time") from None
+        if result is None and self.stopped_reason is not None:  # a future that the stop completed looks like "not found": it is not known
+            return self._stopped_read(what)
+        return result
+
+    def _stopped_read(self, what: str):
+        """What a read gets from a node whose loop has ended: the status still says why, and the rest is not known."""
+        if what != "status":
+            raise NoAnswer("the node has stopped: %s" % self.stopped_reason)
+        view = self._view
+        return {"node": self.config.node_id, "role": None, "regime": regime(view, self._clock()).value if view is not None else "down", "stopped": self.stopped_reason}
 
     def observe(self, query: bytes):
         """Answer a DNS query as the front end would and say in which regime the node was when it did: what a test needs to judge
