@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 
 from p18.ports.sink import NullSink
 
-from . import msg, ops, raft, zonestate
+from . import auth, msg, ops, raft, zonestate
 from .names import Name
 from .state import NOOP_COMMAND, OP, ReplicatedState, command_from_bytes, command_to_bytes, encode_entry, make_operation_command
 from .store import Hint, Snapshot, decode_snapshot
@@ -72,6 +72,15 @@ class NodeConfig:
     log_keep: int = 1000  # entries before the newest snapshot that stay in the log, so that a node a little behind needs no snapshot
     hint_every_ms: int = 1000  # tau: the longest between two writes of the hint while the node is fresh (DS-03 6.3)
     bootstrap: bool = False  # this node is one of the founders of the group, created with it. Any other node that starts with empty files is joining (DS-03 6.5)
+    max_write_rate: int | None = 100  # operations a second that the leader appends, sustained; the rest are Refused (rate_limited). None: no limit, and no promise about retries
+    write_burst: int = 1000  # operations the leader appends at once after a quiet time (the size of the bucket of the limit above)
+
+
+def write_window_operations(rate: int, burst: int) -> int:
+    """The most operations the leader appends while a signed request can still be repeated: a request is accepted when its time is within ``TIME_WINDOW_S``
+    of the clock of the node on either side, so a copy of it can be sent up to twice that after the operation was appended. The operations are the burst and
+    the rate over that time. The table of IDs must keep more than this, or a repeated request meets an ID that was forgotten and is applied again."""
+    return burst + rate * 2 * auth.TIME_WINDOW_S
 
 
 # --- events --------------------------------------------------------------------------------------
@@ -209,12 +218,23 @@ class NodeCore:
         problems = config.raft.problems()
         if config.raft.max_batch > msg.MAX_ENTRIES:  # the encoder refuses a frame with more, and the leader would never get past it to the follower
             problems.append("max_batch (%d) is above the %d entries a frame can carry" % (config.raft.max_batch, msg.MAX_ENTRIES))
+        if config.max_write_rate is not None and (not isinstance(config.max_write_rate, int) or config.max_write_rate < 1):
+            problems.append("max_write_rate must be a whole number above zero, or None")
+        if not isinstance(config.write_burst, int) or config.write_burst < 1:
+            problems.append("write_burst must be a whole number above zero")
         if problems:
             raise ValueError("invalid configuration: " + "; ".join(problems))
         for text in config.raft.advice():
             self.sink.log({"event": "config_advice", "node": config.node_id, "advice": text})
         restored = restored if restored is not None else raft.Restored()
         self.state = state if state is not None else ReplicatedState()
+        if config.max_write_rate is not None:
+            # The limit is what keeps the table of operation IDs from forgetting an ID while a signed request that carries it can still be repeated (DS-03 8.4).
+            kept = self.state.dedup_cap
+            needed = write_window_operations(config.max_write_rate, config.write_burst)
+            if needed >= kept:
+                raise ValueError("invalid configuration: at %d writes a second and a burst of %d the group can append %d operations while a signed request is valid, "
+                                 "and the table of operation IDs keeps %d" % (config.max_write_rate, config.write_burst, needed, kept))
         if self.state.last_applied != restored.applied:
             raise ValueError("the restored log says %d entries are applied, but the state holds %d" % (restored.applied, self.state.last_applied))
         meta = getattr(storage, "meta", None)
@@ -233,6 +253,8 @@ class NodeCore:
                 storage.update_meta(boot_ms=self.boot_ms)
         self.sender = msg.Sender(config.cluster, config.node_id, self.boot_ms, config.key)
         self.tracker = msg.PeerTracker()
+        self._tokens = float(config.write_burst)  # the bucket of ``max_write_rate``: it starts full, and fills at that rate up to ``write_burst``
+        self._tokens_at: float | None = None
         self.storage = storage
         self.on_state_replaced = None  # called with the new state after a snapshot from the leader replaced it (the simulator watches the state)
         self._restored_last_current_ms = last_current_ms
@@ -395,6 +417,11 @@ class NodeCore:
                 else:
                     self._reply(request.req_id, AdminOutcome("refused", "id_reused"), request.op_id)
                 continue
+            if not self._take_write_token(now):
+                # Not appended, so nothing was decided about it and the client may send it again. The duplicates above cost nothing: they add no entry.
+                self._count("admin_write_limited")
+                self._reply(request.req_id, AdminOutcome("refused", "rate_limited", detail="the group accepts at most %d writes a second" % self.cfg.max_write_rate), request.op_id)
+                continue
             pending[request.op_id] = (request.principal, digest)
             taken.append((request, command))
         if not taken:
@@ -414,6 +441,20 @@ class NodeCore:
             self._count("admin_appended")
             self._log_op("appended", request.op_id, principal=request.principal, index=first + k, term=r.term)
         self._send_all(sends, now)
+
+    def _take_write_token(self, now: float) -> bool:
+        """One operation more for the leader to append, or False if it has used up the rate. A bucket: ``write_burst`` operations at once, and ``max_write_rate``
+        more every second. It is the clock of this node only, and nothing of it is replicated."""
+        rate = self.cfg.max_write_rate
+        if rate is None:
+            return True
+        if self._tokens_at is not None and now > self._tokens_at:
+            self._tokens = min(float(self.cfg.write_burst), self._tokens + (now - self._tokens_at) * rate / 1000.0)
+        self._tokens_at = now if self._tokens_at is None else max(self._tokens_at, now)
+        if self._tokens < 1.0:
+            return False
+        self._tokens -= 1.0
+        return True
 
     def _on_read(self, request: AdminRead) -> None:
         now = request.now_ms

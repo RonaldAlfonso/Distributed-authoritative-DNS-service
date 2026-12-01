@@ -18,6 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from p18.core import ops
+from p18.core.node import NodeConfig
 from p18.core.codec import A, SOA, TYPE_A
 from p18.core.names import parse_name
 from p18.core.scenario_metrics import percentiles
@@ -37,24 +38,32 @@ def _name(text):
 
 
 def _write_over_http(port: int, op_id: str, k: int) -> tuple:
-    """One administrative write. Returns ``(seconds, accepted)``."""
+    """One administrative write. Returns ``(seconds, accepted, limited)``: ``limited`` is a write that the leader refused for its rate (429 ``rate_limited``)."""
     body = json.dumps({"id": op_id, "op": {"kind": "put_rrset", "zone": ZONE, "name": "w%d" % k, "type": "A", "ttl": 60, "rdata": ["10.%d.%d.%d" % (k >> 16 & 255, k >> 8 & 255, k & 255)]}})
     started = time.monotonic()
     reply, _ = httpclient.call("127.0.0.1", port, "POST", "/v1/ops", [("Content-Type", "application/json")], body.encode("utf-8"), timeout=15)
-    accepted = False
+    accepted = limited = False
     if reply is not None:
         try:
-            accepted = reply.status == 200 and json.loads(reply.body or b"{}").get("status") == "accepted"
+            decoded = json.loads(reply.body or b"{}")
+            accepted = reply.status == 200 and decoded.get("status") == "accepted"
+            limited = reply.status == 429 and decoded.get("code") == "rate_limited"
         except ValueError:
-            accepted = False
-    return time.monotonic() - started, accepted
+            accepted = limited = False
+    return time.monotonic() - started, accepted, limited
 
 
-def exp6_once(writes: int, inflight: tuple, nodes: int = 3) -> list:
-    """One run: a fresh group, and ``writes`` writes at each number of requests in flight. Returns a row per number in flight."""
+DEFAULT_RATE = "default"  # the limit that the node has when nobody sets it (``NodeConfig.max_write_rate``)
+
+
+def exp6_once(writes: int, inflight: tuple, nodes: int = 3, write_rate=DEFAULT_RATE) -> list:
+    """One run: a fresh group, and ``writes`` writes at each number of requests in flight. Returns a row per number in flight. ``write_rate`` is the limit
+    of the leader in operations a second, ``None`` for no limit, or ``DEFAULT_RATE``. All the numbers in flight go to the same group one after the other,
+    so the bucket of the limit is not full at the second one."""
     from .cluster import RayCluster
 
-    cluster = RayCluster(nodes, admin=True, raft_config=None).start()
+    options = {} if write_rate == DEFAULT_RATE else {"max_write_rate": write_rate}
+    cluster = RayCluster(nodes, admin=True, raft_config=None, node_options=options).start()
     try:
         leader = cluster.wait_for_leader(40)
         assert leader is not None and cluster.wait_until(cluster.all_fresh, 30), "no stable group"
@@ -72,27 +81,29 @@ def exp6_once(writes: int, inflight: tuple, nodes: int = 3) -> list:
             with ThreadPoolExecutor(max_workers=n) as pool:
                 done = list(pool.map(task, range(writes)))
             elapsed = time.monotonic() - began
-            ok = [seconds for seconds, accepted in done if accepted]
-            rows.append({"inflight": n, "writes": writes, "accepted": len(ok), "per_second": len(ok) / elapsed, "latency_ms": percentiles([s * 1000 for s in ok])})
+            ok = [seconds for seconds, accepted, _ in done if accepted]
+            rows.append({"inflight": n, "writes": writes, "accepted": len(ok), "limited": sum(1 for _, _, limited in done if limited), "per_second": len(ok) / elapsed,
+                         "latency_ms": percentiles([s * 1000 for s in ok])})
         return rows
     finally:
         cluster.shutdown()
 
 
-def exp6(runs: int = 3, writes: int = 1000, inflight=(1, 4, 16), progress=print) -> dict:
-    by = {n: {"accepted": [], "per_second": [], "latency": []} for n in inflight}
+def exp6(runs: int = 3, writes: int = 1000, inflight=(1, 4, 16), progress=print, write_rate=DEFAULT_RATE) -> dict:
+    by = {n: {"accepted": [], "limited": [], "per_second": [], "latency": []} for n in inflight}
     for k in range(runs):
-        for row in exp6_once(writes, tuple(inflight)):
+        for row in exp6_once(writes, tuple(inflight), write_rate=write_rate):
             by[row["inflight"]]["accepted"].append(row["accepted"])
+            by[row["inflight"]]["limited"].append(row["limited"])
             by[row["inflight"]]["per_second"].append(row["per_second"])
             by[row["inflight"]]["latency"] += [row["latency_ms"]]
         progress("exp6 run %d/%d" % (k + 1, runs))
     rows = []
     for n, got in by.items():
-        rows.append({"inflight": n, "writes": writes, "runs": runs, "accepted": got["accepted"], "per_second": percentiles(got["per_second"], (50, 100)),
+        rows.append({"inflight": n, "writes": writes, "runs": runs, "accepted": got["accepted"], "limited": got["limited"], "per_second": percentiles(got["per_second"], (50, 100)),
                      "latency_ms_p50_of_runs": percentiles([l[50] for l in got["latency"] if l], (50, 100)), "latency_ms_p99_of_runs": percentiles([l[99] for l in got["latency"] if l], (50, 100)),
-                     "pass": all(a == writes for a in got["accepted"])})
-    return {"experiment": "EXP-6", "question": "What does administration cost?", "level": 3, "rows": rows}
+                     "pass": all(a + l == writes for a, l in zip(got["accepted"], got["limited"]))})
+    return {"experiment": "EXP-6", "question": "What does administration cost?", "level": 3, "write_rate": NodeConfig.max_write_rate if write_rate == DEFAULT_RATE else write_rate, "rows": rows}
 
 
 # --- EXP-7 -------------------------------------------------------------------------------------------------------------
@@ -186,9 +197,9 @@ def exp7(rates=(500, 1000, 2000, 4000, 8000, 16000), seconds: int = 10, runs: in
 def markdown_rows(result: dict) -> list:
     """The lines of the table of EXP-6 or EXP-7 for the results file."""
     if result["experiment"] == "EXP-6":
-        lines = ["| In flight | Writes | Runs | Accepted in each run | Writes per second (median / best of the runs) | Latency of a write, p50 of the runs (median / max, ms) | Latency p99 of the runs (median / max, ms) |", "|---|---|---|---|---|---|---|"]
+        lines = ["| In flight | Writes | Runs | Accepted in each run | Refused by the limit of the leader | Writes per second (median / best of the runs) | Latency of a write, p50 of the runs (median / max, ms) | Latency p99 of the runs (median / max, ms) |", "|---|---|---|---|---|---|---|---|"]
         for r in result["rows"]:
-            lines.append("| %d | %d | %d | %s | %.0f / %.0f | %.1f / %.1f | %.1f / %.1f |" % (r["inflight"], r["writes"], r["runs"], ", ".join(str(a) for a in r["accepted"]), r["per_second"][50], r["per_second"][100],
+            lines.append("| %d | %d | %d | %s | %s | %.0f / %.0f | %.1f / %.1f | %.1f / %.1f |" % (r["inflight"], r["writes"], r["runs"], ", ".join(str(a) for a in r["accepted"]), ", ".join(str(l) for l in r.get("limited", [0] * len(r["accepted"]))), r["per_second"][50], r["per_second"][100],
                                                                                          r["latency_ms_p50_of_runs"][50], r["latency_ms_p50_of_runs"][100], r["latency_ms_p99_of_runs"][50], r["latency_ms_p99_of_runs"][100]))
         return lines
     lines = ["| Rate asked | Achieved | Answered | REFUSED | SERVFAIL | Malformed | p50 (ms) | p99 (ms) | Max (ms) |", "|---|---|---|---|---|---|---|---|---|"]
