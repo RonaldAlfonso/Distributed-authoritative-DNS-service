@@ -27,6 +27,7 @@ import dataclasses
 import os
 import random
 import time
+import warnings
 
 from p18.core import node as nodemod, ops, raft
 from p18.core.names import Name, parse_name
@@ -36,6 +37,7 @@ from .errorhook import report
 from .faults import Faults
 from .filefaults import FaultyFileStore, MeteredFileStore
 from .jsonl_sink import JsonlSink
+from .noanswer import NoAnswer
 from .runtime import NodeRuntime, RecoveryError
 from .storage_fs import FsFileStore
 from .storage_mem import MemFileStore
@@ -118,6 +120,15 @@ class RayTransport:
                 report(self.on_error, "ray.send", failure)
 
 
+def _was_reconstructed(ray) -> bool:
+    """Whether Ray started this actor again after its process died. Ray 2.60 answers it with a method that reads a property of its own that it marks
+    deprecated, and it warns every time: the warning is about Ray's code and not ours, and it would sit in the output of the demonstration as if the node
+    had done something wrong. The version of Ray is fixed (``pyproject.toml``); a newer one must be checked for this call (dependency map, section 2)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return bool(ray.get_runtime_context().was_current_actor_reconstructed)
+
+
 def make_actor_class(ray):
     """The actor class, made once Ray is known (so this module can be imported without it)."""
 
@@ -127,7 +138,7 @@ def make_actor_class(ray):
             peers = tuple(spec["peers"])
             # Ray starts an actor again after its process died, with the arguments of the first start, so ``bootstrap`` of the spec is true again. The
             # node is not a founder any more: if its files are gone (no ``data_dir``: the disk is memory) it is a node that joins a group that lives.
-            founder = bool(spec.get("bootstrap")) and not ray.get_runtime_context().was_current_actor_reconstructed
+            founder = bool(spec.get("bootstrap")) and not _was_reconstructed(ray)
             config = nodemod.NodeConfig(
                 spec["cluster"], spec["node_id"], peers, boot_ms=int(time.time() * 1000), key=bytes.fromhex(spec["key"]) if spec["key"] else None,
                 raft=raft.Config(**spec["raft"]), bootstrap=founder, **{k: v for k, v in spec.get("node", {}).items() if k != "segment_size"},
@@ -192,7 +203,11 @@ def make_actor_class(ray):
             name, error = zone_argument(zone)
             if error is not None:
                 return {"error": error}
-            data = self._runtime.read(what, name, timeout=timeout, op_id=op_id)
+            try:
+                data = self._runtime.read(what, name, timeout=timeout, op_id=op_id)
+            except NoAnswer as error:
+                # ``None`` stays "there is no such thing". The status has always answered None when the node did not answer.
+                return None if what == "status" else {"error": "the node did not answer: %s" % error}
             if what == "zone" and data is not None:
                 return {"apex": data.apex.to_text(), "version": data.version, "records": data.record_count}
             return data

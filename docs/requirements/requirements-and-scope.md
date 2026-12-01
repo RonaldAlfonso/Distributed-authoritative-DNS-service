@@ -113,7 +113,7 @@ Each row is a testable piece of one requirement. The origin says where it comes 
 | R9.1 | Give every administrative operation an ID. A repeated ID is applied once and returns the same outcome | Must | R9 |
 | R9.2 | The same ID with different content is rejected | Must | R9 |
 | R9.3 | Two concurrent operations have a defined order and outcome | Must | Scenario "two administrators at once" of TS-01 |
-| R10.1 | Metrics: propagation delay from accepted to visible per node, replication lag, zone version per node, node role, share of queries answered authoritatively, recovery time, and query counts by RCODE | Must | R10 |
+| R10.1 | Metrics: propagation delay from accepted to visible per node, replication lag, zone version per node, node role, share of queries answered authoritatively, recovery time, and query counts by RCODE. A node sees only itself, so the propagation delay is computed from the event files of the nodes (`python -m p18.adapters.observability`) and not served by `GET /v1/metrics` (behavioral contract 5) | Must | R10 |
 | R10.2 | Structured logs that carry the operation ID, so one change can be followed across nodes | Must | R10; Conference 2 asks for correlation identifiers and observability from the start |
 | R10.3 | A status view per node with role, health, zone versions and the states of R7.1 | Should | R7, R10 |
 

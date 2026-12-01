@@ -42,7 +42,7 @@ All durations are measured on the node's own **monotonic clock** while the proce
 | S | Time without majority acknowledgement after which a leader stops counting as current and stops granting leases | 300 ms |
 | Q | Time without majority acknowledgement after which a leader gives up the role | 800 ms (four fifths of E_min when not set) |
 | μ | Margin for message delay and clock drift | 200 ms |
-| W | Stale window: how long after it last proved current a node keeps answering from its data | 30 s in tests; larger in a deployment |
+| W | Stale window: how long after it last proved current a node keeps answering from its data | 30 s by default (`raft.Config.stale_window_ms`); the tests and the experiments set it lower, and no launcher sets a larger one: a deployment sets it in the Raft configuration of its nodes |
 | τ | Longest interval between persisting the time a node was last current | 1 s |
 
 Constraints:

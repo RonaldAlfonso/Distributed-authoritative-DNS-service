@@ -117,6 +117,20 @@ class AdminRulesTest(unittest.TestCase):
         outcome = submit(sim, follower, create(), "z")
         self.assertEqual((outcome.status, outcome.code, outcome.leader), ("refused", "not_leader", leader))
 
+    def test_a_leader_that_loses_the_role_while_it_takes_a_request_names_the_one_it_knows(self):
+        """The refusal after the append fails is the same as at the top: who to ask if it knows, and no_leader if it does not, never a bare 421."""
+        for known, expected in ((True, ("refused", "not_leader")), (False, ("refused", "no_leader"))):
+            sim = NodeSim(3, seed=3)
+            settle(sim)
+            leader = sim.leader()
+            other = next(i for i in sim.ids if i != leader)
+            node = sim.nodes[leader]
+            node.raft.propose_many = lambda now, commands: (None, [])  # the role was lost between the check and the append
+            node.raft.leader_id = other if known else None
+            outcome = submit(sim, leader, create(), "z")
+            self.assertEqual((outcome.status, outcome.code), expected)
+            self.assertEqual(outcome.leader, other if known else None)
+
     def test_before_there_is_a_leader_the_answer_is_no_leader(self):
         sim = NodeSim(3, seed=3)
         outcome = submit(sim, "n0", create(), "z")
