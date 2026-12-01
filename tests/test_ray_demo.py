@@ -210,6 +210,7 @@ class DemoStepsTest(unittest.TestCase):
         self.assertNotEqual(victim, "n1", "the leader is not the node that is killed")
         self.assertTrue(all(e[2] == 6001 for e in cluster.events if e[0] == "write"), "every write goes to the administrative endpoint of the leader")
         self.assertIn("starting %s again on its own files" % victim, text)
+        self.assertIn("on purpose", text, "the message of Ray about a dead worker is explained before it appears")
         self.assertEqual(text.count("NOERROR 192.0.2.10 aa"), 4, "three nodes asked, and the restarted one for the record written while it was down")
 
     def test_no_failure_skips_the_kill(self):

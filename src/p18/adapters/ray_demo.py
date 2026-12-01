@@ -173,6 +173,7 @@ def run_demo(cluster, credentials, out, failure: bool = True, wait: float = 40.0
     if failure:
         follower = next(i for i in cluster.ids if i != leader)
         print("\n4. killing the Ray actor of %s (its memory is lost; Ray does not bring it back) ..." % follower, file=out, flush=True)
+        print("   (Ray will report that a worker died, and its message mentions the OOM killer: it is the process that is being killed here, with SIGKILL, on purpose)", file=out, flush=True)
         cluster.stop_node(follower)
         print("   state now:\n%s" % "\n".join("   " + line for line in format_status(cluster.statuses()).splitlines()), file=out)
         print("   writing while it is down (a majority is enough):", file=out)

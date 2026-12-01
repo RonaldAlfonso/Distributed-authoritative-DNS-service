@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 import urllib.request
 
+from p18.adapters.noanswer import NoAnswer
 from p18.adapters.runtime import NodeRuntime
 from p18.adapters.storage_mem import MemFileStore
 from p18.core import node as nodemod, raft
@@ -173,9 +174,33 @@ class CleanStopTest(unittest.TestCase):
         started = time.monotonic()
         status = runtime.read("status", timeout=10.0)
         self.assertEqual((status["node"], status["role"], status["stopped"]), ("n0", None, "stopped"))
-        self.assertIsNone(runtime.read("zone", parse_name("example.com.")[0], timeout=10.0))
-        self.assertIsNone(runtime.read("op", op_id="x", timeout=10.0))
+        with self.assertRaises(NoAnswer):  # a stopped node knows nothing about a zone or an operation, and says so: it does not say "not found"
+            runtime.read("zone", parse_name("example.com.")[0], timeout=10.0)
+        with self.assertRaises(NoAnswer):
+            runtime.read("op", op_id="x", timeout=10.0)
         self.assertLess(time.monotonic() - started, 1.0, "a read waited for its timeout")
+
+    def test_a_read_waiting_when_the_node_stops_is_not_a_missing_operation(self):
+        """The stop completes the waiting futures with None, which is also how the loop says "there is no such operation"."""
+        runtime = self.build()  # created and not started: nobody answers the read
+        outcome = []
+
+        def ask():
+            try:
+                outcome.append(runtime.read("op", op_id="x", timeout=10.0))
+            except NoAnswer as error:
+                outcome.append(error)
+
+        thread = threading.Thread(target=ask)
+        started = time.monotonic()
+        thread.start()
+        while not runtime._futures and time.monotonic() - started < 5:
+            time.sleep(0.01)
+        runtime.stop()
+        thread.join(5)
+        self.assertLess(time.monotonic() - started, 5.0, "the read waited for its timeout")
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], NoAnswer)
 
     def test_a_fault_after_a_clean_stop_answers_at_once_and_does_not_claim_success(self):
         from p18.adapters.faults import Faults

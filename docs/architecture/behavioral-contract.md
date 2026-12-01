@@ -88,7 +88,7 @@ Each request gets exactly one of these.
 
 ### 4.4 Reads
 
-`GET /v1/ops/{id}` returns accepted, rejected or not found for an ID, with version and index. `GET /v1/zones` and `GET /v1/zones/{zone}` return the zones, and the content and version of one. Any node answers, from its own state, so an answer may be behind the leader's. The leader's answer is the reference. A node that has stopped (section 7.1) answers these reads with 503 `not_ready` and the reason, because it no longer holds the zones or the table of operations, and a 404 would say that an operation was never accepted.
+`GET /v1/ops/{id}` returns accepted, rejected or not found for an ID, with version and index. `GET /v1/zones` and `GET /v1/zones/{zone}` return the zones, and the content and version of one. Any node answers, from its own state, so an answer may be behind the leader's. The leader's answer is the reference. A node that has stopped (section 7.1) answers these reads with 503 `not_ready` and the reason, because it no longer holds the zones or the table of operations, and a 404 would say that an operation was never accepted. A node that is busy answers the same way: when it cannot answer a read in time (the queue is full or the time is up) it says 503 `the node did not answer` with `Retry-After`, never 404. A 404 on `GET /v1/ops/{id}` means that the node looked and the ID is not in its table.
 
 ### 4.5 Who may do what
 
@@ -195,4 +195,5 @@ This document is **frozen** when the Phase 1 exit gate is answered. After that, 
 | 2026-11-27 | First version, gathered from RQ-01, DS-02, DS-03 and ADR 0001 | Phase 1 artifact 3 |
 | 2026-11-27 | Retention of operation IDs by log order and no clock (4.3); 16 384 octets of rdata per set (4.1); C11 stops on lost acknowledged entries; section 7.1 | Audit of 2026-11-27: the findings that changed what is promised |
 | 2026-11-29 | C8 is conditional on the delay of heartbeats; S and Q (6.1); a node that lost its disk joins and does not vote (section 7); `no_leader` with `Retry-After` while no leader is known; read records of the audit file are flushed within a second; TCP DNS limited to 16 connections and 4 for one address; more known limits in 7.1 | Second audit of 2026-11-29: the findings that changed what is promised |
+| 2026-11-30 | `GET /v1/ops/{id}`, `GET /v1/zones/{zone}`: a node that cannot answer in time says 503 with `Retry-After`, not 404 (4.4) | Review of 2026-11-30: a client with an Unknown result could read a 404 as "never accepted" and send the change again under another ID |
 | 2026-11-30 | The leader appends at most 100 operations a second (429 `rate_limited` beyond it), and 4.3 says why an ID is not forgotten while a copy of its request is valid; 7.1 lists the limit | Review of 2026-11-30: with 587 writes a second the table covered 170 s, less than the signature window, and the contract said 770 s |

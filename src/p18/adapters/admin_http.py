@@ -60,6 +60,7 @@ from p18.core.zonehash import zone_hash_hex
 
 from . import httpserve, observability
 from .errorhook import report
+from .noanswer import NoAnswer
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 SOCKET_TIMEOUT_S = 10.0
@@ -334,6 +335,14 @@ class AdminHttp:
         return [urllib.parse.unquote(part) for part in request.path.split("?", 1)[0].strip("/").split("/")]
 
     def _get(self, request, body, caller):
+        try:
+            return self._get_routes(request, caller)
+        except NoAnswer:
+            # A node that cannot answer is not a node that has no such zone or operation: a 404 on an operation says "never accepted", and the
+            # client that gets it may send the change again under another ID. 503 says "not known now" (and carries Retry-After).
+            return 503, {"error": "the node did not answer"}
+
+    def _get_routes(self, request, caller):
         parts = self._path(request)
         if parts[:1] != ["v1"]:
             return 404, {"error": "not found"}

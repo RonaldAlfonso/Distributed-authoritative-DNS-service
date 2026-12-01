@@ -11,6 +11,7 @@ import urllib.request
 from p18.adapters import admin_http
 from p18.adapters.admin_http import AdminHttp
 from p18.adapters.localnet import LocalNet
+from p18.adapters.noanswer import NoAnswer
 from p18.adapters.runtime import NodeRuntime
 from p18.adapters.storage_mem import MemFileStore
 from p18.core import node as nodemod, raft
@@ -111,6 +112,23 @@ class ReadsTest(HttpCase):
             self.assertEqual((status, body["status"], body["code"]), (200, "accepted", "applied"))
         status, body = call(self.leader, "GET", "/v1/ops/nobody")
         self.assertEqual((status, body["status"]), (404, "not_found"))
+
+    def test_a_node_that_cannot_answer_is_not_a_node_without_the_operation(self):
+        """A 404 on ``/v1/ops/{id}`` says the operation was never accepted, and a client that reads it may send the change again under another
+        ID. A node that is busy or slow must say "not known now": 503 with Retry-After, on every read that can say "not found"."""
+        def no_answer(*args, **kwargs):
+            raise NoAnswer("the queue of the node is full")
+
+        self.leader.read = no_answer  # the instance, not the class: the other nodes still answer
+        for path in ("/v1/ops/www-1", "/v1/ops/nobody", "/v1/zones/example.com.", "/v1/zones/other.test.", "/v1/zones", "/v1/status"):
+            host, port = self.leader.admin_address
+            with self.assertRaises(urllib.error.HTTPError, msg=path) as caught:
+                urllib.request.urlopen("http://%s:%d%s" % (host, port, path), timeout=10)
+            error = caught.exception
+            self.assertEqual(error.code, 503, path)
+            self.assertEqual(error.headers["Retry-After"], "1", path)
+            self.assertEqual(json.loads(error.read()), {"error": "the node did not answer"}, path)
+        self.assertEqual(call(self.followers[0], "GET", "/v1/ops/nobody")[0], 404)  # a node that answers still says so
 
     def test_the_list_of_zones_and_the_content_of_one(self):
         status, body = call(self.followers[0], "GET", "/v1/zones")
