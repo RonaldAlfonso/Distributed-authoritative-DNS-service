@@ -120,6 +120,23 @@ class RotationTest(unittest.TestCase):
         self.assertEqual(len(lines(self.path)), 20)
 
 
+class PipeTest(unittest.TestCase):
+    """The standard output of a container is a pipe (``docker logs`` reads it), and a pipe has no position: ``tell`` raises on it. A node writes its
+    events there as well as to its file, so a sink on a pipe must start, write, and never try to rotate."""
+
+    def test_a_sink_on_a_pipe_writes_every_line_and_never_rotates(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        sink = JsonlSink("/dev/fd/%d" % write_end, clock=lambda: 1.0, max_bytes=64)
+        os.close(write_end)  # the sink opened its own descriptor of the pipe
+        for k in range(5):
+            sink.log({"event": "e", "k": k})  # each line is past the limit of 64 bytes
+        sink.close()
+        received = os.read(read_end, 65536).decode("utf-8").splitlines()
+        self.assertEqual([json.loads(line)["k"] for line in received], [0, 1, 2, 3, 4])
+        self.assertEqual(sink.stats(), {"written": 5, "write_errors": 0, "rotated": 0})
+
+
 class BoundedMemoryTest(unittest.TestCase):
     def test_the_events_kept_in_memory_are_the_newest_ones(self):
         sink = JsonlSink(None, clock=lambda: 1.0, max_records=100)

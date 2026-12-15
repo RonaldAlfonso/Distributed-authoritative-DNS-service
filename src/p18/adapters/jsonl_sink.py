@@ -9,7 +9,8 @@ What it really does, so that nobody counts on more:
 - **It writes synchronously.** ``log`` encodes the line, writes it and flushes it to the operating system on the thread that called it, under one
   lock, so a slow disk slows that thread. It does not ``fsync``: the events are for finding out what happened, and a power cut may lose the last ones.
 - **It is bounded.** A file that would pass ``max_bytes`` (64 MiB) is renamed to ``<path>.1``, replacing any older ``.1``, and a new file is started,
-  so the events of a node take at most about twice that on disk. Without a path, ``records`` is a ``deque`` that keeps the newest ``max_records``
+  so the events of a node take at most about twice that on disk. A stream that has no position (a pipe or a terminal, such as ``/dev/stdout`` of a
+  container that ``docker logs`` reads) cannot be measured or renamed: it is written and never rotated. Without a path, ``records`` is a ``deque`` that keeps the newest ``max_records``
   (100 000) events and drops the oldest.
 - **It never raises.** An event that cannot be written (a disk that failed, a sink that was closed, a value that cannot be encoded) is counted in
   ``write_errors`` and lost, so a disk that fails costs events and not the node. ``stats()`` says how many events were ``written``, how many were lost
@@ -31,13 +32,20 @@ def wall_ms() -> float:
     return time.time() * 1000.0
 
 
+def _size(handle) -> int:
+    """The bytes in an open file, or 0 for none or for a stream with no position (a pipe or a terminal), which is never rotated."""
+    if handle is None or not handle.seekable():
+        return 0
+    return handle.tell()
+
+
 class JsonlSink:
     def __init__(self, path: str | None = None, clock=wall_ms, max_bytes: int = MAX_BYTES, max_records: int = MAX_RECORDS) -> None:
         self._clock = clock
         self._lock = threading.Lock()
         self._path, self._max_bytes = path, max_bytes
         self._file = open(path, "a", encoding="utf-8") if path else None
-        self._size = self._file.tell() if self._file is not None else 0  # bytes in the file now: a file that is appended to starts with what it had
+        self._size = _size(self._file)  # bytes in the file now: a file that is appended to starts with what it had
         self._to_file = bool(path)
         self._closed = False
         self.records: collections.deque = collections.deque(maxlen=max_records)  # the events, when there is no file: the newest ``max_records``
@@ -65,8 +73,8 @@ class JsonlSink:
             raise OSError("the sink is closed")
         if self._file is None:  # an earlier rotation could not open the new file: try again
             self._file = open(self._path, "a", encoding="utf-8")
-            self._size = self._file.tell()
-        if self._size > 0 and self._size + len(text) > self._max_bytes:
+            self._size = _size(self._file)
+        if self._size > 0 and self._size + len(text) > self._max_bytes and self._file.seekable():
             self._rotate()
         self._file.write(text)
         self._file.flush()
