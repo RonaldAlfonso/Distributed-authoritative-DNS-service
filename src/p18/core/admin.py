@@ -166,6 +166,31 @@ def parse_operation(obj) -> tuple[ops.Operation | None, str | None]:
     return ops.make_batch(zone, items, if_version)
 
 
+def _item_to_text(item) -> dict:
+    name = masterfile._TYPE_NAMES[item.rtype]
+    if isinstance(item, ops.Put):
+        return {"kind": "put_rrset", "name": item.name.to_text(), "type": name, "ttl": item.ttl, "rdata": [masterfile.format_rdata(item.rtype, v) for v in item.rdata]}
+    return {"kind": "delete_rrset", "name": item.name.to_text(), "type": name}
+
+
+def operation_to_text(op: ops.Operation) -> dict:
+    """The operation as the text form of the administrative interface (``parse_operation`` reads it back): what a client sends over HTTP.
+    Names are absolute, so the same operation is meant whatever zone they are read against."""
+    out = {"kind": op.kind, "zone": op.zone.to_text()}
+    if op.if_version is not None:
+        out["if_version"] = op.if_version
+    if op.kind == "create_zone":
+        soa = op.soa
+        out.update({"soa": {"mname": soa.mname.to_text(), "rname": soa.rname.to_text(), "refresh": soa.refresh, "retry": soa.retry, "expire": soa.expire,
+                            "minimum": soa.minimum},
+                    "soa_ttl": op.soa_ttl, "ns": [n.to_text() for n in op.ns], "ns_ttl": op.ns_ttl})
+    elif op.kind in ("put_rrset", "delete_rrset"):
+        out.update({k: v for k, v in _item_to_text(op.items[0]).items() if k != "kind"})
+    elif op.kind == "batch":
+        out["items"] = [_item_to_text(item) for item in op.items]
+    return out
+
+
 def parse_request(body) -> tuple[Request | None, str | None]:
     """The request in a decoded JSON body, or the reason it is malformed."""
     if not isinstance(body, dict):

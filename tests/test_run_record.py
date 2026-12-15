@@ -177,6 +177,28 @@ class AssertionChecksTest(unittest.TestCase):
         self.assertFalse(self.check({**spec, "from": 400, "to": 500}, writes=writes).ok)  # nothing to look at: not a pass by silence
         self.assertTrue(self.check({**spec, "from": 400, "to": 500, "min": 0}, writes=writes).ok)
 
+    def test_two_requests_in_a_race_give_exactly_one_the_name_whichever_it_is(self):
+        won, lost = AdminOutcome("accepted", "applied", 2, 2), AdminOutcome("rejected", "cname_conflict")
+        spec = {"check": "exclusive", "ids": ["a", "b"], "winner": {"status": "accepted"}, "loser": {"status": "rejected", "code": "cname_conflict"}}
+        self.assertTrue(self.check(spec, writes={"a": [(10, "n0", won)], "b": [(11, "n0", lost)]}).ok)
+        self.assertTrue(self.check(spec, writes={"a": [(11, "n0", lost)], "b": [(10, "n0", won)]}).ok, "the other order is as good")
+        both = self.check(spec, writes={"a": [(10, "n0", won)], "b": [(11, "n0", AdminOutcome("accepted", "applied", 3, 3))]})
+        self.assertFalse(both.ok)
+        self.assertIn("2 requests got the winner outcome", both.detail)
+        none = self.check(spec, writes={"a": [(10, "n0", lost)], "b": [(11, "n0", lost)]})
+        self.assertFalse(none.ok)
+        self.assertIn("0 requests got the winner outcome", none.detail)
+        wrong = self.check(spec, writes={"a": [(10, "n0", won)], "b": [(11, "n0", AdminOutcome("rejected", "version_mismatch"))]})
+        self.assertFalse(wrong.ok)
+        self.assertIn("did not get the loser outcome", wrong.detail)
+        self.assertFalse(self.check(spec, writes={"a": [(10, "n0", won)], "b": []}).ok, "no reply to b")
+
+    def test_the_last_reply_of_each_request_decides_the_race(self):
+        spec = {"check": "exclusive", "ids": ["a", "b"], "winner": {"status": "accepted"}, "loser": {"status": "rejected"}}
+        writes = {"a": [(5, "n1", AdminOutcome("refused", "not_leader")), (9, "n0", AdminOutcome("accepted", "applied", 2, 2))],
+                  "b": [(6, "n1", AdminOutcome("unknown", "unknown")), (12, "n0", AdminOutcome("rejected", "cname_conflict"))]}
+        self.assertTrue(self.check(spec, writes=writes).ok)
+
     def test_a_reply_that_must_be_absent(self):
         writes = {"x": [(100, "n0", AdminOutcome("accepted", "applied", 1, 1))]}
         spec = {"check": "outcome", "id": "x", "between": [0, 50], "absent": True}

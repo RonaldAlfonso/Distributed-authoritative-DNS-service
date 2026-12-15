@@ -154,10 +154,20 @@ class RayCluster:
         return self.admin_ports[self.ids.index(node_id)]
 
     def status(self, node_id: str, timeout: float = 5.0):
+        """The status view of the node, or None if its actor is down, restarting or did not answer in time. Any other failure is raised: it is not a
+        node that is down, and the observer of a scenario counts it as its own (``scenario_live._LiveRun.observer_error``)."""
         try:
-            return self.ray.get(self.actors[node_id].read.remote("status"), timeout=timeout)
-        except Exception:
-            return None  # the actor is down or restarting
+            return self.ray.get(self.actors[node_id].read.remote("status", None, None, timeout), timeout=timeout + 1.0)
+        except (self.ray.exceptions.RayActorError, self.ray.exceptions.GetTimeoutError):
+            return None  # the actor is down or restarting, or it did not answer in time
+
+    def observe(self, node_id: str, wire: bytes, timeout: float = 1.0):
+        """The reply of the node to a DNS query and the regime it answered in (``None`` if it answered nothing). Raises if the actor is down."""
+        return self.ray.get(self.actors[node_id].observe.remote(wire), timeout=timeout)
+
+    def store_dir(self, node_id: str) -> str:
+        """Where the node keeps its term, vote, log and snapshots: what a test damages while the node is down."""
+        return os.path.join(self.data_dir, node_id)
 
     def statuses(self) -> dict:
         return {node_id: self.status(node_id) for node_id in self.ids}
