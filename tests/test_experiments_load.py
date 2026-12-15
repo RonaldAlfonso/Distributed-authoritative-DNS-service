@@ -2,7 +2,7 @@
 import unittest
 
 from p18.adapters.dns_frontend import DnsFrontend
-from p18.adapters.experiments_load import markdown_rows, rate_probe
+from p18.adapters.experiments_load import exp6_once, exp7, markdown_rows, rate_probe
 
 from tests.test_frontend import VIEW
 
@@ -71,19 +71,53 @@ class TablesTest(unittest.TestCase):
         self.assertIn("Limit of the leader: none.", experiments.markdown({**result, "write_rate": None}, run_record.conditions(3)))
 
     def test_a_write_the_limit_refused_is_told_from_a_write_that_failed(self):
-        from collections import namedtuple
-        from unittest import mock
-
         from p18.adapters import experiments_load as load
+        from p18.adapters.admin_client import Answer
 
-        Reply = namedtuple("Reply", "status body")
-        cases = [(Reply(200, b'{"status": "accepted"}'), (True, False)), (Reply(429, b'{"status": "refused", "code": "rate_limited"}'), (False, True)),
-                 (Reply(429, b'{"error": "busy"}'), (False, False)), (Reply(503, b'{"status": "refused", "code": "no_leader"}'), (False, False)), (None, (False, False))]
-        for reply, expected in cases:
-            with mock.patch.object(load.httpclient, "call", return_value=(reply, None)):
-                _, accepted, limited = load._write_over_http(1, "id", 1)
-            self.assertEqual((accepted, limited), expected, reply)
+        class Client:  # stands for the signing client: ``submit`` gives ``(Answer, None)``, or ``(None, why)`` when there was no answer
+            def __init__(self, answer):
+                self.answer = answer
 
+            def submit(self, op_id, op):
+                return self.answer, None if self.answer is not None else "timed out"
+
+        cases = [(Answer(200, {"status": "accepted"}), (True, False)), (Answer(429, {"status": "refused", "code": "rate_limited"}), (False, True)),
+                 (Answer(429, {"error": "busy"}), (False, False)), (Answer(503, {"status": "refused", "code": "no_leader"}), (False, False)), (None, (False, False))]
+        for answer, expected in cases:
+            _, accepted, limited = load._write_over_http(Client(answer), "id", 1)
+            self.assertEqual((accepted, limited), expected, answer)
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OnProcessesTest(unittest.TestCase):
+    """EXP-6 and EXP-7 on a group of the processes of the service: signed writes over HTTP and UDP queries, with no Ray."""
+
+    def test_exp6_every_write_is_a_signed_request_the_leader_accepts(self):
+        rows = exp6_once(20, (1, 4))
+        self.assertEqual([(r["inflight"], r["writes"], r["accepted"]) for r in rows], [(1, 20, 20), (4, 20, 20)])
+        for row in rows:
+            self.assertGreater(row["per_second"], 0)
+            self.assertLessEqual(row["latency_ms"][50], row["latency_ms"][99])
+
+    def test_exp7_one_node_answers_the_rate_asked_and_nothing_is_malformed(self):
+        result = exp7(rates=(200,), seconds=1, progress=lambda text: None)
+        (row,) = result["rows"]
+        self.assertEqual((row["rate"], row["malformed"], row["pass"]), (200, 0, True))
+        self.assertGreater(row["received"], row["sent"] * 0.9)
+        self.assertEqual(row["refused"], 0)
+
+    def test_the_experiments_load_does_not_import_ray(self):
+        import ast
+        import pathlib
+
+        import p18.adapters.experiments_load as module
+
+        imported = set()
+        for node in ast.walk(ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(("." * node.level) + (node.module or ""))
+        self.assertFalse({m for m in imported if m.split(".")[0] == "ray" or m.endswith("cluster") and not m.endswith("livecluster")}, imported)

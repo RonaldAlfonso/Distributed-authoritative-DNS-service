@@ -1,0 +1,62 @@
+# The checks of a pull request: the whole test suite, and the Docker deployment with real containers.
+#
+# Nothing here is third-party. No `uses:` line (the code is fetched with git and the token of the run), no `pip install` (the service and its
+# tests use the Python standard library), and the runner image has the two things the tests call: Python 3.10 (ubuntu-22.04 ships 3.10) and Docker.
+# The Ray scenarios of level 3 are not run here: they need Ray, which is not part of the service (docs/operations.md).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONPATH: src
+
+jobs:
+  tests:
+    name: Suite on Python 3.10
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Get the code
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$header" fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Python is 3.10
+        run: python3 -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version; print(sys.version)'
+      - name: dig, for the conformance tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq dnsutils
+      - name: Test suite
+        run: python3 -m unittest discover -s tests -v
+
+  docker:
+    name: Three containers
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Get the code
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$header" fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Up, demo, kill, start, down
+        env:
+          P18_DOCKER: "1"
+        run: python3 -m unittest tests.test_deploy.DockerDeploymentTest -v

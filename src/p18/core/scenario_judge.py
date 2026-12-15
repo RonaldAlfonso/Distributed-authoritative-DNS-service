@@ -439,6 +439,28 @@ def _check_outcome(h, check, found):
     return True, "%s/%s" % (outcome.status, outcome.code)
 
 
+def _check_exclusive(h, check, found):
+    """Of the requests in ``ids`` exactly one ends with the ``winner`` outcome and every other with the ``loser`` outcome. Two administrators who write
+    one name at once are in a race the scenario cannot decide, and the group must give exactly one of them the name."""
+    final = {}
+    for op_id in check["ids"]:
+        replies = h.writes.get(op_id, [])
+        if not replies:
+            return False, "no reply to %s" % op_id
+        final[op_id] = replies[-1][2]
+
+    def matches(outcome, spec):
+        return all(getattr(outcome, key) == value for key, value in spec.items())
+
+    winners = [i for i, o in final.items() if matches(o, check["winner"])]
+    if len(winners) != 1:
+        return False, "%d requests got the winner outcome %s, expected one: %s" % (len(winners), check["winner"], ", ".join("%s=%s/%s" % (i, o.status, o.code) for i, o in final.items()))
+    wrong = [i for i, o in final.items() if i not in winners and not matches(o, check["loser"])]
+    if wrong:
+        return False, "%s did not get the loser outcome %s: %s/%s" % (wrong[0], check["loser"], final[wrong[0]].status, final[wrong[0]].code)
+    return True, "%s won, the others %s" % (winners[0], check["loser"].get("code") or check["loser"].get("status"))
+
+
 def _check_term_unchanged(h, check, found):
     node = h.node(check["node"])
     low, high = check["from"] + h.tolerance_ms, check["to"] - h.tolerance_ms
@@ -558,5 +580,6 @@ _CHECKS = {
     "answers": _check_answers,
     "converged": _check_converged,
     "outcome": _check_outcome,
+    "exclusive": _check_exclusive,
     "accepted_at_least": _check_accepted_at_least,
 }
