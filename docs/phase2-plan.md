@@ -87,7 +87,7 @@ Each lane writes its tests first from the golden files and from the Python tests
 | Days | Lane A (DNS and administration), Ronald | Lane B (distribution), Camilo | Both |
 |------|---------------------------------|-----------------------|------|
 | Dec 15–16 | | | **G0.** `native/` Go module, package layout (component map 2.7), ports as interfaces, a Go job in CI, the boundary test for Go, a loader for the golden files. `--node-command` in `livecluster.py` and `deploy.py`. Defaults to 5 nodes |
-| Dec 16–18 | C1: names and codec; the 31 DNS vectors pass. Canonical JSON, which C7 and C6 both use | C8: frames; the 11 frame vectors pass | |
+| Dec 16–18 | C1: names and codec; the 31 DNS vectors pass | C8: frames; the 11 frame vectors pass. Canonical JSON, which C8, C6 and C7 use (moved from lane A on Dec 16: the frames need it first) | |
 | Dec 18–20 | C2: zone, master file, zone states, zone hash | C5: Raft (`raft.py`) with Pre-Vote, leases, S and Q, on an in-memory network in a Go test | **Checkpoint Dec 20:** the vectors of C1 and C8 pass; Raft elects and replicates in a Go test |
 | Dec 20–22 | C3: resolver. A1: DNS over UDP and TCP with bounded workers; `dig` answers a static zone | C5: replicated state and deduplication (`state.py`, `dedup.py`). C6: log, snapshots, recovery; A5 on the file system | Report: sections 1 and 2 (section 8) |
 | Dec 22–25 | C7: operations, signed requests (the 3 auth vectors pass), audit, rate limits. A4: the HTTP/1.0 endpoint | C4: the node (`node.py`, `view.py`): regimes, founders, joining nodes, snapshot hand-off | **Checkpoint Dec 24:** three nodes in one Go test process accept a write and serve it by DNS |
@@ -177,7 +177,7 @@ Next to it: the decision record (requirement, Ray mechanism, native candidates, 
 | Risk | Mitigation |
 |------|------------|
 | 17 days are short for about 11 000 lines | No design during the port; checkpoints on Dec 20, 24 and 27; the cut list of section 5 |
-| Lane B is on the critical path (Raft, store, node, runtime) | Lane A takes canonical JSON, the HTTP wire and A13; lane A helps integration from Dec 27 |
+| Lane B is on the critical path (Raft, store, node, runtime) | Lane A takes the HTTP wire and A13; lane A helps integration from Dec 27 |
 | The report is left to the end | Sections written as each part is finished (section 5), not on Dec 31 |
 | Go and Python disagree on a byte | Golden files first; a mismatch is fixed in Go, or the vector is wrong and both change in one commit |
 | A dependency hides a distributed operation | Standard library only, checked in CI |
