@@ -135,7 +135,7 @@ def traced_class(recorder, run):
     return TracedNode
 
 
-def build() -> bytes:
+def build() -> str:
     recorder = Recorder()
     original = simcluster.RaftNode
     try:
@@ -146,16 +146,21 @@ def build() -> bytes:
             recorder.write({"op": "result", "name": name, "violations": result.violations, "committed": result.committed, "live": result.live})
     finally:
         simcluster.RaftNode = original
-    return gzip.compress(("\n".join(recorder.lines) + "\n").encode("utf-8"), mtime=0)
+    return "\n".join(recorder.lines) + "\n"
 
 
 def main(argv) -> int:
-    data = build()
+    text = build()
     if "--check" in argv:
-        if not TARGET.exists() or TARGET.read_bytes() != data:
-            print("%s is out of date: run tests/golden/build_raft_traces.py" % TARGET.name, file=sys.stderr)
+        # The text is compared, not the compressed bytes: zlib of another version compresses the same text to other bytes.
+        held = gzip.decompress(TARGET.read_bytes()).decode("utf-8") if TARGET.exists() else ""
+        if held != text:
+            mine, theirs = held.splitlines(), text.splitlines()
+            line = next((i for i, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
+            print("%s is out of date at line %d: run tests/golden/build_raft_traces.py" % (TARGET.name, line + 1), file=sys.stderr)
             return 1
         return 0
+    data = gzip.compress(text.encode("utf-8"), mtime=0)
     TARGET.write_bytes(data)
     print("%s: %d bytes" % (TARGET.name, len(data)))
     return 0
