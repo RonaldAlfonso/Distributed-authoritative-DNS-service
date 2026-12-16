@@ -15,6 +15,10 @@ Faults and reading the status of a node go through the control channel, which a 
 
 The surface is the one ``scenario_live`` needs, and the one ``RayCluster`` has, so a scenario runs on either.
 
+Which executable a node is: ``python -m p18.adapters.server`` by default, or the command in ``node_command`` or in the environment variable
+``P18_NODE_COMMAND`` (for example the Go node, ``native/bin/p18-node``). Any executable that keeps the interface of
+docs/architecture/node-process.md can be driven: the same flags, the ready line, the exit statuses and the control channel.
+
 A node that cannot start (its files cannot be trusted) or that stops itself (a write to its disk failed) exits with status 1 and says why on standard
 error. ``start_node`` raises with that text for the first, and ``status`` returns a ``stopped`` view for the second, as the Ray actor does.
 """
@@ -23,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import signal
 import socket
 import subprocess
@@ -39,6 +44,20 @@ SRC = str(pathlib.Path(__file__).resolve().parents[2])
 HOST = "127.0.0.1"
 START_TIMEOUT_S = 20.0
 _RAFT_FIELDS = tuple(raft.Config.__dataclass_fields__)
+NODE_COMMAND_ENV = "P18_NODE_COMMAND"
+
+
+def resolve_node_command(command=None) -> list:
+    """The command that starts one node, before its flags: ``command`` (a list, or a string split as a shell would), else ``P18_NODE_COMMAND``,
+    else the Python node of this repository."""
+    if command is None:
+        command = os.environ.get(NODE_COMMAND_ENV) or None
+    if command is None:
+        return [sys.executable, "-m", "p18.adapters.server"]
+    parts = shlex.split(command) if isinstance(command, str) else list(command)
+    if not parts:
+        raise ValueError("the node command is empty")
+    return parts
 
 
 def free_ports(count: int, host: str = HOST) -> list:
@@ -67,13 +86,14 @@ def free_ports(count: int, host: str = HOST) -> list:
 
 class ProcessCluster:
     def __init__(self, size: int = 3, cluster: str = "scn", raft_config: raft.Config | None = None, data_dir: str | None = None, faults: bool = False,
-                 fault_seed: int | None = None, events_dir: str | None = None, node_options: dict | None = None, **ignored) -> None:
+                 fault_seed: int | None = None, events_dir: str | None = None, node_options: dict | None = None, node_command=None, **ignored) -> None:
         if data_dir is None:
             raise ValueError("a cluster of processes keeps its files in a directory: pass data_dir")
         self.cluster, self.data_dir = cluster, data_dir
         self.raft_config = raft_config or raft.Config()
         self.faults, self.fault_seed, self.events_dir = faults, fault_seed, events_dir
         self.node_options = dict(node_options or {})
+        self.node_command = resolve_node_command(node_command)
         self._founders: set = set()
         self.ids = ["n%d" % i for i in range(size)]
         ports = free_ports(size * 4)
@@ -134,7 +154,7 @@ class ProcessCluster:
 
     def _command(self, node: str) -> list:
         index = self.ids.index(node)
-        a = [sys.executable, "-m", "p18.adapters.server", "--id", node, "--cluster", self.cluster, "--data", os.path.join(self.data_dir, node),
+        a = self.node_command + ["--id", node, "--cluster", self.cluster, "--data", os.path.join(self.data_dir, node),
              "--cluster-key-file", os.path.join(self.keys_dir, "cluster.key"), "--admin-keys", os.path.join(self.keys_dir, "admin-keys.json"),
              "--peer-listen", "%s:%d" % (HOST, self.peer_ports[index]), "--dns", "%s:%d" % (HOST, self.ports[index]),
              "--admin", "%s:%d" % (HOST, self.admin_ports[index]), "--quiet"]

@@ -3,12 +3,13 @@ import os
 import shutil
 import socket
 import stat
+import sys
 import tempfile
 import time
 import unittest
 
 from p18.adapters.filefaults import damage
-from p18.adapters.livecluster import ProcessCluster, free_ports
+from p18.adapters.livecluster import NODE_COMMAND_ENV, ProcessCluster, free_ports, resolve_node_command
 from p18.adapters.observe import question_wire, read_answer
 from p18.adapters.storage_fs import FsFileStore
 from p18.core import ops, raft
@@ -283,6 +284,44 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(command[command.index("--node-option") + 1], "snapshot_every=5")
         self.assertEqual(command[command.index("--file-option") + 1], "segment_size=4096")
         self.assertEqual([command[i + 1] for i, a in enumerate(command) if a == "--peer"], ["n0=127.0.0.1:%d" % c.peer_ports[0], "n2=127.0.0.1:%d" % c.peer_ports[2]])
+
+
+class NodeCommandTest(unittest.TestCase):
+    """The harness can drive any executable that keeps docs/architecture/node-process.md, such as the Go node."""
+
+    def setUp(self):
+        self.saved = os.environ.pop(NODE_COMMAND_ENV, None)
+
+    def tearDown(self):
+        os.environ.pop(NODE_COMMAND_ENV, None)
+        if self.saved is not None:
+            os.environ[NODE_COMMAND_ENV] = self.saved
+
+    def test_the_python_node_by_default(self):
+        command = ProcessCluster(3, data_dir="/nowhere")._command("n0")
+        self.assertEqual(command[:4], [sys.executable, "-m", "p18.adapters.server", "--id"])
+
+    def test_the_command_given_or_in_the_environment_comes_before_the_same_flags(self):
+        python = ProcessCluster(3, data_dir="/nowhere")._command("n0")
+        given = ProcessCluster(3, data_dir="/nowhere", node_command=["native/bin/p18-node"])._command("n0")
+        self.assertEqual(given[0], "native/bin/p18-node")
+        self.assertEqual([a for a in given[1:] if a.startswith("--")], [a for a in python[3:] if a.startswith("--")])
+        os.environ[NODE_COMMAND_ENV] = "/opt/p18 node --verbose"
+        self.assertEqual(ProcessCluster(3, data_dir="/nowhere")._command("n0")[:4], ["/opt/p18", "node", "--verbose", "--id"])
+        self.assertEqual(resolve_node_command("a 'b c'"), ["a", "b c"])
+        with self.assertRaises(ValueError):
+            resolve_node_command([])
+
+    def test_a_node_command_that_does_not_start_is_reported_with_what_it_said(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        refuse = [sys.executable, "-c", "import sys; print('error: the Go node is not built yet', file=sys.stderr); sys.exit(2)"]
+        cluster = ProcessCluster(3, data_dir=directory, node_command=refuse)
+        self.addCleanup(cluster.shutdown)
+        with self.assertRaises(RuntimeError) as raised:
+            cluster.start(timeout=10)
+        self.assertIn("did not start (status 2)", str(raised.exception))
+        self.assertIn("the Go node is not built yet", str(raised.exception))
 
 
 if __name__ == "__main__":

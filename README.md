@@ -11,7 +11,7 @@ P18 (Distributed Systems 2026): distributed authoritative DNS service.
 The service is a group of nodes in Docker containers (plain `docker run`, no Compose) and uses the Python standard library only.
 
     export PYTHONPATH=src
-    python3 -m p18.adapters.deploy up --nodes 3      # keys, image, three containers
+    python3 -m p18.adapters.deploy up                # keys, image, five containers
     python3 -m p18.adapters.deploy status
     python3 -m p18.adapters.deploy demo              # a zone through the leader, then every node answers
     dig @127.0.0.1 -p 5302 www.example.test +norecurse

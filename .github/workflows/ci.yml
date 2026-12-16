@@ -3,6 +3,8 @@
 # Nothing here is third-party. No `uses:` line (the code is fetched with git and the token of the run), no `pip install` (the service and its
 # tests use the Python standard library), and the runner image has the two things the tests call: Python 3.10 (ubuntu-22.04 ships 3.10) and Docker.
 # The Ray scenarios of level 3 are not run here: they need Ray, which is not part of the service (docs/operations.md).
+# The Go service (native/, docs/phase2-plan.md) is built with the official Go toolchain from go.dev, checked against its published SHA-256: it
+# is the compiler and the standard library, and the Go module requires nothing else.
 name: CI
 
 on:
@@ -60,3 +62,41 @@ jobs:
         env:
           P18_DOCKER: "1"
         run: python3 -m unittest tests.test_deploy.DockerDeploymentTest -v
+
+  go:
+    name: Go module
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      GO_VERSION: "1.27.5"
+      GO_SHA256: "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+    steps:
+      - name: Get the code
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$header" fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Go, from go.dev, checked against its SHA-256
+        run: |
+          curl -fsSL -o /tmp/go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
+          echo "${GO_SHA256}  /tmp/go.tgz" | sha256sum -c -
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf /tmp/go.tgz
+          echo /usr/local/go/bin >> "$GITHUB_PATH"
+      - name: Format and vet
+        working-directory: native
+        run: |
+          go version
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "not formatted with gofmt:"; echo "$unformatted"; exit 1; fi
+          go vet ./...
+      - name: Tests
+        working-directory: native
+        run: go test -race -count=1 ./...
+      - name: The node builds
+        working-directory: native
+        run: go build -o bin/p18-node ./cmd/p18-node

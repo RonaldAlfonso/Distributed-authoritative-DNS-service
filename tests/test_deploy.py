@@ -578,7 +578,7 @@ class DockerDeploymentTest(unittest.TestCase):
         base = ["--dir", directory]
         out = io.StringIO()
         self.addCleanup(lambda: main(base + ["down", "--purge"], out=io.StringIO(), err=io.StringIO()))
-        self.assertEqual(main(base + ["up", "--name", "p18t", "--dns-port", "25301", "--admin-port", "28801"], out=out, err=out), 0, out.getvalue())
+        self.assertEqual(main(base + ["up", "--nodes", "3", "--name", "p18t", "--dns-port", "25301", "--admin-port", "28801"], out=out, err=out), 0, out.getvalue())
         out = io.StringIO()
         self.assertEqual(main(base + ["demo", "--wait", "40"], out=out, err=out), 0, out.getvalue())
         self.assertEqual(out.getvalue().count("192.0.2.10"), 3)
