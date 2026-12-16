@@ -3,7 +3,7 @@
 | Field | Value |
 |-------|-------|
 | Status | **Draft** for team discussion. Input of AR-01. The deliverable is [architecture](architecture.md) |
-| Scope | First delivery (Python with Ray). Second delivery (Go) only as a delta |
+| Scope | First delivery (Python with Ray). Second delivery (the service without Ray, in Go) as a delta in section 2.7 |
 | Author | Camilo Humberto Pérez Fleita |
 | Reviewer | Pending |
 | Related issues | AR-01, ST-01, ST-02, RQ-01, DS-01, DS-02, DS-03, TS-01 |
@@ -97,7 +97,7 @@ The inter-node transport in delivery 1 is either Ray remote calls carrying our `
 | Operation log and applied position | C5, persisted through C6 |
 | Role (primary, follower) | C5 |
 | Audit trail | C7 |
-| Which nodes exist and where they run | A3 in delivery 1 **[assumption]**; our own membership in delivery 2 |
+| Which nodes exist and where they run | A3 in delivery 1; A10 (the configuration of the group) in delivery 2, see section 2.7 |
 
 ### 2.6 The six dimensions of Conference 2 applied
 
@@ -109,6 +109,62 @@ The inter-node transport in delivery 1 is either Ray remote calls carrying our `
 | Discovery and scheduling | Delivery 1 leans on Ray **[assumption]**, delivery 2 builds it | D1 |
 | Partial failures | A node that cannot confirm its data stops answering authoritatively after a bound, as DNS does with EXPIRE (SA-02 §3.1) | Policy (DS-02) |
 | Semantics and observability | Operation IDs and deduplication, metrics from the first layer | DS-03 |
+
+### 2.7 Delivery 2: the components that take Ray's place
+
+The [Ray dependency map](ray-dependency-map.md) section 6 lists everything Ray did for the service: it started and restarted the node processes, carried the frames between them, found a peer by name, told a node that it was a restart, and carried the driver's calls. Each of these becomes a component of ours. Nothing else changes: the core (C1 to C8) and the ports stay as they are, and the adapters A1, A4, A5 and A6 are rewritten against the same ports.
+
+```
+ dig / clients ──UDP/TCP──► A1 dns-frontend ─────┐
+ admin client (A13) ──signed HTTP──► A4 admin-api┤
+ harness (T3..T6) ──control (A12)──────────────┐ │
+                                               ▼ ▼
+                   ┌────────── A7 node process (one per node, one container) ──────────┐
+                   │  A8 runtime: one loop owns the core, bounded queues, timers         │
+                   │  PORTABLE CORE C1..C8 (unchanged)                                   │
+                   └────────┬─────────────────────┬────────────────────┬────────────────┘
+                  port: transport           port: storage        clock, randomness
+                            │                     │
+             A9 peer transport (TCP) ◄──► peers   A5 storage-fs       A6 observability
+   A10 group configuration: the peers' addresses, the founders
+   A11 launcher and supervisor: starts N processes or containers, stops and kills them
+```
+
+| ID | Component | Takes over from Ray | Responsibility | Built in Python (delivery 2) | Go package |
+|----|-----------|---------------------|----------------|------------------------------|------------|
+| A7 | `node-process` | The actor and its creation: `@ray.remote`, `.options(name).remote(spec)` | One executable per node. Reads its configuration from the command line, recovers from its directory, opens the DNS, administrative, peer and control ports, and stops cleanly on a signal | `adapters/server.py` | `cmd/p18-node` |
+| A8 | `runtime` | The thread pool of the actor (`max_concurrency=32`) | One loop owns the core and executes its actions; the inbox, the administrative queue and one outbound queue per peer are bounded; ticks; the published view | `adapters/runtime.py` | `internal/runtime` |
+| A9 | `peer-transport` | `peer.deliver.remote(frame)` and Ray's token | Length-prefixed frames on TCP, reconnection after a peer restarts, limits on frame size, connections and reads. Delivery 2 adds: the MAC checked before a frame enters the node, and an idle limit | `adapters/tcptransport.py` | `internal/transport` |
+| A10 | `group-config` | `ray.get_actor(name)` in the namespace, and `was_current_actor_reconstructed` | The static list of members and their addresses (`--peer ID=HOST:PORT`); which nodes found the group (`--bootstrap`), so a node that starts again with no files joins and does not vote | Flags of `server.py`, the `meta` file | `internal/config` |
+| A11 | `launcher` | `ray.init`, `max_restarts`, `ray.kill`, `ray.shutdown` | Starts the N processes or containers with their configuration, stops, crashes (`SIGKILL`) and starts them again. The restart policy is decided by the deploy, not by the node | `adapters/livecluster.py` (tests), `adapters/deploy.py` (Docker) | Kept in Python: it is a tool and drives any node executable through `--node-command` |
+| A12 | `control` | `ray.get` on `status`, `observe`, `stats` and `fault`; `ping` and `pid` | A local channel for the harness only, with a token: status, fault commands, a DNS question with the regime, counters, stop. Not part of the contract | `adapters/control.py` | `internal/control` |
+| A13 | `admin-client` | `RayCluster.admin()`, which reached the leader through Ray | The administrator's client. Delivery 2 adds failover: a list of nodes, follow `not_leader` to the named leader, move on when a node does not answer, keep the operation ID so the retry is safe | `adapters/admin_client.py`, one node only today | Kept in Python: it is a client, not a node service |
+
+**Retired:** A2 `ray-node` and A3 `ray-cluster`.
+
+**Not new, because it was never Ray's:** failure detection (heartbeats, election timeouts, leases and regimes are C5 and C4), serialization (C8 and canonical JSON), durability and recovery (C6 and A5), fault injection (the wrapper around the transport port and the faulty store, T4). Ray's own detection of a dead worker was never read by the service.
+
+**The rest of the map in Go:**
+
+| Part | Python | Go package |
+|------|--------|------------|
+| C1 `dns-codec` | `core/names.py`, `codec.py`, `dnscanon.py` | `internal/dns` |
+| C2 `zone` | `core/zone.py`, `masterfile.py`, `zonestate.py`, `zonehash.py` | `internal/zone` |
+| C3 `resolver` | `core/resolver.py` | `internal/resolver` |
+| C4 `node-fsm` | `core/node.py`, `view.py` | `internal/node` |
+| C5 `repl-logic` | `core/raft.py`, `state.py`, `dedup.py` | `internal/raft`, `internal/state` |
+| C6 `store-format` | `core/store.py` | `internal/store` |
+| C7 `admin-core` | `core/admin.py`, `ops.py`, `auth.py`, `audit.py`, `canonical.py`, `httpwire.py` | `internal/admin` |
+| C8 `msg` | `core/msg.py` | `internal/msg` |
+| Ports | `ports/` | `internal/ports` (interfaces) |
+| A1 `dns-frontend` | `adapters/dns_frontend.py` | `internal/dnsserver` |
+| A4 `admin-api` | `adapters/admin_http.py`, `httpserve.py`, `audit_log.py` | `internal/adminhttp` |
+| A5 `storage-fs` | `adapters/storage_fs.py` | `internal/fsstore` |
+| A6 `observability` | `adapters/observability.py`, `jsonl_sink.py`, `errorhook.py` | `internal/obs` |
+| T4 fault wrappers | `adapters/faults.py`, `filefaults.py` | `internal/faults` |
+| T1 to T3, T5, T6 | Golden vectors, `dig` conformance, scenarios, launcher, metrics | Unchanged: the Go tests read the same golden files, and the harness drives the Go node as a process |
+
+The Go core keeps the rules of ADR 0002: the packages of the core import no `net`, `os`, `time`, `math/rand` and no package of the adapters (checked by a test), and the module has no dependency outside the standard library.
 
 ## 3. What Ray gives us and what stays ours (delivery 1)
 
@@ -145,13 +201,7 @@ Two consequences of this order:
 
 ### Second delivery (Go) as a delta
 
-| Part | What happens |
-|------|--------------|
-| C1 to C8 | Translated to Go. Accepted when the same golden vectors and scenarios pass |
-| A1 | Rewritten with goroutines and bounded queues |
-| A2, A3 | Replaced by our own runtime: membership, failure detection, supervision and transport |
-| A4, A5, A6 | Rewritten against the same ports |
-| T1 to T6 | Reused unchanged where the tools are language-neutral |
+See section 2.7: the components that take Ray's place, and the Go package of every component.
 
 ### Suggested split between the two members
 
