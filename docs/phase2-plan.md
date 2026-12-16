@@ -97,7 +97,10 @@ Each lane writes its tests first from the golden files and from the Python tests
 
 **If the plan slips**, cut in this order and write each cut down as a known limit, with the scenario it affects: (1) compaction and snapshot hand-off (a new node catches up from the whole log instead); (2) the file-fault wrapper and the cooperative pause; (3) the write rate limit and the limit on failed requests; (4) the detail of `/v1/metrics`. Nothing is cut from the DNS answer, the replication, the leases or the two-failure scenarios.
 
-**Fallback.** The Python service without Ray runs every scenario. If on Dec 27 the Go group cannot survive a leader crash, ask the instructors that day whether the Python service can be handed in, with the reason written down.
+**There is no fallback to Python.** The Python service cannot be handed in: the service of Jan 1 is the Go one. If a checkpoint is missed:
+
+- **Dec 20 or Dec 24 missed:** the lane that is ahead takes the next part of the lane that is behind (lane A takes the store, C6 and A5, from lane B), and the first cut of the list above is made at once.
+- **Dec 27 missed** (five Go processes do not survive a leader crash): from that day nothing new is written; both members work only on the group, in this order: election and replication between processes, recovery after a crash, then the scenarios. The cuts 1 to 4 are all made, and the report is written from what runs.
 
 ## 6. How the Go service is accepted
 
