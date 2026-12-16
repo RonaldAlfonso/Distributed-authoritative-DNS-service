@@ -3,7 +3,7 @@
 One container per node, all on one user-defined Docker network, started with plain ``docker run``. There is no Compose file and no
 orchestrator: this module builds the ``docker`` command lines, and each of them can be read in ``docker ps`` and ``docker inspect``.
 
-    python -m p18.adapters.deploy up --nodes 3              # make keys, build the image, start 3 nodes
+    python -m p18.adapters.deploy up                        # make keys, build the image, start 5 nodes (--nodes 3, 7 or 9)
     python -m p18.adapters.deploy status                    # role, regime and term of each node, from its signed status
     python -m p18.adapters.deploy demo                      # create a zone through the leader and query every node
     python -m p18.adapters.deploy kill n2                   # docker kill: a crash. ``start n2`` brings it back with its data
@@ -455,7 +455,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", default="./p18-deploy", help="where the keys, the data and deployment.json are (default %(default)s)")
     commands = p.add_subparsers(dest="command", required=True)
     u = commands.add_parser("up", help="make the keys, build the image, and start the nodes")
-    u.add_argument("--nodes", type=int, default=3, help="the size of the group: 3, 5, 7 or 9 (default %(default)s)")
+    u.add_argument("--nodes", type=int, default=5, help="the size of the group: 3, 5, 7 or 9 (default %(default)s: two nodes may fail at once and the group still writes)")
     u.add_argument("--name", default="p18", help="the name of the group, the prefix of the containers and of the network (default %(default)s)")
     u.add_argument("--image", default="p18-node:latest")
     u.add_argument("--no-build", action="store_true", help="use the image as it is if it exists (by default it is built again, which is quick if nothing changed)")

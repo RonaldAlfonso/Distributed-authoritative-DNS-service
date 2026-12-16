@@ -69,10 +69,11 @@ Examples: `docs/SA-03-bind-survey`, `feat/dns-message-parser`, `fix/replication-
 
 ## Checks
 
-Every pull request runs `.github/workflows/ci.yml`: the whole suite on Python 3.10, and the test that starts three real Docker containers. Both must pass before a merge. The same commands run on your machine:
+Every pull request runs `.github/workflows/ci.yml`: the whole suite on Python 3.10, the test that starts three real Docker containers, and the Go module (`native/`: `gofmt`, `go vet`, the tests with the race detector, the build of the node). All must pass before a merge. The same commands run on your machine:
 
     PYTHONPATH=src python3 -m unittest discover -s tests
     P18_DOCKER=1 PYTHONPATH=src python3 -m unittest tests.test_deploy.DockerDeploymentTest      # needs Docker
+    (cd native && gofmt -l . && go vet ./... && go test -race ./... && go build -o bin/p18-node ./cmd/p18-node)   # needs Go 1.27
 
 The workflow uses no third-party action and installs nothing with `pip`, as the service itself does not (docs/operations.md). The scenarios of level 3 run on the processes of the service and take minutes, so they are run by hand (`P18_LEVEL3=all`), not in CI; the older harness on Ray (`--backend ray`) needs Ray.
 

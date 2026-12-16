@@ -8,6 +8,10 @@
 acceptance, test-plan section 9). Every run writes a directory under ``--runs`` (default ``runs``, ignored by git).
 The exit status is 0 when every scenario passed, 1 when one failed and 2 when a file could not be read.
 
+At level 3 on processes, ``--node-command`` names the executable of a node, for example the Go node:
+
+    PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node docs/testing/scenarios/sc-02-leader-crash.json
+
     PYTHONPATH=src python3 -m p18.adapters.scenario_cli --chaos 0-199 --nodes 5 --keep docs/testing/scenarios
 
 ``--chaos A-B`` (or one seed) runs the random fault sequences of SC-90 for those seeds (``p18.adapters.chaos``). With ``--keep DIR`` the
@@ -56,6 +60,8 @@ def main(argv=None) -> int:
     parser.add_argument("files", nargs="*", help="scenario files")
     parser.add_argument("--level", type=int, choices=(2, 3), default=2)
     parser.add_argument("--backend", choices=("process", "ray"), default="process", help="what level 3 runs on: the processes of the service (default) or Ray actors")
+    parser.add_argument("--node-command", metavar="CMD", help="at level 3 on processes, the executable of a node, for example native/bin/p18-node (the Go node); "
+                        "default: P18_NODE_COMMAND, else the Python node")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--runs", default="runs")
     parser.add_argument("--chaos", metavar="A-B", help="run the random scenarios of these seeds")
@@ -69,6 +75,10 @@ def main(argv=None) -> int:
         parser.error("give scenario files or --chaos")
     if not 3 <= args.nodes <= 9:
         parser.error("--nodes is from 3 to 9")
+    if args.node_command is not None:
+        if args.level != 3 or args.backend != "process":
+            parser.error("--node-command is for --level 3 on the processes (--backend process)")
+        os.environ["P18_NODE_COMMAND"] = args.node_command  # read by ProcessCluster, so every run of this command starts that executable
     work = []  # (scenario, stem, object kept if it fails)
     for path in args.files:
         try:
