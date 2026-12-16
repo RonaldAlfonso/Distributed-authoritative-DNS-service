@@ -1,12 +1,13 @@
 # Golden vectors (T1)
 
-Byte-level cases shared by the Python and the Go versions. There are three sets, each with a script that writes it and fails with `--check` when it is out of date:
+Byte-level cases shared by the Python and the Go versions. There are four sets, each with a script that writes it and fails with `--check` when it is out of date:
 
 | File | What it fixes | Described in |
 |------|---------------|--------------|
 | `vectors.json` | DNS answers to queries against `example.test.zone` | This file |
 | `frames.json` | Frames of the inter-node protocol | `frames.md` |
 | `auth.json` | Signed administrative requests and answers (DS-03 8.2) | `auth.md` |
+| `raft-traces.jsonl.gz` | Every call on a Raft node in ten seeded chaos runs, with what crossed its boundary, for `native/internal/raft` to replay | The docstring of `build_raft_traces.py` |
 
 ## DNS answers
 
