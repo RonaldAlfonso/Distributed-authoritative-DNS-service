@@ -7,7 +7,8 @@
 | Date | 2026-12-15 |
 | Source of the requirements | The course site: [methodology](https://matcom.github.io/distributed-systems-2026/projects/methodology/), [schedule](https://matcom.github.io/distributed-systems-2026/course/schedule/), [P18](https://matcom.github.io/distributed-systems-2026/projects/p18-distributed-dns/). Read on 2026-12-15 |
 | Decided | On 2027-01-01 we hand in **the whole service without Ray, in Go**, and the architecture report. Go as in ADR 0002. Work is split in the two lanes of the [component map](architecture/component-map.md) section 4 |
-| Still unknown | The dates of the oral defenses (official exam timetable) and who takes each lane |
+| Lanes | **Lane A** (DNS and administration): Ronald Alfonso Pérez. **Lane B** (distribution): Camilo Humberto Pérez Fleita. Decided on 2026-12-16 |
+| Still unknown | The dates of the oral defenses (official exam timetable) |
 
 ## 1. What is due
 
@@ -83,7 +84,7 @@ About 10 700 lines of Python, maybe 14 000 to 17 000 of Go, in 17 days for two p
 
 Each lane writes its tests first from the golden files and from the Python tests of the module it translates.
 
-| Days | Lane A (DNS and administration) | Lane B (distribution) | Both |
+| Days | Lane A (DNS and administration), Ronald | Lane B (distribution), Camilo | Both |
 |------|---------------------------------|-----------------------|------|
 | Dec 15–16 | | | **G0.** `native/` Go module, package layout (component map 2.7), ports as interfaces, a Go job in CI, the boundary test for Go, a loader for the golden files. `--node-command` in `livecluster.py` and `deploy.py`. Defaults to 5 nodes |
 | Dec 16–18 | C1: names and codec; the 31 DNS vectors pass. Canonical JSON, which C7 and C6 both use | C8: frames; the 11 frame vectors pass | |
@@ -184,6 +185,5 @@ Next to it: the decision record (requirement, Ray mechanism, native candidates, 
 
 ## 11. Inputs still needed
 
-1. Who takes lane A and lane B.
-2. The dates of the oral defenses.
-3. Whether the submission is a new GitHub issue or the existing one.
+1. The dates of the oral defenses.
+2. Whether the submission is a new GitHub issue or the existing one.
