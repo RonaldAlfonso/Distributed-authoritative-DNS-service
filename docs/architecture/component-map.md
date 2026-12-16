@@ -154,7 +154,8 @@ The [Ray dependency map](ray-dependency-map.md) section 6 lists everything Ray d
 | C4 `node-fsm` | `core/node.py`, `view.py` | `internal/node` |
 | C5 `repl-logic` | `core/raft.py`, `state.py`, `dedup.py` | `internal/raft`, `internal/state` |
 | C6 `store-format` | `core/store.py` | `internal/store` |
-| C7 `admin-core` | `core/admin.py`, `ops.py`, `auth.py`, `audit.py`, `canonical.py`, `httpwire.py` | `internal/admin` |
+| C7 `admin-core` | `core/admin.py`, `ops.py`, `auth.py`, `audit.py`, `httpwire.py` | `internal/admin` |
+| Canonical JSON (C6 and C7) | `core/canonical.py` | `internal/canonical`: its own package, as both the store and the admin core use it |
 | C8 `msg` | `core/msg.py` | `internal/msg` |
 | Ports | `ports/` | `internal/ports` (interfaces) |
 | A1 `dns-frontend` | `adapters/dns_frontend.py` | `internal/dnsserver` |
@@ -162,7 +163,8 @@ The [Ray dependency map](ray-dependency-map.md) section 6 lists everything Ray d
 | A5 `storage-fs` | `adapters/storage_fs.py` | `internal/fsstore` |
 | A6 `observability` | `adapters/observability.py`, `jsonl_sink.py`, `errorhook.py` | `internal/obs` |
 | T4 fault wrappers | `adapters/faults.py`, `filefaults.py` | `internal/faults` |
-| T1 to T3, T5, T6 | Golden vectors, `dig` conformance, scenarios, launcher, metrics | Unchanged: the Go tests read the same golden files, and the harness drives the Go node as a process |
+| T1 golden files | `tests/golden/` | Read by `internal/golden` (tests only) |
+| T2, T3, T5, T6 | `dig` conformance, scenarios, launcher, metrics | Unchanged: the Go tests read the same golden files, and the harness drives the Go node as a process |
 
 The Go core keeps the rules of ADR 0002: the packages of the core import no `net`, `os`, `time`, `math/rand` and no package of the adapters (checked by a test), and the module has no dependency outside the standard library.
 
