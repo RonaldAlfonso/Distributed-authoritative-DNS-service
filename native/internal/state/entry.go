@@ -145,7 +145,7 @@ func EntryFromJSON(raw any) (index, term uint64, c Command, err error) {
 		return index, term, Noop, nil
 	case KindOp:
 	default:
-		return 0, 0, Command{}, fmt.Errorf("unknown entry kind %s", ops.Repr(obj["k"]))
+		return 0, 0, Command{}, fmt.Errorf("unknown entry kind %s", canonical.Repr(obj["k"]))
 	}
 	if !keysAre(obj, "i", "t", "k", "id", "p", "at", "op") {
 		return 0, 0, Command{}, errors.New("an operation entry has the fields i t k id p at op")

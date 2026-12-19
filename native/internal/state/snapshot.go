@@ -79,7 +79,7 @@ func FromSnapshot(data []byte, cap, maxZones int) (*State, error) {
 		return nil, errors.New("a snapshot body has the fields version last_applied zones dedup")
 	}
 	if v, ok := body["version"].(int64); !ok || v != SnapshotVersion {
-		return nil, fmt.Errorf("snapshot version %s is not supported", ops.Repr(body["version"]))
+		return nil, fmt.Errorf("snapshot version %s is not supported", canonical.Repr(body["version"]))
 	}
 	lastApplied, ok := nonNegative(body["last_applied"])
 	if !ok {
