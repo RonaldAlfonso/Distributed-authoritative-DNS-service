@@ -1,4 +1,4 @@
-package ops
+package canonical
 
 import (
 	"fmt"

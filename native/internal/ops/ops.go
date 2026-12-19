@@ -128,7 +128,7 @@ func noSerial(rtype uint16, rdata []dns.Rdata) []dns.Rdata {
 func makePut(name dns.Name, rtype, ttl any, rdata []dns.Rdata) (Put, error) {
 	t, ok := isInt(rtype)
 	if !ok || !zone.Supported(t) {
-		return Put{}, fmt.Errorf("type %s is not supported", Repr(rtype))
+		return Put{}, fmt.Errorf("type %s is not supported", canonical.Repr(rtype))
 	}
 	l, ok := isInt(ttl)
 	if !ok {
@@ -148,7 +148,7 @@ func MakePut(name dns.Name, rtype uint16, ttl int64, rdata []dns.Rdata) (Put, er
 func makeDelete(name dns.Name, rtype any) (Delete, error) {
 	t, ok := isInt(rtype)
 	if !ok || !zone.Supported(t) {
-		return Delete{}, fmt.Errorf("type %s is not supported", Repr(rtype))
+		return Delete{}, fmt.Errorf("type %s is not supported", canonical.Repr(rtype))
 	}
 	return Delete{name, uint16(t)}, nil
 }
@@ -372,7 +372,7 @@ func itemFromJSON(raw any) (Item, error) {
 		}
 		t, ok := isInt(obj["type"])
 		if !ok || !zone.Supported(t) {
-			return nil, fmt.Errorf("type %s is not supported", Repr(obj["type"]))
+			return nil, fmt.Errorf("type %s is not supported", canonical.Repr(obj["type"]))
 		}
 		texts, ok := obj["rdata"].([]any)
 		if !ok || len(texts) < 1 || len(texts) > zone.MaxValuesPerRRset {
@@ -405,7 +405,7 @@ func itemFromJSON(raw any) (Item, error) {
 		}
 		return del, nil
 	default:
-		return nil, fmt.Errorf("unknown item kind %s", Repr(kind))
+		return nil, fmt.Errorf("unknown item kind %s", canonical.Repr(kind))
 	}
 }
 
@@ -421,7 +421,7 @@ func FromJSON(raw any) (*Operation, error) {
 		known = known || k == kind
 	}
 	if !known {
-		return nil, fmt.Errorf("unknown kind %s", Repr(obj["kind"]))
+		return nil, fmt.Errorf("unknown kind %s", canonical.Repr(obj["kind"]))
 	}
 	apex, err := nameOf(obj["zone"])
 	if err != nil {

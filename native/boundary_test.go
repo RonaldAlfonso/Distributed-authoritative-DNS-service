@@ -19,7 +19,7 @@ import (
 const module = "p18"
 
 // The portable core (C1 to C8, with the operations of C7 in their own package) and the ports.
-var core = []string{"dns", "canonical", "zone", "resolver", "node", "raft", "state", "store", "admin", "ops", "msg", "ports"}
+var core = []string{"dns", "canonical", "zone", "resolver", "node", "raft", "state", "store", "admin", "ops", "msg", "ports", "memfs"}
 
 // Imports the core may not use. A prefix ending in "/" forbids the package and everything under it.
 var forbidden = []string{
