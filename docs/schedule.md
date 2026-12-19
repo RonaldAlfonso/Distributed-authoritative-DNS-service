@@ -78,7 +78,7 @@ Each of these becomes detailed WPs when its design documents are closed.
 
 ### Second delivery (Go)
 
-Starts when the first delivery is accepted. The core (C1 to C8) is translated and must pass the same golden vectors and scenarios. The Ray adapters are replaced by our own runtime. See the component map for the part-by-part delta.
+Starts when the first delivery is accepted. The core (C1 to C8) is translated and must pass the same golden vectors and scenarios. The Ray adapters are replaced by our own runtime. See the component map for the part-by-part delta. Due on 2027-01-01: the whole service without Ray, in Go, and the architecture report. The plan, the oral defense and the rule of two failures at once are in [phase2-plan](phase2-plan.md).
 
 ### Progress on 2026-11-30
 
