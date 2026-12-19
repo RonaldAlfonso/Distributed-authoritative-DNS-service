@@ -464,6 +464,27 @@ func (n *Node) majorityAcked(now float64, window int64) bool {
 	return recent+1 >= n.Quorum
 }
 
+// --- what the node layer reads (node.py reads these attributes of RaftNode) ---------------------------
+
+// TermStartIndex is the index of the no-op entry of this leader's term: the leader is ready once it is committed.
+func (n *Node) TermStartIndex() uint64 { return n.termStartIndex }
+
+// LeaseUntil is the end of the lease a follower holds, and LeaderReady whether the leader that gave it said it was ready.
+func (n *Node) LeaseUntil() float64 { return n.leaseUntil }
+func (n *Node) LeaderReady() bool   { return n.leaderReady }
+
+// RestoreLease puts back the lease and readiness a node had before a frame that was no news (a repeated or late heartbeat).
+func (n *Node) RestoreLease(until float64, ready bool) { n.leaseUntil, n.leaderReady = until, ready }
+
+// AnnouncedCommit is the commit index the leader announced with its lease.
+func (n *Node) AnnouncedCommit() uint64 { return n.announcedCommit }
+
+// AckSentAt is when the message a peer last acknowledged was sent; ok is false if it has acknowledged nothing in this term.
+func (n *Node) AckSentAt(peer string) (float64, bool) {
+	t, ok := n.ackSentAt[peer]
+	return t, ok
+}
+
 // IsFresh: this node can prove it is current (DS-02 4.4).
 func (n *Node) IsFresh(now float64) bool {
 	if n.Role == Leader {
