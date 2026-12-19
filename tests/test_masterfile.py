@@ -273,6 +273,12 @@ class TextFormHelpersTest(unittest.TestCase):
                     again = masterfile.format_rdata(rtype, value)
                     self.assertEqual(self.rdata(rtype, again), value)
 
+    def test_ipv4_mapped_addresses_are_written_in_dotted_form_on_every_python(self):
+        """RFC 5952 section 5. Python patch releases before 2025 wrote ::ffff:102:304; the text must not depend on the release."""
+        self.assertEqual(masterfile.format_rdata(28, self.rdata(28, "::ffff:1.2.3.4")), "::ffff:1.2.3.4")
+        self.assertEqual(masterfile.format_rdata(28, self.rdata(28, "::ffff:c000:201")), "::ffff:192.0.2.1")
+        self.assertEqual(masterfile.format_rdata(28, self.rdata(28, "::1.2.3.4")), "::102:304")
+
     def test_relative_names_inside_rdata_use_the_origin(self):
         self.assertEqual(masterfile.format_rdata(15, self.rdata(15, "10 mail")), "10 mail.example.com.")
         self.assertEqual(masterfile.format_rdata(2, self.rdata(2, "ns1")), "ns1.example.com.")
