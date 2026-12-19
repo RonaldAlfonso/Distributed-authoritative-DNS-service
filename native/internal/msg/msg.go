@@ -20,12 +20,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"unicode/utf8"
 
 	"p18/internal/canonical"
+	"p18/internal/state"
 )
 
 const (
@@ -87,8 +89,8 @@ type VoteReply struct {
 }
 
 // Entry is one log entry as it travels: its index and term, and the other fields of DS-03 4.4 (k, id, p, at, op) as canonical JSON
-// values. What the command means belongs to the replicated state machine; this package checks the shape (CheckEntry) and, once the
-// state machine is in place, what CheckOperation says.
+// values. What the command means belongs to the replicated state machine; this package checks the shape (CheckEntry) and that the state
+// machine can read the operation.
 type Entry struct {
 	Index   uint64
 	Term    uint64
@@ -299,9 +301,18 @@ func isHex64(s string) bool {
 
 // --- entries ----------------------------------------------------------------------------------------
 
-// CheckOperation, when set, checks the operation of an "op" entry beyond its shape: an entry whose operation cannot be read drops the
-// frame (msg.py, _read_field). The replicated state machine sets it; until then only the shape is checked.
-var CheckOperation func(entry map[string]any) error
+// checkOperation checks the operation of an "op" entry beyond its shape, as the replicated state machine reads it: an entry whose
+// operation cannot be read drops the frame (msg.py, _read_field).
+func checkOperation(entry map[string]any) error {
+	_, _, command, err := state.EntryFromJSON(entry)
+	if err != nil {
+		return err
+	}
+	if command.Malformed != "" {
+		return errors.New(command.Malformed)
+	}
+	return nil
+}
 
 func intField(obj map[string]any, name string) (uint64, bool) {
 	v, ok := obj[name].(int64)
@@ -401,8 +412,8 @@ func checkEntryToSend(e Entry) error {
 	if err != nil {
 		return fmt.Errorf("an entry is (index, term, Command)")
 	}
-	if CheckOperation != nil && back.Command["k"] == "op" {
-		if err := CheckOperation(normalize(obj).(map[string]any)); err != nil {
+	if back.Command["k"] == "op" {
+		if err := checkOperation(normalize(obj).(map[string]any)); err != nil {
 			return fmt.Errorf("an entry is (index, term, Command)")
 		}
 	}
@@ -597,8 +608,8 @@ func readField(f field, value any) string {
 			if err != nil {
 				return fmt.Sprintf("entry %d: %s", i, err)
 			}
-			if CheckOperation != nil && e.Command["k"] == "op" {
-				if err := CheckOperation(raw.(map[string]any)); err != nil {
+			if e.Command["k"] == "op" {
+				if err := checkOperation(raw.(map[string]any)); err != nil {
 					return fmt.Sprintf("entry %d has an operation that cannot be read: %s", i, err)
 				}
 			}

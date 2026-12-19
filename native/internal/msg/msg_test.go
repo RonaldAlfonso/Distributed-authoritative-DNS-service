@@ -437,14 +437,7 @@ func TestEntriesDigestsAndSnapshotDataAreChecked(t *testing.T) {
 	}
 }
 
-func TestCheckOperationDropsAnEntryWhoseOperationCannotBeRead(t *testing.T) {
-	defer func() { CheckOperation = nil }()
-	CheckOperation = func(entry map[string]any) error {
-		if op, _ := entry["op"].(map[string]any); op["name"] == nil {
-			return fmt.Errorf("a put_rrset has a name")
-		}
-		return nil
-	}
+func TestAnEntryWhoseOperationCannotBeReadDropsTheFrame(t *testing.T) {
 	base := bodyOf(t, good(t))
 	e := base["entries"].([]any)[0].(map[string]any)
 	broken := with(e, "op", map[string]any{"kind": "put_rrset", "zone": "example.com."})
@@ -523,10 +516,11 @@ func TestTheEntriesOfOneMessageAreAtMostAMebibyte(t *testing.T) {
 	var entries []Entry
 	for i := 0; i < 64; i++ {
 		rdata := []any{}
-		for k := 0; k < 42; k++ {
-			rdata = append(rdata, strings.Repeat(fmt.Sprintf("%02x", 65+k), 201))
+		for k := 0; k < 42; k++ { // a TXT value of one string of 200 octets, as the Python test
+			rdata = append(rdata, "c8"+strings.Repeat(fmt.Sprintf("%02x", 65+k), 200))
 		}
 		e := entry(uint64(i+1), 1, fmt.Sprintf("t%d.example.com.", i), 1)
+		e.Command["op"].(map[string]any)["type"] = int64(16)
 		e.Command["op"].(map[string]any)["rdata"] = rdata
 		entries = append(entries, e)
 	}
