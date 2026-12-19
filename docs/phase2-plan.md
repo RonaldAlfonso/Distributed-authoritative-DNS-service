@@ -7,7 +7,7 @@
 | Date | 2026-12-15 |
 | Source of the requirements | The course site: [methodology](https://matcom.github.io/distributed-systems-2026/projects/methodology/), [schedule](https://matcom.github.io/distributed-systems-2026/course/schedule/), [P18](https://matcom.github.io/distributed-systems-2026/projects/p18-distributed-dns/). Read on 2026-12-15 |
 | Decided | On 2027-01-01 we hand in **the whole service without Ray, in Go**, and the architecture report. Go as in ADR 0002. Work is split in the two lanes of the [component map](architecture/component-map.md) section 4 |
-| Lanes | **Lane A** (DNS and administration): Ronald Alfonso Pérez. **Lane B** (distribution): Camilo Humberto Pérez Fleita. Decided on 2026-12-16 |
+| Lanes | **Lane A** (DNS and administration): Ronald Alfonso Pérez. **Lane B** (distribution): Camilo Humberto Pérez Fleita. Decided on 2026-12-16. On 2026-12-18 lane B took the parts the state machine is made of (C1, the zone model and hash of C2, the operations of C7), because none of them existed in Go yet: see section 4 |
 | Still unknown | The dates of the oral defenses (official exam timetable) |
 
 ## 1. What is due
@@ -74,8 +74,8 @@ Lines of Python that become Go (without tests):
 
 | Lane | Parts | Python lines |
 |------|-------|-------------:|
-| A, DNS and administration | C1 (`names`, `codec`, `dnscanon`), C2 (`zone`, `masterfile`, `zonestate`, `zonehash`), C3 (`resolver`), C7 (`admin`, `ops`, `auth`, `audit`, `canonical`, `httpwire`), A1, A4 | about 5 000 |
-| B, distribution | C8 (`msg`), C5 (`raft`, `state`, `dedup`), C6 (`store`), C4 (`node`, `view`), A5, A7 to A10, A12, T4 wrappers, A6 | about 5 700 |
+| A, DNS and administration | C2 (`masterfile`, `zonestate`), C3 (`resolver`), C7 (`admin`, `auth`, `audit`, `httpwire`), A1, A4 | about 3 000 |
+| B, distribution | C8 (`msg`), C5 (`raft`, `state`, `dedup`), C6 (`store`), C4 (`node`, `view`), A5, A7 to A10, A12, T4 wrappers, A6. Since Dec 18 also C1 (`names`, `codec`, `dnscanon`), C2 (`zone`, `zonehash`), C7 (`ops`) and `canonical` | about 7 700 |
 | Not translated | Scenario judge and metrics (`scenario*.py`), launcher, deploy, admin client, experiments: tools that drive the node from outside | |
 
 About 10 700 lines of Python, maybe 14 000 to 17 000 of Go, in 17 days for two people. That is possible only because nothing is designed during the port: the Python code is the specification, and a question is answered by reading it, not by deciding.
@@ -87,10 +87,10 @@ Each lane writes its tests first from the golden files and from the Python tests
 | Days | Lane A (DNS and administration), Ronald | Lane B (distribution), Camilo | Both |
 |------|---------------------------------|-----------------------|------|
 | Dec 15–16 | | | **G0.** `native/` Go module, package layout (component map 2.7), ports as interfaces, a Go job in CI, the boundary test for Go, a loader for the golden files. `--node-command` in `livecluster.py` and `deploy.py`. Defaults to 5 nodes |
-| Dec 16–18 | C1: names and codec; the 31 DNS vectors pass | C8: frames; the 11 frame vectors pass. Canonical JSON, which C8, C6 and C7 use (moved from lane A on Dec 16: the frames need it first) | |
-| Dec 18–20 | C2: zone, master file, zone states, zone hash | C5: Raft (`raft.py`) with Pre-Vote, leases, S and Q, on an in-memory network in a Go test | **Checkpoint Dec 20:** the vectors of C1 and C8 pass; Raft elects and replicates in a Go test |
-| Dec 20–22 | C3: resolver. A1: DNS over UDP and TCP with bounded workers; `dig` answers a static zone | C5: replicated state and deduplication (`state.py`, `dedup.py`). C6: log, snapshots, recovery; A5 on the file system | Report: sections 1 and 2 (section 8) |
-| Dec 22–25 | C7: operations, signed requests (the 3 auth vectors pass), audit, rate limits. A4: the HTTP/1.0 endpoint | C4: the node (`node.py`, `view.py`): regimes, founders, joining nodes, snapshot hand-off | **Checkpoint Dec 24:** three nodes in one Go test process accept a write and serve it by DNS |
+| Dec 16–18 | C1: names and codec; the 31 DNS vectors pass (taken by lane B on Dec 18, see Dec 18–20) | C8: frames; the 11 frame vectors pass. Canonical JSON, which C8, C6 and C7 use (moved from lane A on Dec 16: the frames need it first). **Done:** PR #122. C5 Raft, ahead of plan: PR #123 | |
+| Dec 18–20 | C2: master file, zone states | C5: replicated state and deduplication, with what it is made of: C1 names, codec and canonical forms, C2 zone model and hash, C7 operations. **Done:** PR #124. Then C6: log, snapshots, recovery; A5 on the file system | **Checkpoint Dec 20:** the vectors of C1 and C8 pass; Raft elects and replicates in a Go test |
+| Dec 20–22 | C3: resolver. A1: DNS over UDP and TCP with bounded workers; `dig` answers a static zone | C6 and A5, if not finished. C4: the node (`node.py`, `view.py`) | Report: sections 1 and 2 (section 8) |
+| Dec 22–25 | C7: signed requests (the 3 auth vectors pass), audit, rate limits, `admin`. A4: the HTTP/1.0 endpoint | C4: the node: regimes, founders, joining nodes, snapshot hand-off | **Checkpoint Dec 24:** three nodes in one Go test process accept a write and serve it by DNS |
 | Dec 25–27 | A13: failover in `admin_client.py` | A8 runtime, A9 transport (MAC before accept, idle limit), A7 node process with the same flags as `server.py`, A12 control channel, T4 fault wrappers | Report: section 3, each lane profiles its own components |
 | Dec 27–29 | | | **Integration.** Five Go processes form a group; the scenarios at level 3 run against them, the smoke set first and then all 36; `dig` conformance; the Docker image and the CI job on Go containers. **Checkpoint Dec 27:** a 5-node Go group survives a leader crash |
 | Dec 29–31 | Fix what the scenarios find | Fix what the scenarios find | Report: sections 4 and 5, checked against the events of a Go run of SC-14b; decision record and the seventeen decisions |

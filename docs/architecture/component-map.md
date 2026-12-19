@@ -154,7 +154,8 @@ The [Ray dependency map](ray-dependency-map.md) section 6 lists everything Ray d
 | C4 `node-fsm` | `core/node.py`, `view.py` | `internal/node` |
 | C5 `repl-logic` | `core/raft.py`, `state.py`, `dedup.py` | `internal/raft`, `internal/state` |
 | C6 `store-format` | `core/store.py` | `internal/store` |
-| C7 `admin-core` | `core/admin.py`, `ops.py`, `auth.py`, `audit.py`, `httpwire.py` | `internal/admin` |
+| C7 `admin-core` | `core/admin.py`, `auth.py`, `audit.py`, `httpwire.py` | `internal/admin` |
+| C7 operations | `core/ops.py` | `internal/ops`: its own package, as the state machine (C5) needs it and the admin core needs the state machine |
 | Canonical JSON (C6 and C7) | `core/canonical.py` | `internal/canonical`: its own package, as both the store and the admin core use it |
 | C8 `msg` | `core/msg.py` | `internal/msg` |
 | Ports | `ports/` | `internal/ports` (interfaces) |
