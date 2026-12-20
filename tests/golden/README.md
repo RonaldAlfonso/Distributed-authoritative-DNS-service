@@ -1,6 +1,6 @@
 # Golden vectors (T1)
 
-Byte-level cases shared by the Python and the Go versions. There are nine sets, each with a script that writes it and fails with `--check` when it is out of date:
+Byte-level cases shared by the Python and the Go versions. There are ten sets, each with a script that writes it and fails with `--check` when it is out of date:
 
 | File | What it fixes | Described in |
 |------|---------------|--------------|
@@ -13,6 +13,7 @@ Byte-level cases shared by the Python and the Go versions. There are nine sets, 
 | `node-traces.jsonl.gz` | Every call of the node simulator on a node core in five chaos runs (partitions, power cuts, retries, batches, reads, snapshots), with the actions it returned, for `native/internal/node` to replay | The docstring of `build_node_traces.py` |
 | `masterfile-cases.jsonl.gz` | Zone files (most of them damaged on purpose) and single names, rdata values and times in master-file text, with what `masterfile.py` gave, for `native/internal/zone` to replay | The docstring of `build_masterfile_cases.py` |
 | `resolver-cases.jsonl.gz` | Queries (clean, noisy, damaged and random) asked over UDP and TCP of views in every regime, with the bytes `resolver.py` answered, for `native/internal/resolver` to replay | The docstring of `build_resolver_cases.py` |
+| `admin-cases.jsonl.gz` | Request bodies, key files, signed requests, HTTP heads, audit records and audit files (most of them damaged on purpose) and zones as the interface shows them, with what `admin.py`, `auth.py`, `audit.py` and `httpwire.py` gave, for `native/internal/admin` to replay | The docstring of `build_admin_cases.py` |
 
 ## DNS answers
 
