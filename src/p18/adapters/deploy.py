@@ -4,6 +4,7 @@ One container per node, all on one user-defined Docker network, started with pla
 orchestrator: this module builds the ``docker`` command lines, and each of them can be read in ``docker ps`` and ``docker inspect``.
 
     python -m p18.adapters.deploy up                        # make keys, build the image, start 5 nodes (--nodes 3, 7 or 9)
+    python -m p18.adapters.deploy up --go                   # the same with the Go node (native/Dockerfile, image p18-node-go)
     python -m p18.adapters.deploy status                    # role, regime and term of each node, from its signed status
     python -m p18.adapters.deploy demo                      # create a zone through the leader and query every node
     python -m p18.adapters.deploy kill n2                   # docker kill: a crash. ``start n2`` brings it back with its data
@@ -269,10 +270,30 @@ def client(directory: str, node: dict, timeout: float = 4.0) -> AdminClient:
 # --- commands -------------------------------------------------------------------------------------------------------------
 
 
+DEFAULT_IMAGE = "p18-node:latest"
+GO_IMAGE = "p18-node-go:latest"
+
+
+def image_of(args) -> str:
+    """The image to run: the one asked for, or the default of the node chosen (``--go``: the Go node)."""
+    if getattr(args, "go", False) and args.image == DEFAULT_IMAGE:
+        return GO_IMAGE
+    return args.image
+
+
+def build_command(image: str, go: bool) -> list:
+    """The ``docker build`` of the node: the Python one from the root of the repository, the Go one from ``native/`` (its own Dockerfile, which
+    compiles the binary in a first stage and keeps only the binary). Both take the same command line (docs/architecture/node-process.md)."""
+    if go:
+        return ["build", "-t", image, "-f", str(repo_root() / "native" / "Dockerfile"), str(repo_root() / "native")]
+    return ["build", "-t", image, "-f", str(repo_root() / "Dockerfile"), str(repo_root())]
+
+
 def up(docker: Docker, directory: str, args, out) -> int:
     if os.path.exists(os.path.join(directory, STATE_FILE)):
         raise DeployError("%s already has a deployment: `status` shows it, `down` removes it" % directory)
-    state = make_state(args.name, args.image, args.nodes, args.listen, args.dns_port, args.admin_port)
+    state = make_state(args.name, image_of(args), args.nodes, args.listen, args.dns_port, args.admin_port)
+    state["go"] = bool(getattr(args, "go", False))
     docker.must("info", "--format", "{{.ServerVersion}}")
     os.makedirs(directory, exist_ok=True)
     make_keys(directory)
@@ -284,7 +305,7 @@ def up(docker: Docker, directory: str, args, out) -> int:
     # Always built: Docker's layer cache makes it quick when nothing changed, and an image older than the source is a node that is not the one in the repository.
     if not args.no_build or docker.call("image", "inspect", state["image"])[0] != 0:
         print("building %s ..." % state["image"], file=out, flush=True)
-        docker.must("build", "-t", state["image"], "-f", str(repo_root() / "Dockerfile"), str(repo_root()))
+        docker.must(*build_command(state["image"], state["go"]))
     if docker.call("network", "inspect", state["network"])[0] != 0:
         create_network(docker, state["network"], args.subnet, state["name"])
     started = []
@@ -457,7 +478,8 @@ def parser() -> argparse.ArgumentParser:
     u = commands.add_parser("up", help="make the keys, build the image, and start the nodes")
     u.add_argument("--nodes", type=int, default=5, help="the size of the group: 3, 5, 7 or 9 (default %(default)s: two nodes may fail at once and the group still writes)")
     u.add_argument("--name", default="p18", help="the name of the group, the prefix of the containers and of the network (default %(default)s)")
-    u.add_argument("--image", default="p18-node:latest")
+    u.add_argument("--image", default=DEFAULT_IMAGE)
+    u.add_argument("--go", action="store_true", help="the Go node (native/), image %s by default; `status` and `demo` need its administrative endpoint" % GO_IMAGE)
     u.add_argument("--no-build", action="store_true", help="use the image as it is if it exists (by default it is built again, which is quick if nothing changed)")
     u.add_argument("--listen", default="127.0.0.1", help="the host address the ports are published on (default %(default)s)")
     u.add_argument("--dns-port", type=int, default=5301, help="the host port of the first node's DNS, and the next ones after it (default %(default)s)")
@@ -472,7 +494,7 @@ def parser() -> argparse.ArgumentParser:
     lg = commands.add_parser("logs", help="what a node printed: its events, one JSON object per line")
     lg.add_argument("node")
     lg.add_argument("--tail", type=int, default=100)
-    commands.add_parser("build", help="build the image")
+    commands.add_parser("build", help="build the image").add_argument("--go", action="store_true", help="the image of the Go node")
     dm = commands.add_parser("demo", help="create a zone and two records through the leader and ask every node for them")
     dm.add_argument("--wait", type=int, default=30, help="seconds to wait for a leader and for each node to answer (default %(default)s)")
     return p
@@ -483,8 +505,10 @@ COMMANDS = {"up": up, "status": status, "down": down, "stop": control("stop"), "
 
 
 def build_image(docker: Docker, directory: str, args, out) -> int:
-    docker.must("build", "-t", "p18-node:latest", "-f", str(repo_root() / "Dockerfile"), str(repo_root()))
-    print("built p18-node:latest", file=out)
+    go = getattr(args, "go", False)
+    image = GO_IMAGE if go else DEFAULT_IMAGE
+    docker.must(*build_command(image, go))
+    print("built %s" % image, file=out)
     return 0
 
 
