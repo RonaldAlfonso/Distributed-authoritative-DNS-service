@@ -100,3 +100,8 @@ jobs:
       - name: The node builds
         working-directory: native
         run: go build -o bin/p18-node ./cmd/p18-node
+      - name: The live harness drives five Go nodes
+        env:
+          P18_NODE_COMMAND: native/bin/p18-node
+          PYTHONPATH: src
+        run: python3 -m unittest -v tests.test_go_live

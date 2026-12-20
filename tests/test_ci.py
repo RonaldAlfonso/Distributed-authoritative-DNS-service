@@ -53,7 +53,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertRegex(text, r'GO_SHA256: "[0-9a-f]{64}"')
         self.assertIn('https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz', text)
         self.assertIn('sha256sum -c -', text)
-        for command in ("gofmt -l .", "go vet ./...", "go test -race -count=1 ./...", "go build -o bin/p18-node ./cmd/p18-node"):
+        for command in ("gofmt -l .", "go vet ./...", "go test -race -count=1 ./...", "go build -o bin/p18-node ./cmd/p18-node",
+                        "P18_NODE_COMMAND: native/bin/p18-node", "python3 -m unittest -v tests.test_go_live"):
             self.assertIn(command, text)
         self.assertEqual(text.count("working-directory: native"), 3)
         self.assertNotIn("require", (ROOT / "native" / "go.mod").read_text(encoding="utf-8"), "the Go module uses the standard library only")

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"p18/internal/control"
 )
 
 func TestMain(m *testing.M) {
@@ -97,13 +99,108 @@ func TestADiskThatCannotBeTrustedIsStatus1(t *testing.T) {
 	}
 }
 
-func TestTheFaultsAndTheControlChannelAreNotBuiltYetAndSaySo(t *testing.T) {
+func controlArgs(t *testing.T, dir string) ([]string, string) {
+	token := filepath.Join(dir, "token")
+	os.WriteFile(token, []byte("0123456789abcdef0123"), 0o600)
+	return []string{"--id", "n1", "--data", dir, "--no-cluster-key", "--bootstrap", "--quiet", "--faults", "--control",
+		fmt.Sprintf("127.0.0.1:%d", freePort(t)), "--control-token-file", token, "--peer-listen", fmt.Sprintf("127.0.0.1:%d", freePort(t)),
+		"--dns", fmt.Sprintf("127.0.0.1:%d", freePort(t))}, "0123456789abcdef0123"
+}
+
+func TestAControlTokenThatOthersCanReadIsRefused(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "token"), []byte("0123456789abcdef0123"), 0o600)
-	status, stderr := exitStatus(t, nodeProcess("--id", "n1", "--data", dir, "--no-cluster-key", "--faults", "--control", "127.0.0.1:1",
-		"--control-token-file", filepath.Join(dir, "token")))
-	if status != 2 || !strings.Contains(stderr, "not built") {
+	args, _ := controlArgs(t, dir)
+	os.Chmod(filepath.Join(dir, "token"), 0o644)
+	status, stderr := exitStatus(t, nodeProcess(args...))
+	if status != 2 || !strings.Contains(stderr, "can be read by others") {
 		t.Fatalf("status %d, %q", status, stderr)
+	}
+}
+
+func TestTheControlChannelReadsPausesResumesAndStopsTheNode(t *testing.T) {
+	dir := t.TempDir()
+	args, token := controlArgs(t, dir)
+	cmd, ready, _ := start(t, dir, args...)
+	address := fmt.Sprintf("127.0.0.1:%d", int(ready["control"].(float64)))
+	call := func(name string, fields map[string]any) (any, error) {
+		return control.Call(address, token, name, 3*time.Second, fields)
+	}
+	if _, err := control.Call(address, "wrong token 0123456789", "stats", time.Second, nil); err == nil || err.Error() != "wrong token" {
+		t.Fatal("a wrong token was taken:", err)
+	}
+	var leader any
+	end := time.Now().Add(10 * time.Second)
+	for time.Now().Before(end) && leader == nil {
+		if s, err := call("status", map[string]any{"wait": 1}); err == nil {
+			leader = s.(map[string]any)["leader"]
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if leader != "n1" {
+		t.Fatal("the status never named a leader")
+	}
+	query := "00070100000100000000000003777777076578616d706c6503636f6d0000010001" // www.example.com A
+	seen, err := call("observe", map[string]any{"wire": query})
+	if err != nil || seen.(map[string]any)["regime"] != "fresh" || seen.(map[string]any)["reply"] == "" {
+		t.Fatal(seen, err)
+	}
+	if answer, err := call("fault", map[string]any{"command": map[string]any{"do": "pause"}}); err != nil || answer.(map[string]any)["paused"] != true {
+		t.Fatal(answer, err)
+	}
+	if seen, err := call("observe", map[string]any{"wire": query}); err != nil || seen != nil {
+		t.Fatal("a paused node answered a query:", seen, err)
+	}
+	if _, err := call("status", map[string]any{"wait": 0.3}); err == nil || !strings.HasPrefix(err.Error(), "NoAnswer") {
+		t.Fatal("a paused loop answered a read:", err)
+	}
+	if answer, _ := call("fault", map[string]any{"command": map[string]any{"do": "bogus"}}); answer.(map[string]any)["ok"] != false {
+		t.Fatal(answer)
+	}
+	call("fault", map[string]any{"command": map[string]any{"do": "resume"}})
+	if _, err := call("status", map[string]any{"wait": 2}); err != nil {
+		t.Fatal("the node did not go on after resume:", err)
+	}
+	stats, err := call("stats", nil)
+	if err != nil || stats.(map[string]any)["faults"] == nil || stats.(map[string]any)["disk"] == nil {
+		t.Fatal(stats, err)
+	}
+	call("stop", nil)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal("stop on the control channel is status 0:", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the node did not stop")
+	}
+}
+
+func TestACrashPointEndsTheProcessAsIfKilled(t *testing.T) {
+	dir := t.TempDir()
+	args, token := controlArgs(t, dir)
+	cmd, ready, _ := start(t, dir, args...)
+	address := fmt.Sprintf("127.0.0.1:%d", int(ready["control"].(float64)))
+	// the node of a group of one records its vote when it elects itself, an election timeout after it starts
+	answer, err := control.Call(address, token, "fault", 3*time.Second, map[string]any{"command": map[string]any{"do": "crash_at",
+		"point": "before_hardstate"}})
+	if err != nil || answer.(map[string]any)["armed"] != "before_hardstate" {
+		t.Fatal(answer, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 137 {
+			t.Fatal("the process did not end at the crash point:", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the crash point was never reached")
+	}
+	// what it had not written is not on its disk: a new process starts on it, with no vote recorded
+	if _, err := os.Stat(filepath.Join(dir, "store", "hardstate")); err == nil {
+		t.Fatal("the hard state was written although the trap was before it")
 	}
 }
 

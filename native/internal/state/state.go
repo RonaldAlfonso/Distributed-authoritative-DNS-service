@@ -329,3 +329,9 @@ func (s *State) replaceZones(change func(map[string]*zone.Zone)) {
 	s.zones = next
 	s.NewGeneration()
 }
+
+// ReplaceZoneForFaults puts z in place of the zone with its apex, without a new version and without the log: what a bad disk or a bug
+// could do. It is for fault injection only (adapters/faults.py, corrupt_record): the divergence check must find what it does.
+func (s *State) ReplaceZoneForFaults(z *zone.Zone) {
+	s.replaceZones(func(zones map[string]*zone.Zone) { zones[z.Apex.Key()] = z })
+}
