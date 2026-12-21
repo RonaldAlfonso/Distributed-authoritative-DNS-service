@@ -8,7 +8,7 @@ describes the Go service in [`native/`](../../native), which is the service hand
 |---|-------------------------|------|--------|
 | 1 | Service and guarantees | [1-service.md](1-service.md) | Written |
 | 2 | Architecture without Ray: nodes, processes, communication paths, what replaces each responsibility of Ray | [2-architecture.md](2-architecture.md) | Written |
-| 3 | Component profile, for every component | `3-components.md` | To write: each lane profiles the components it built |
+| 3 | Component profile, for every component | [3-components.md](3-components.md) | Written for the components of lane B; lane A writes C3, C7 admin core, A1 and A4 in the same form |
 | 4 | End-to-end operation: one `put_rrset` traced from the client to a `dig` on a follower | `4-operation.md` | To write, from a run of the Go nodes once the administrative endpoint is in |
 | 5 | Two failures and recovery: every pair of components, and one pair traced through failure and recovery | `5-failures.md` | To write, from the two-failure runs on Go containers |
 | | Decision record: the seventeen questions | [decisions.md](decisions.md) | Written |
