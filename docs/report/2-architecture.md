@@ -77,8 +77,8 @@ A node is one Go process, `p18-node`, built from the standard library only into 
 | 1, the loop | `internal/runtime` | The only one that calls the node core. Each turn it takes up to 64 frames, up to 32 requests (writes taken together are one batch: one write of the log, one frame to each peer), and a tick every 10 ms; it carries out the actions the core returns |
 | 1 per peer | `internal/runtime` | Sends that peer's frames from a queue of 64; a newer AppendEntries replaces one still waiting. A peer that is down or slow delays only its own queue |
 | 1 + 1 per connection | `internal/transport` | Accepts the peers' connections and reads length-prefixed frames into the inbox |
-| 1 + workers + 1 per connection | `internal/dnsserver` (lane A) | Reads DNS queries and answers them from the published view, never touching the loop |
-| HTTP workers | `internal/adminhttp` (lane A) | Check the signature and the grant, write the audit record, and wait for the loop's answer to a write or a read |
+| 1 UDP reader + 1 worker per CPU + 1 TCP acceptor + 1 per connection (≤ 16) | `internal/dnsserver` (lane A) | Reads DNS queries and answers them from the published view, never touching the loop; when the queue of datagrams is full the reader answers REFUSED at once |
+| 1 acceptor + 1 per connection until its head arrives (≤ 256) + 8 workers | `internal/adminhttp` (lane A) | A connection gets a worker only once its head has arrived. The worker checks the signature and the grant, waits for the loop's answer to a write or a read (at most 5 s for a read, then 503), and writes the audit record before it answers |
 | 1 at a time | `internal/runtime` | Encodes a snapshot off the loop, so a large state never stops the heartbeats |
 
 **The logic is a pure function.** The node core (`internal/node`) has no clock, no sockets, no goroutines and no disk of its own: it takes one
@@ -95,8 +95,8 @@ gives at the moment of the query.
 
 | From → to | Protocol | Authentication | Bounded by |
 |-----------|----------|----------------|------------|
-| DNS client → any node | DNS over UDP and TCP (RFC 1035, minimal EDNS) | none (public data) | a queue of datagrams answered REFUSED when full; 16 TCP connections, 4 per address, 2 s for the first byte |
-| Administrator → leader (any node for reads) | HTTP/1.0 and JSON | HMAC-SHA256 over method, path, time, key ID and body hash, within ±300 s; grants per zone; the answer is signed too | 256 requests queued, 100 writes a second, a block after 20 failures a minute from one address |
+| DNS client → any node | DNS over UDP and TCP (RFC 1035, minimal EDNS) | none (public data) | a queue of 1 024 datagrams, answered REFUSED at once when full; 16 TCP connections, 4 per address, 2 s for the first byte, 10 s idle or for one message |
+| Administrator → leader (any node for reads) | HTTP/1.0 and JSON | HMAC-SHA256 over method, path, time, key ID and body hash, within ±300 s; grants per zone; the answer is signed too | 8 workers and 32 connections queued, 256 connections waiting for their head, 32 per address (beyond any of them, 429 at once); 5 s for the head; a head of 16 KiB, a body of 256 KiB; 256 requests queued for the loop, 100 writes a second; a block of a minute after 20 failures a minute from one address |
 | Node → node | Our frames (`P18N` header, canonical JSON body, HMAC-SHA256 MAC) on TCP, each preceded by its length | the cluster key: a frame with a wrong MAC is dropped before it reaches the core | 1 MiB a frame; 64 connections; 64 frames queued per peer; 1024 frames in the inbox |
 | Node → its disk | files through the `FileStore` port | the files are the node's; their records carry a CRC-32 and the snapshots a SHA-256 | segments of 8 MiB, the two newest snapshots |
 | Test harness → node | the control channel: one JSON line per request on TCP | a token from a private file, compared in constant time | only with `--faults --control`; never in a deployment |
@@ -145,7 +145,7 @@ service is a fixed group of long-lived replicas with nothing to move, so placeme
 | | A5 disk; A6 events; A8 runtime; A9 transport | `internal/fsstore`, `internal/obs`, `internal/runtime`, `internal/transport` | B |
 | | A7 node process; A10 configuration | `cmd/p18-node`, `internal/config` | B |
 | Tests only | A12 control channel; T4 fault wrappers | `internal/control`, `internal/faults` | B |
-| Kept in Python | A11 launcher (`deploy.py`, `livecluster.py`), A13 admin client, the scenario harness | `src/p18/adapters` | |
+| Kept in Python | A11 launcher (`deploy.py`, `livecluster.py`), A13 admin client, the scenario harness | `src/p18/adapters` | A13: A |
 
 ## 2.6 How we know Ray did not come back
 

@@ -14,6 +14,7 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 |-------|------------|
 | The core: what the service decides | [C1 DNS data](#c1-dns-data-internaldns) · [C2 zones](#c2-zones-internalzone) · [C3 resolver](#c3-resolver-internalresolver) · [C4 node](#c4-node-internalnode) · [C5 Raft](#c5-raft-internalraft) · [C5 replicated state](#c5-replicated-state-internalstate) · [C6 store](#c6-store-internalstore) · [C7 operations](#c7-operations-internalops) · [C7 admin core](#c7-admin-core-internaladmin) · [C8 frames](#c8-frames-between-nodes-internalmsg-internalcanonical) |
 | The adapters: how it touches the world | [A1 DNS server](#a1-dns-server-internaldnsserver) · [A4 admin endpoint](#a4-administrative-endpoint-internaladminhttp) · [A5 disk](#a5-disk-internalfsstore) · [A6 events](#a6-events-and-errors-internalobs) · [A7 node process](#a7-node-process-cmdp18-node-and-a10-configuration-internalconfig) · [A8 runtime](#a8-runtime-internalruntime) · [A9 transport](#a9-transport-between-nodes-internaltransport) |
+| Outside the nodes, kept in Python | [A13 admin client](#a13-admin-client-p18adaptersadmin_client) |
 | For tests only | [A12 control channel](#a12-control-channel-internalcontrol) · [T4 fault wrappers](#t4-fault-wrappers-internalfaults) |
 
 ---
@@ -50,7 +51,18 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 
 ## C3 resolver (`internal/resolver`)
 
-*Profile written by lane A.* <!-- Ronald: the same fields, from internal/resolver/resolver.go and the 9 814 resolver cases. -->
+| Field | |
+|-------|-|
+| **Responsibility** | Answer one DNS query from the node's view: the bytes of a query and the time → the bytes of the response, or none |
+| **Placement** | Every node, on the goroutines of the DNS server (A1), each query on its own; it reads the published view and never the loop |
+| **Inputs → outputs** | The view (the zones, the time until which the node is current, the zones found divergent), the time of the node's clock, the bytes of a query and whether it came by UDP → the bytes of the response; nothing for a datagram shorter than a header or one that is itself a response. `Refused` builds, from the header alone, the REFUSED that A1 sends when its queue is full |
+| **Owned state** | None: the view and its zones are immutable |
+| **Dependencies** | C1, C2, the view of C4 |
+| **Protocol** | DNS, RFC 1035 and 2181, with negative answers as RFC 2308 says (the SOA, its TTL the smaller of its own and its MINIMUM), RFC 8020 (a name with names below it exists), EDNS(0) of RFC 6891 (version 0 only; this server announces 1 232 octets) and the extended errors of RFC 8914. A response fits in 512 octets over UDP, or in the size the client announced up to 1 232, and in 65 535 over TCP |
+| **How it decides** | **The regime first**, at the time of the query: Starting is SERVFAIL; a name outside every hosted zone is REFUSED; Expired, or a zone found divergent, is SERVFAIL; Fresh and Stale answer from the data. **Then the nearest hosted zone** answers with the record set, NODATA or NXDOMAIN. A CNAME is followed through the zones the node hosts, at most 16 links, and a loop is SERVFAIL; the addresses of NS and MX targets the node hosts go in the additional section. A response that does not fit loses its additional records first, then whole record sets from the end, and gets TC. The extended error (`node is starting`, `not authoritative for this name`, `zone data is not current`) is added only when the query carried an OPT record |
+| **Why** | Every answer must match the regime the node is in at that moment (C7), and beyond W a node must not answer from its data (C8): the regime is the contract made visible to a DNS client. A pure function of one immutable view lets every worker answer at once with no lock and never shows part of a change (C3, atomic versions); it is also what let the Go resolver be compared with the Python one byte for byte. Cutting whole record sets keeps a truncated answer correct, and TC sends the client to TCP |
+| **Own failure / a dependency's** | Bad input only: a message that cannot be read is FORMERR (NOTIMP for another opcode); a second or damaged OPT is FORMERR and a version above 0 is BADVERS; a zone transfer or a class other than IN is REFUSED. It never panics, whatever the bytes |
+| **Evidence** | 9 814 seeded queries (clean, noisy, damaged and random bytes) to seven zones and seven views in every regime get the same bytes in Go as in Python (`resolver-cases.jsonl.gz`); the 48 tests of `test_resolver.py` and the 31 golden DNS vectors, byte for byte; 4 mutations, each caught by 29 to 295 cases; fuzzing, 2.6 million runs |
 
 ## C4 node (`internal/node`)
 
@@ -129,7 +141,18 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 
 ## C7 admin core (`internal/admin`)
 
-*Profile written by lane A.* <!-- Ronald: requests and answers, signatures, the audit chain, the HTTP wire. -->
+| Field | |
+|-------|-|
+| **Responsibility** | The administrative interface as values: request bodies to operations and outcomes to answers; signed requests, the key file and its grants, the limit on failed authentications; the audit record and its chain; the HTTP/1.0 wire |
+| **Placement** | Every node, on the goroutines of the administrative endpoint (A4); the key file is read when the node starts |
+| **Inputs → outputs** | A request body → an operation (C7 operations) or the reason it is malformed; an outcome of the node → the status and body of DS-03 7.1; a zone → its JSON for `GET /v1/zones/{zone}`. A request (method, target, three headers, body), the keys and the time → the identity and the key, or `too_large`, `unauthenticated`, `bad_time`; an identity, a zone and a permission → allowed or not. The fields of a request and its answer → its audit line, chained to the line before. The bytes of a head → the head, or the status that refuses it |
+| **Owned state** | None of its own but the failures by address (`FailureLimit`, at most 4 096 addresses), a value the endpoint keeps and gives the time to |
+| **Dependencies** | C1, C7 operations, canonical JSON |
+| **Protocol** | DS-03 8. A request carries `X-P18-Key`, `X-P18-Time` and `X-P18-Signature`: an HMAC-SHA256 with the key over five lines (method, path and query, time, key ID, SHA-256 of the body). The answer carries `X-P18-Response-Signature`, an HMAC over the request's signature, the status and the hash of the answer. The key file, `admin-keys.json`, lists identities, each with keys of 32 random bytes and grants (`read`, `write`, `zone_admin`) on one zone or on `*`. An audit line is canonical JSON with its `seq` and `prev`, the SHA-256 of the line before. The wire is HTTP/1.0 (1.1 accepted), one request a connection, a head of at most 16 KiB and 64 headers, a body of at most 256 KiB |
+| **How it decides** | A request is checked in the order of DS-03 8.2: the size of the body, a known key ID, the signature (compared in constant time), then the time, which must be within 300 s of the node's clock. 20 failures in a minute from one address block it for a minute, answered `rate_limited` with no signature checked. A grant on a zone covers that zone only. The key file is refused whole at its first fault, with its place; a key ID or a secret that appears twice is a fault. A head with a repeated header, a bare line feed, a continued line or `Transfer-Encoding` is refused with the status that says why (400, 414, 417, 431, 501, 505) |
+| **Why** | A MAC per request needs no certificates. Every signed field has one form and none can hold a line feed, so two different requests never sign the same text; the answer is signed for one request, so an old answer cannot pass for a new one. A repeated header is refused rather than one of its values chosen, because the signature covers some headers and two values would be an ambiguity to exploit. A copy replayed within the window carries the same operation ID, which has one effect (C4). A key file refused whole means a typing mistake never leaves a node with permissions nobody meant |
+| **Own failure / a dependency's** | Bad input only, refused as a value in the words of the Python core. The audit chain shows a line changed, removed or inserted at the line after it; it is not signed, so it shows a casual change and not one by someone who controls the node, and it cannot show a change to the last line or lines cut from the end |
+| **Evidence** | 18 931 cases from the Python core (request bodies, key files, signed requests, HTTP heads, audit records and files, zones; most of them damaged on purpose) give the same results in Go, error texts included (`admin-cases.jsonl.gz`); the tests of `test_admin.py`, `test_auth.py`, `test_audit.py` and `test_httpwire.py`; the 3 golden signature vectors, also checked with `openssl`; 16 mutations caught; fuzzing of the head parser and of the audit chain |
 
 ## C8 frames between nodes (`internal/msg`, `internal/canonical`)
 
@@ -150,11 +173,33 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 
 ## A1 DNS server (`internal/dnsserver`)
 
-*Profile written by lane A.* <!-- Ronald: UDP reader, workers, queue, TCP limits, IP_PKTINFO, what it does when the view is not fresh. -->
+| Field | |
+|-------|-|
+| **Responsibility** | Serve DNS over UDP and TCP: read queries, have the resolver answer them, send the answers, and stay up under any load |
+| **Placement** | Every node: one UDP reader, a pool of workers (one per CPU), one TCP acceptor and one goroutine per TCP connection. It shares nothing with the loop but the published view |
+| **Inputs → outputs** | Datagrams and TCP messages → the answers of C3, sent from the address the query was sent to; counters for `/v1/metrics` (`Stats()`: answers by RCODE and with AA, datagrams and connections refused, errors) |
+| **Owned state** | The sockets, the queue of datagrams (1 024), the TCP connections and their number per address, the counters |
+| **Dependencies** | C3; the view the runtime (A8) publishes and the node's clock, read at each query |
+| **Protocol** | DNS over UDP, and over TCP with a two-octet length before each message and several messages on one connection (RFC 1035 4.2). On a socket bound to every address, the source of a reply is set from the packet information of its query (`IP_PKTINFO`, `IPV6_RECVPKTINFO`; R3.11), with the standard library only |
+| **How it decides** | **A full queue of datagrams** is answered REFUSED at once by the reader, from the header alone, and the reader goes on. **TCP** takes 16 connections, 4 per address, and closes the rest at once; a connection that sends nothing in 2 s, stays idle 10 s, or takes longer than that over one message is closed. **Each query** takes the view and the time when a worker picks it up, so it is answered in the regime the node is in at that moment. A node paused by a test answers nothing |
+| **Why** | A flood must cost the flooder, not the other clients: refusing at once keeps the reader and the memory bounded (C12, R3.12), and a slow TCP client holds only its own connection, never UDP. The workers really run in parallel (in Python they took turns on the interpreter lock), so there is one per CPU. A resolver ignores a reply that comes from another address than the one it asked, which is what the kernel may choose on a host with several addresses: hence the packet information |
+| **Own failure / a dependency's** | Nothing ends the service. A panic while answering is counted and answered SERVFAIL, so the client does not wait for nothing; an accept or a receive that fails (no descriptors left) is counted and tried again after a wait that doubles from 50 ms to 1 s; each failure goes to the node's error events (A6) |
+| **Evidence** | The tests of `test_frontend.py` and the conformance tests DNS-32 to DNS-35 and DNS-41, on real sockets; the Go server and the Python one, serving the same zone, give the same bytes to 221 queries over UDP and over TCP; `dig` against the binary; without the packet information 4 tests fail; the race detector, 12 runs in a row on 1, 2 and 4 CPUs |
 
 ## A4 administrative endpoint (`internal/adminhttp`)
 
-*Profile written by lane A.* <!-- Ronald: signed HTTP/1.0, workers, limits, audit, and the calls to Runtime.Admin and Runtime.Read. -->
+| Field | |
+|-------|-|
+| **Responsibility** | Serve the administrative interface over HTTP/1.0: check each request, hand writes and reads to the node, answer, and keep the audit file; build the metrics document |
+| **Placement** | Every node: an acceptor, one goroutine per connection until its head has arrived, and a pool of 8 workers. It reaches the loop only through the runtime (A8) |
+| **Inputs → outputs** | `GET /v1/status`, `/v1/metrics`, `/v1/zones`, `/v1/zones/{zone}`, `/v1/ops/{id}` and `POST /v1/ops` → JSON answers with the statuses of DS-03 7.1, signed when the request was; one line of `audit.log` per request; counters (`Stats()`) |
+| **Owned state** | The queue of connections (32) and the workers; the connections waiting for their head (at most 256, 32 per address); the failures by address (C7); the last 8 zone bodies, by zone, version, hash and regime; the audit file, its next `seq` and the hash of its last line |
+| **Dependencies** | C7 admin core and operations; the runtime through `Admin(op, id, principal, timeout)`, `Read(what, zone, id, timeout)`, `Stats()` and `StoppedReason()`; A5 for the audit file |
+| **Protocol** | The HTTP/1.0 subset and the signatures of C7, one request a connection. A write is answered with its outcome: accepted, rejected, refused (`not_leader` with the leader's ID, `no_leader`, `not_ready`, `rate_limited`) or unknown, which the client resolves by reading `/v1/ops/{id}`. 429 and 503 carry `Retry-After: 1`. Bodies are written as Python's `json.dumps` writes them, so they and their signatures are the Python node's, byte for byte |
+| **How it decides** | **In order:** an address blocked for its failures gets 429 before its body is read; the body must declare its length and fit in 256 KiB; then come the signature and the time, the grant on the zone, and only then the node. **A read the node cannot answer** within 5 s is 503 `the node did not answer`, never 404. **A stopped node** still answers its status, with the reason, and refuses zones and operations as `not_ready`. **The audit record** of a write or a refusal is flushed before the answer leaves, that of a read within a second; a request the server refuses before any handler (a head that is bad, too long or late, a connection turned away) is recorded too, at most 20 records a second, the next one saying how many were left out. **Overload:** a connection that finds the queue full, or 256 connections waiting for their heads, or 32 from its own address, gets 429 `rate_limited` at once; a head that has not arrived 5 s after the connection gets 408 |
+| **Why** | A 404 on an operation says "never accepted", and a client that reads it may send the change again under another ID: only a node that answered may say "not found" (C4). No answer leaves without its record, so every answered request is in the file; a crash between the two leaves a torn line, cut at the next start, of a request that was never answered. Refusals are recorded because they are what an attack looks like, but a flood of them must not become a flood of disk writes. Bounded workers and an explicit 429 turn overload into an answer (C12), and a 429 the server gives is not counted as a failure of the client |
+| **Own failure / a dependency's** | A panic in a handler is answered 500 with the type of the failure, recorded, and reported (A6). A record that cannot be written turns the answer into 500, and if the file cannot be put back to its last whole record every later request gets 500, since no answer may leave without its record. A head that comes slowly holds one of the 256 places for at most 5 s and never a worker; a body that stops for 10 s frees its worker. After an early answer the server lingers, so the client reads the answer and not a reset |
+| **Evidence** | 109 tests on real sockets, from `test_httpserve.py`, `test_httpserve_hardening.py`, `test_audit_log.py`, `test_admin_http.py`, `test_admin_auth_http.py` (SEC-01 to SEC-08), `test_admin_rate_limit.py` (SEC-09) and `test_admin_zone_cache.py`; 5 396 requests sent in order to 1 380 endpoints in front of a scripted node get the same status, headers, body, calls to the node and audit lines as in Python, byte for byte (`endpoint-cases.jsonl.gz`); 43 of 44 mutations caught (the other cannot change any answer); fuzzing, 4.3 million requests: never a 500, always one audit record |
 
 ## A5 disk (`internal/fsstore`)
 
@@ -230,6 +275,23 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 | **Why** | Without the first rule, the first frame after a peer restarted went to a dead connection and was lost; that frame is often a vote, and an election waited a whole timeout. `Send` never fails, because a network never promises delivery and Raft resends |
 | **Own failure / a dependency's** | Lost and dropped frames are counted; a receiver that panics keeps the connection; an accept that fails is retried after a wait that doubles up to a second |
 | **Evidence** | The first frame after a peer restarts arrives, five restarts in a row; 1 600 frames from 8 senders all arrive; each rule was removed in turn and a test failed |
+
+---
+
+## A13 admin client (`p18.adapters.admin_client`)
+
+| Field | |
+|-------|-|
+| **Responsibility** | Let a person administer the group: sign each request, believe no answer before its signature is checked, and find the node that can take the request, so that a write goes through when the node it was sent to, or the leader, has failed |
+| **Placement** | Outside the group: a command the administrator runs on any machine that reaches the administrative endpoints (`python3 -m p18.adapters.admin_client`). Kept in Python: it only speaks HTTP to the nodes, and the Go endpoint gives the answers of the Python one, byte for byte (A4) |
+| **Inputs → outputs** | The nodes of the group (`--node ID=HOST:PORT`, once per node), a credentials file with one key (made by `admin_keys.py`), and a command: `status`, `zones`, `zone NAME`, `op ID` or `submit ID OPERATION` → the verified answer as JSON on standard output; what each node said on standard error, when more than one was asked; exit 0 for a 2xx answer, 1 for any other verified answer, 2 when no answer could be trusted |
+| **Owned state** | The order in which to ask the nodes, which it learns as it goes: the node that decided the last write first, a node that could not answer last. Nothing on disk |
+| **Dependencies** | The A4 endpoint of each node; the signature scheme of C7 (`p18.core.auth`) |
+| **Protocol** | DS-03 7.1 and 8.2. Each attempt is signed with the time it is sent, and its answer must carry `X-P18-Response-Signature` for that very request. A write sends `{"id", "op"}`, the same body at every attempt |
+| **How it decides** | **A write** goes to the first node, and to the leader as soon as a node names it with `not_leader`. A leader named by an ID the client was not given cannot be asked, so that 421 is the answer unless another node is worth waiting for. **A node** that does not answer, whose answer cannot be trusted, or that cannot answer now (stopped, not ready, its loop did not answer) is left for the next one and goes last. **`no_leader`, `rate_limited` and Unknown** are tried again once every node has been asked, after a wait that doubles from 0.25 s to 2 s. **Any other answer is final**, and no other node is asked: accepted, rejected, and the refusals another node would repeat (`malformed`, `forbidden`, `unauthenticated`, `bad_time`, `id_reused`). **At the deadline** (60 s) it returns the last answer it could trust, or what each node said |
+| **Why** | The administrator should not need to know which node leads, and the leader can change at any moment. Sending a write again is safe only because every attempt carries the same operation ID: a node answers an ID it has seen with the outcome it recorded (C4, C5), so a write whose answer was lost is applied once. An answer that is not signed for this request is never believed, since anyone on the path could write a false "accepted". Waiting only after every node was asked keeps a change of leader short, and the doubling wait keeps a group in an election from being flooded |
+| **Own failure / a dependency's** | It fails alone. If the client dies during a write, the write was applied or it was not; the same command again, with the same ID, gives the recorded outcome. A node that is down, slow (`--timeout`, 15 s) or that sends an answer that cannot be trusted is skipped; when every node fails, the exit status is 2 and the client says what each one said. An Unknown at the deadline is printed as it is, and `op ID` resolves it |
+| **Evidence** | `test_admin_client.py`: unsigned, forged and replayed answers are refused. 20 tests of the failover: 14 against fake nodes that answer what each test says (signed), a node that never answers and a port where nothing listens, with a fake clock for the waits; 3 on three in-process nodes, where a write given to a follower reaches the leader, a write goes through after the leader is stopped, and the command line does the same; 3 of the list of nodes and of the arguments. 20 mutations, one per rule: each made a test fail |
 
 ---
 
