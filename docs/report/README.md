@@ -10,7 +10,7 @@ describes the Go service in [`native/`](../../native), which is the service hand
 | 2 | Architecture without Ray: nodes, processes, communication paths, what replaces each responsibility of Ray | [2-architecture.md](2-architecture.md) | Written |
 | 3 | Component profile, for every component | [3-components.md](3-components.md) | Written for the components of lane B; lane A writes C3, C7 admin core, A1 and A4 in the same form |
 | 4 | End-to-end operation: one `put_rrset` traced from the client to a `dig` on a follower | `4-operation.md` | To write, from a run of the Go nodes once the administrative endpoint is in |
-| 5 | Two failures and recovery: every pair of components, and one pair traced through failure and recovery | `5-failures.md` | To write, from the two-failure runs on Go containers |
+| 5 | Two failures and recovery: every pair of components, and one pair traced through failure and recovery | [5-failures.md](5-failures.md) | The pairs, their groups, how each is verified, and what is not covered: written. The traced pair: from a run of SC-14b on the Go processes once the administrative endpoint is in |
 | | Decision record: the seventeen questions | [decisions.md](decisions.md) | Written |
 
 ## Where the evidence is
