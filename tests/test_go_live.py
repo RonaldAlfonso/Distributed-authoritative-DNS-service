@@ -2,8 +2,9 @@
 command line, ready line and control channel (docs/architecture/node-process.md).
 
 It runs only when ``P18_NODE_COMMAND`` names the Go node (the CI job of the Go module sets it to ``native/bin/p18-node`` after it builds it):
-the suite on Python has no Go toolchain. What it checks needs no administrative endpoint, which the Go node does not have yet: elections,
-partitions, a pause, the crash and restart of the leader, and DNS answered in each regime.
+the suite on Python has no Go toolchain. It checks elections, partitions, a pause, the crash and restart of the leader, and DNS answered in
+each regime, on five nodes. The same job runs ``tests/test_livecluster.py`` on Go nodes too: signed writes through the administrative endpoint,
+retries, a follower that names the leader, disk faults and restarts.
 """
 import os
 import shutil

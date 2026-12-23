@@ -104,7 +104,23 @@ func controlArgs(t *testing.T, dir string) ([]string, string) {
 	os.WriteFile(token, []byte("0123456789abcdef0123"), 0o600)
 	return []string{"--id", "n1", "--data", dir, "--no-cluster-key", "--bootstrap", "--quiet", "--faults", "--control",
 		fmt.Sprintf("127.0.0.1:%d", freePort(t)), "--control-token-file", token, "--peer-listen", fmt.Sprintf("127.0.0.1:%d", freePort(t)),
-		"--dns", fmt.Sprintf("127.0.0.1:%d", freePort(t))}, "0123456789abcdef0123"
+		"--dns", fmt.Sprintf("127.0.0.1:%d", freePort(t)), "--admin", fmt.Sprintf("127.0.0.1:%d", freePort(t))}, "0123456789abcdef0123"
+}
+
+func TestTheAdministrativeEndpointNeedsKeysOffTheLoopbackAndAKeyFileOthersCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	base := []string{"--id", "n1", "--data", dir, "--no-cluster-key", "--bootstrap", "--quiet", "--peer-listen",
+		fmt.Sprintf("127.0.0.1:%d", freePort(t)), "--dns", fmt.Sprintf("127.0.0.1:%d", freePort(t))}
+	status, stderr := exitStatus(t, nodeProcess(append(base, "--admin", fmt.Sprintf("0.0.0.0:%d", freePort(t)))...))
+	if status != 2 || !strings.Contains(stderr, "loopback") {
+		t.Fatalf("no keys on 0.0.0.0: status %d, %q", status, stderr)
+	}
+	keys := filepath.Join(dir, "admin-keys.json")
+	os.WriteFile(keys, []byte(`{"keys": []}`), 0o644)
+	status, stderr = exitStatus(t, nodeProcess(append(base, "--admin-keys", keys, "--admin", fmt.Sprintf("0.0.0.0:%d", freePort(t)))...))
+	if status != 2 || !strings.Contains(stderr, "must be 0600") {
+		t.Fatalf("a key file others can read: status %d, %q", status, stderr)
+	}
 }
 
 func TestAControlTokenThatOthersCanReadIsRefused(t *testing.T) {
@@ -239,10 +255,11 @@ func start(t *testing.T, dir string, args ...string) (*exec.Cmd, map[string]any,
 
 func TestTheReadyLineIsWrittenAsTheHarnessReadsItAndSIGTERMIsStatus0(t *testing.T) {
 	dir := t.TempDir()
-	peerPort, dnsPort := freePort(t), freePort(t)
+	peerPort, dnsPort, adminPort := freePort(t), freePort(t), freePort(t)
 	cmd, ready, _ := start(t, dir, "--id", "n1", "--data", dir, "--no-cluster-key", "--bootstrap", "--quiet",
-		"--peer-listen", fmt.Sprintf("127.0.0.1:%d", peerPort), "--dns", fmt.Sprintf("127.0.0.1:%d", dnsPort))
-	if ready["node"] != "n1" || int(ready["peers"].(float64)) != peerPort || ready["dns"].([]any)[1].(float64) != float64(dnsPort) {
+		"--peer-listen", fmt.Sprintf("127.0.0.1:%d", peerPort), "--dns", fmt.Sprintf("127.0.0.1:%d", dnsPort), "--admin", fmt.Sprintf("127.0.0.1:%d", adminPort))
+	if ready["node"] != "n1" || int(ready["peers"].(float64)) != peerPort || ready["dns"].([]any)[1].(float64) != float64(dnsPort) ||
+		ready["admin"].([]any)[0] != "127.0.0.1" || ready["admin"].([]any)[1].(float64) != float64(adminPort) {
 		t.Fatal(ready)
 	}
 	end := time.Now().Add(10 * time.Second) // a group of one elects itself after one election timeout
@@ -279,7 +296,8 @@ func TestThreeProcessesElectALeaderAndAnotherAfterItIsKilled(t *testing.T) {
 	events := map[string]string{}
 	for _, id := range []string{"n1", "n2", "n3"} {
 		args := []string{"--id", id, "--cluster", "test", "--data", filepath.Join(root, id), "--cluster-key-file", key, "--bootstrap", "--quiet",
-			"--peer-listen", fmt.Sprintf("127.0.0.1:%d", ports[id]), "--dns", fmt.Sprintf("127.0.0.1:%d", freePort(t))}
+			"--peer-listen", fmt.Sprintf("127.0.0.1:%d", ports[id]), "--dns", fmt.Sprintf("127.0.0.1:%d", freePort(t)),
+			"--admin", fmt.Sprintf("127.0.0.1:%d", freePort(t))}
 		for other, port := range ports {
 			if other != id {
 				args = append(args, "--peer", fmt.Sprintf("%s=127.0.0.1:%d", other, port))

@@ -4,10 +4,15 @@ package runtime
 // answering DNS on its own port.
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -132,7 +137,7 @@ func (c *cluster) start(id string, founder bool) {
 		c.t.Fatal(err)
 	}
 	sender := transport.NewSender(addrs)
-	rt, err := Recover(cfg, files, sender, Options{DNSHost: "127.0.0.1"})
+	rt, err := Recover(cfg, files, sender, Options{DNSHost: "127.0.0.1", AdminHost: "127.0.0.1"})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -299,6 +304,94 @@ func TestTheGroupGoesOnWhenItsLeaderStopsAndTheNodeCatchesUpFromItsDisk(t *testi
 	rt := c.members[l].rt
 	if !waitFor(func() bool { return answers(dig(t, rt, "www.example.com."), 2) }, 5*time.Second) {
 		t.Fatal("the restarted node does not answer the change made while it was down")
+	}
+}
+
+// --- the administrative endpoint ----------------------------------------------------------------------
+
+// post sends an operation to the administrative endpoint of rt, unsigned (the endpoint listens on the loopback address without keys).
+func post(t *testing.T, rt *Runtime, opID string, op map[string]any) (int, map[string]any) {
+	data, _ := json.Marshal(map[string]any{"id": opID, "op": op})
+	return httpCall(t, rt, "POST", "/v1/ops", data)
+}
+
+func httpCall(t *testing.T, rt *Runtime, method, path string, body []byte) (int, map[string]any) {
+	t.Helper()
+	request, _ := http.NewRequest(method, "http://"+rt.AdminAddress()+path, bytes.NewReader(body))
+	client := http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, out
+}
+
+func TestAWriteOverHTTPOnTheLeaderIsAnsweredByEveryNodeOverDNSAndAudited(t *testing.T) {
+	c := newCluster(t, 3)
+	l := c.settle()
+	leader := c.members[l].rt
+	create := map[string]any{"kind": "create_zone", "zone": "example.com.", "ttl": 300, "ns": []any{"ns1"},
+		"soa": map[string]any{"mname": "ns1", "rname": "hostmaster", "refresh": "1h", "retry": "10m", "expire": "1d", "minimum": 120}}
+	put := map[string]any{"kind": "put_rrset", "zone": "example.com.", "name": "www", "type": "A", "ttl": 60, "rdata": []any{"10.0.0.1"}}
+	if status, body := post(t, leader, "z1", create); status != 200 || body["status"] != "accepted" {
+		t.Fatalf("%d %v", status, body)
+	}
+	if status, body := post(t, leader, "w1", put); status != 200 || body["status"] != "accepted" {
+		t.Fatalf("%d %v", status, body)
+	}
+	if status, body := post(t, leader, "w1", put); status != 200 || body["duplicate"] != true {
+		t.Fatalf("a retry over HTTP: %d %v", status, body)
+	}
+	for _, id := range c.ids {
+		rt := c.members[id].rt
+		if !waitFor(func() bool { return answers(dig(t, rt, "www.example.com."), 1) }, 5*time.Second) {
+			t.Fatalf("%s does not answer the change over DNS", id)
+		}
+		if id == l {
+			continue
+		}
+		if status, body := post(t, rt, "w2", put); status != 421 || body["code"] != "not_leader" || body["leader"] != l {
+			t.Fatalf("a follower: %d %v", status, body)
+		}
+		if !waitFor(func() bool {
+			status, body := httpCall(t, rt, "GET", "/v1/ops/w1", nil)
+			return status == 200 && body["status"] == "accepted"
+		}, 5*time.Second) {
+			t.Fatalf("%s cannot say what became of w1", id)
+		}
+	}
+	stats := leader.Stats()
+	if stats["admin_http"] == nil {
+		t.Fatal("the stats of the runtime do not count the endpoint")
+	}
+	if counters, _ := stats["node"].(map[string]any); counters == nil || counters["admin_appended"] == nil {
+		t.Fatalf("the stats do not carry the counters of the core, as the harness reads them: %v", stats["node"])
+	}
+	if d, _ := stats["dns"].(map[string]any); d == nil || d["queue_now"] == nil {
+		t.Fatalf("the DNS stats have no queue_now: %v", stats["dns"])
+	}
+	address := leader.AdminAddress()
+	c.halt(l)
+	data, err := os.ReadFile(filepath.Join(c.dirs[l], "audit.log"))
+	if err != nil || bytes.Count(data, []byte("\n")) < 3 || !bytes.Contains(data, []byte(`"w1"`)) {
+		t.Fatalf("the audit file of the leader: %v %q", err, data)
+	}
+	if conn, err := net.DialTimeout("tcp", address, time.Second); err == nil { // a stopped node releases its port
+		conn.Close()
+		t.Fatal("the endpoint still listens after Stop")
+	}
+}
+
+func TestWithoutKeysTheEndpointListensOnTheLoopbackOnly(t *testing.T) {
+	cfg := node.DefaultConfig("local", "n0", []string{"n1"}, 1)
+	if _, err := Recover(cfg, memfs.New(), transport.NewSender(nil), Options{AdminHost: "0.0.0.0"}); err == nil ||
+		!strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("%v", err)
 	}
 }
 

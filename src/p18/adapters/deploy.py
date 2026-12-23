@@ -479,7 +479,7 @@ def parser() -> argparse.ArgumentParser:
     u.add_argument("--nodes", type=int, default=5, help="the size of the group: 3, 5, 7 or 9 (default %(default)s: two nodes may fail at once and the group still writes)")
     u.add_argument("--name", default="p18", help="the name of the group, the prefix of the containers and of the network (default %(default)s)")
     u.add_argument("--image", default=DEFAULT_IMAGE)
-    u.add_argument("--go", action="store_true", help="the Go node (native/), image %s by default; `status` and `demo` need its administrative endpoint" % GO_IMAGE)
+    u.add_argument("--go", action="store_true", help="the Go node (native/), image %s by default" % GO_IMAGE)
     u.add_argument("--no-build", action="store_true", help="use the image as it is if it exists (by default it is built again, which is quick if nothing changed)")
     u.add_argument("--listen", default="127.0.0.1", help="the host address the ports are published on (default %(default)s)")
     u.add_argument("--dns-port", type=int, default=5301, help="the host port of the first node's DNS, and the next ones after it (default %(default)s)")
