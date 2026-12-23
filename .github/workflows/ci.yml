@@ -62,7 +62,7 @@ jobs:
         env:
           P18_DOCKER: "1"
         run: python3 -m unittest tests.test_deploy.DockerDeploymentTest -v
-      - name: Five Go containers survive two failures at once
+      - name: Five Go containers take writes and survive two failures at once
         env:
           P18_DOCKER: "1"
         run: python3 -m unittest tests.test_deploy.GoDockerDeploymentTest -v
@@ -104,8 +104,8 @@ jobs:
       - name: The node builds
         working-directory: native
         run: go build -o bin/p18-node ./cmd/p18-node
-      - name: The live harness drives five Go nodes
+      - name: The live harness drives Go nodes, writes included
         env:
           P18_NODE_COMMAND: native/bin/p18-node
           PYTHONPATH: src
-        run: python3 -m unittest -v tests.test_go_live
+        run: python3 -m unittest -v tests.test_go_live tests.test_livecluster

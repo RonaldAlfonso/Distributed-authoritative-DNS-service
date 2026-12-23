@@ -638,9 +638,10 @@ def roles(container):
 
 @unittest.skipUnless(os.environ.get("P18_DOCKER") == "1" and shutil.which("docker"), "set P18_DOCKER=1 with Docker running to start real containers")
 class GoDockerDeploymentTest(unittest.TestCase):
-    """Five containers of the Go node: they elect a leader, answer DNS on their published ports, and go on when two of them are killed at once,
-    the leader among them; the two come back on their files. ``status`` and ``demo`` need the administrative endpoint, which the Go node does not
-    have yet, so the leader is read from the events of each container."""
+    """Five containers of the Go node, driven as the Python ones are: ``demo`` writes a zone and two records through the leader's administrative
+    endpoint and every node answers them over DNS; two containers are killed at once, the leader among them; the other three elect another leader,
+    still answer, and take a new write; the two come back on their files and answer that write too. The leader is read from the events of each
+    container, so the test does not lean on the endpoint it checks."""
 
     def agreed(self, ids):
         seen = {roles("p18g-" + node) for node in ids}
@@ -655,7 +656,19 @@ class GoDockerDeploymentTest(unittest.TestCase):
             time.sleep(0.5)
         self.fail("%s did not agree on a leader" % ", ".join(ids))
 
-    def test_five_go_containers_survive_two_failures_at_once(self):
+    def wait_answer(self, port, name, address, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                reply = deploy.dig(port, name, timeout=2)
+            except OSError:
+                reply = None
+            if reply is not None and reply.header.rcode == 0 and reply.answers:
+                return ".".join(str(b) for b in reply.answers[0].rdata.address) == address and reply.header.aa
+            time.sleep(0.3)
+        return False
+
+    def test_five_go_containers_take_writes_and_survive_two_failures_at_once(self):
         directory = tempfile.mkdtemp(prefix="p18-docker-go-")
         self.addCleanup(lambda: shutil.rmtree(directory, ignore_errors=True))
         base = ["--dir", directory]
@@ -665,9 +678,10 @@ class GoDockerDeploymentTest(unittest.TestCase):
                          out.getvalue())
         ids = ["n1", "n2", "n3", "n4", "n5"]
         leader, term = self.wait_agreed(ids)
-        for index in range(5):  # every node answers DNS on its published port: REFUSED, as no zone exists yet
-            reply = deploy.dig(26301 + index, "example.test.", timeout=3)
-            self.assertEqual(reply.header.rcode, 5, index)
+        out = io.StringIO()
+        self.assertEqual(main(base + ["demo", "--wait", "40"], out=out, err=out), 0, out.getvalue())
+        for index, node in enumerate(ids):  # demo asked every node; ask again here, so the test says what it saw
+            self.assertTrue(self.wait_answer(26301 + index, "www." + deploy.ZONE, "192.0.2.10"), node)
         other = next(node for node in ids if node != leader)
         for victim in (leader, other):
             self.assertEqual(main(base + ["kill", victim], out=io.StringIO(), err=io.StringIO()), 0)
@@ -675,11 +689,17 @@ class GoDockerDeploymentTest(unittest.TestCase):
         new, new_term = self.wait_agreed(rest, not_leader=leader)
         self.assertGreater(new_term, term)
         for node in rest:
-            reply = deploy.dig(26301 + ids.index(node), "example.test.", timeout=3)
-            self.assertEqual(reply.header.rcode, 5, node)
+            self.assertTrue(self.wait_answer(26301 + ids.index(node), "www." + deploy.ZONE, "192.0.2.10"), node)
+        nodes = {n["id"]: dict(n, host="127.0.0.1") for n in deploy.load_state(directory)["nodes"]}
+        op = {"kind": "put_rrset", "zone": deploy.ZONE, "name": "after", "type": "A", "ttl": 60, "rdata": ["192.0.2.20"]}
+        answer, error = deploy.client(directory, nodes[new], timeout=10).submit("after-two-failures", op)
+        self.assertIsNotNone(answer, error)
+        self.assertEqual((answer.status, answer.body.get("status")), (200, "accepted"), answer.body)
         for victim in (leader, other):
             self.assertEqual(main(base + ["start", victim], out=io.StringIO(), err=io.StringIO()), 0)
         self.assertEqual(self.wait_agreed(ids)[0], new, "the two come back on their files and follow the new leader")
+        for victim in (leader, other):
+            self.assertTrue(self.wait_answer(26301 + ids.index(victim), "after." + deploy.ZONE, "192.0.2.20"), "%s has the write made while it was down" % victim)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"p18/internal/admin"
+	"p18/internal/adminhttp"
 	"p18/internal/dns"
 	"p18/internal/dnsserver"
 	"p18/internal/faults"
@@ -83,6 +85,14 @@ type Options struct {
 	// Faults, for a node that takes part in failure tests: they wrap the transport and the clock, and let the loop be paused. Without
 	// them none of that exists.
 	Faults *faults.Faults
+	// AdminHost is where the administrative endpoint (adminhttp, A4) listens, "" for no endpoint. Without AdminKeys it takes unsigned
+	// requests, so it must then be a loopback address (adminhttp refuses any other).
+	AdminHost string
+	AdminPort int
+	AdminKeys *admin.Keys
+	// AuditFiles keeps audit.log, one record per administrative request. Recover sets it to the node's own files when it is nil; with
+	// no files there is no audit file.
+	AuditFiles ports.FileStore
 }
 
 type arrival struct {
@@ -109,6 +119,8 @@ type Runtime struct {
 	admin    chan any
 	out      map[string]*outbound
 	dns      *dnsserver.Server
+	endpoint *adminhttp.Endpoint
+	audit    *adminhttp.AuditLog
 	files    ports.FileStore
 	view     atomic.Pointer[node.View]
 	stopCh   chan struct{}
@@ -142,6 +154,9 @@ func Recover(cfg node.Config, files ports.FileStore, transport Transport, opts O
 	restored, st, err := node.RebuildState(rec.Restored, rec.Snapshot)
 	if err != nil {
 		return nil, &RecoveryError{err.Error()}
+	}
+	if opts.AuditFiles == nil {
+		opts.AuditFiles = files // the audit file goes on the same disk as the store
 	}
 	r, err := New(cfg, rec.Store, transport, restored, st, rec.LastCurrentMs, rec.HasLastCurrentMs, opts)
 	if err != nil {
@@ -210,6 +225,26 @@ func New(cfg node.Config, storage node.Storage, transport Transport, restored ra
 		r.dns = dnsserver.New(opts.DNSHost, opts.DNSPort, func() *node.View { return r.view.Load() },
 			dnsserver.Options{Clock: r.clock, Paused: paused, OnError: r.ReportError})
 	}
+	if opts.AdminHost != "" {
+		var auditor adminhttp.Auditor
+		if opts.AuditFiles != nil {
+			audit, err := adminhttp.OpenAuditLog(opts.AuditFiles, cfg.NodeID, nil)
+			if err != nil { // a node that cannot keep its audit file must not take administrative requests
+				return nil, fmt.Errorf("the audit file cannot be opened: %w", err)
+			}
+			r.audit, auditor = audit, audit
+			for _, note := range audit.Notes() {
+				r.sink.Log(map[string]any{"event": "audit", "node": cfg.NodeID, "note": note})
+			}
+		}
+		wall := r.wall
+		endpoint, err := adminhttp.NewEndpoint(r, adminhttp.Options{Host: opts.AdminHost, Port: opts.AdminPort, Keys: opts.AdminKeys,
+			WallS: func() float64 { return wall() / 1000 }, Audit: auditor, OnError: r.ReportError})
+		if err != nil {
+			return nil, err
+		}
+		r.endpoint = endpoint
+	}
 	return r, nil
 }
 
@@ -232,6 +267,9 @@ func (r *Runtime) Start() error {
 			return err
 		}
 	}
+	if r.endpoint != nil {
+		r.endpoint.Start()
+	}
 	return nil
 }
 
@@ -247,6 +285,9 @@ func (r *Runtime) Stop() {
 	for _, o := range r.out {
 		o.stop()
 	}
+	if r.endpoint != nil {
+		r.endpoint.Stop()
+	}
 	if r.dns != nil {
 		r.dns.Stop()
 	}
@@ -257,6 +298,11 @@ func (r *Runtime) Stop() {
 		}
 	}
 	r.failPending()
+	if r.audit != nil {
+		if err := r.audit.Flush(); err != nil { // the records of reads not flushed yet: a stop is the last chance to make them durable
+			r.ReportError("runtime.audit_flush", err)
+		}
+	}
 	if closer, ok := r.files.(interface{ Close() error }); ok { // a store on the file system keeps descriptors open
 		if err := closer.Close(); err != nil {
 			r.ReportError("runtime.files_close", err)
@@ -282,6 +328,14 @@ func (r *Runtime) DNSAddress() string {
 	return r.dns.Addr().String()
 }
 
+// AdminAddress is where the administrative endpoint listens, "" for none.
+func (r *Runtime) AdminAddress() string {
+	if r.endpoint == nil {
+		return ""
+	}
+	return r.endpoint.Addr().String()
+}
+
 // Stats is the counters of the runtime and of its node (the stats of the control channel and of the status endpoint).
 func (r *Runtime) Stats() map[string]any {
 	r.mu.Lock()
@@ -299,6 +353,9 @@ func (r *Runtime) Stats() map[string]any {
 		"outbound_now": outbound}
 	if r.dns != nil {
 		out["dns"] = r.dns.Stats()
+	}
+	if r.endpoint != nil {
+		out["admin_http"] = r.endpoint.Stats() // requests served and refused, connections turned away, workers busy, requests waiting
 	}
 	if r.faults != nil {
 		out["faults"] = r.faults.State()

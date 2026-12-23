@@ -8,8 +8,8 @@
 // SERVFAIL, and it exits with status 1 when it is stopped. The events go to <data>/events.jsonl and to standard output.
 //
 // For failure tests only, --faults, --control and --control-token-file start the node with fault injection and the control channel. A
-// node started without them takes no fault and opens no such port. Not built here yet: the administrative endpoint (A4, lane A), which
-// takes the --admin and --admin-keys flags; the ready line says "admin": null.
+// node started without them takes no fault and opens no such port. The administrative endpoint (A4, adminhttp) listens on --admin; with
+// --admin-keys it takes signed requests only, and without them it must listen on a loopback address. The ready line gives its address.
 package main
 
 import (
@@ -26,6 +26,8 @@ import (
 	"syscall"
 	"time"
 
+	"p18/internal/admin"
+	"p18/internal/adminhttp"
 	"p18/internal/config"
 	"p18/internal/control"
 	"p18/internal/dns"
@@ -150,6 +152,13 @@ func build(n config.Node) (*process, error) {
 			return nil, &startError{2, err.Error()}
 		}
 	}
+	var adminKeys *admin.Keys
+	if n.AdminKeys != "" {
+		var err error
+		if adminKeys, err = adminhttp.LoadKeys(n.AdminKeys); err != nil {
+			return nil, &startError{2, err.Error()}
+		}
+	}
 	peers := map[string]string{}
 	for id, address := range n.Peers {
 		peers[id] = net.JoinHostPort(address.Host, strconv.Itoa(address.Port))
@@ -188,7 +197,7 @@ func build(n config.Node) (*process, error) {
 	sender := transport.NewSender(peers)
 	cfg := nodeConfig(n, key)
 	rt, err := runtime.Recover(cfg, metered, sender, runtime.Options{Sink: sink, DNSHost: n.DNS.Host, DNSPort: n.DNS.Port,
-		SegmentSize: n.FileOptions["segment_size"], Faults: injected})
+		SegmentSize: n.FileOptions["segment_size"], Faults: injected, AdminHost: n.Admin.Host, AdminPort: n.Admin.Port, AdminKeys: adminKeys})
 	if err != nil {
 		disk.Close()
 		var rerr *runtime.RecoveryError
@@ -262,16 +271,25 @@ func handlers(rt *runtime.Runtime, stop chan struct{}) map[string]control.Handle
 
 // readyLine is the line the harness waits for: a JSON object with sorted keys, written as Python's json.dumps writes it, so that the
 // text "event": "ready" is found as it is.
-func readyLine(id string, peerPort int, dnsAddress string, controlPort int) string {
-	host, port, _ := net.SplitHostPort(dnsAddress)
-	dnsPort, _ := strconv.Atoi(port)
-	hostJSON, _ := json.Marshal(host)
+func readyLine(id string, peerPort int, dnsAddress, adminAddress string, controlPort int) string {
 	idJSON, _ := json.Marshal(id)
 	channel := ""
 	if controlPort > 0 {
 		channel = fmt.Sprintf(`"control": %d, `, controlPort)
 	}
-	return fmt.Sprintf(`{"admin": null, %s"dns": [%s, %d], "event": "ready", "node": %s, "peers": %d}`, channel, hostJSON, dnsPort, idJSON, peerPort)
+	return fmt.Sprintf(`{"admin": %s, %s"dns": %s, "event": "ready", "node": %s, "peers": %d}`, addressJSON(adminAddress), channel,
+		addressJSON(dnsAddress), idJSON, peerPort)
+}
+
+// addressJSON is an address as Python writes list(address): ["host", port], or null for none.
+func addressJSON(address string) string {
+	host, port, err := net.SplitHostPort(address)
+	if address == "" || err != nil {
+		return "null"
+	}
+	number, _ := strconv.Atoi(port)
+	hostJSON, _ := json.Marshal(host)
+	return fmt.Sprintf("[%s, %d]", hostJSON, number)
 }
 
 func run(args []string) int {
@@ -306,7 +324,7 @@ func run(args []string) int {
 		p.control.Start()
 		controlPort = p.control.Addr().(*net.TCPAddr).Port
 	}
-	fmt.Println(readyLine(n.ID, p.server.Addr().(*net.TCPAddr).Port, p.runtime.DNSAddress(), controlPort))
+	fmt.Println(readyLine(n.ID, p.server.Addr().(*net.TCPAddr).Port, p.runtime.DNSAddress(), p.runtime.AdminAddress(), controlPort))
 	code, said := 0, false
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
