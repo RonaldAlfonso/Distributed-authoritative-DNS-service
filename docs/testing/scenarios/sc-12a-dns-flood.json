@@ -52,7 +52,7 @@
       "check": "flood",
       "node": "$follower",
       "kind": "dns",
-      "refused_at_least": 1
+      "silent_at_most": 1024
     },
     {
       "check": "probes",

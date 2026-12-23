@@ -150,6 +150,21 @@ class FloodChecksTest(unittest.TestCase):
         self.assertIn("no admin flood", self.run_check({**check, "kind": "admin"}, floods=[flood]).detail)
 
 
+    def test_the_node_must_answer_what_it_read_whether_or_not_it_refused(self):
+        """SC-12a: a node fast enough to answer the whole flood refuses nothing, and is right. What it must not do is read a query and
+        leave it with no answer: an answer or a REFUSED is sent for each, but for the queries still in its queue when it was counted."""
+        flood = {"t": 10, "do": "flood", "node": "n1", "kind": "dns", "sent": 5000, "refused_by_node": 0, "read_by_node": 4800, "answered_by_node": 4800}
+        check = {"check": "flood", "node": "n1", "kind": "dns", "silent_at_most": 0}
+        result = self.run_check(check, floods=[flood])
+        self.assertTrue(result.ok, result.detail)
+        self.assertIn("read 4800 and left 0", result.detail)
+        self.assertFalse(self.run_check(check, floods=[{**flood, "answered_by_node": 4700}]).ok)
+        self.assertTrue(self.run_check({**check, "silent_at_most": 100}, floods=[{**flood, "answered_by_node": 4700}]).ok)
+        self.assertFalse(self.run_check({**check, "refused_at_least": 1}, floods=[flood]).ok, "both bounds are checked when both are given")
+        old = {k: v for k, v in flood.items() if k not in ("read_by_node", "answered_by_node")}
+        self.assertIn("did not record", self.run_check(check, floods=[old]).detail)
+
+
 class AssertionChecksTest(unittest.TestCase):
     """The checks added for the assertions of SC-02, 03 and 05, on histories made by hand."""
 

@@ -561,7 +561,18 @@ def _check_flood(h, check, found):
     if not floods:
         return False, "no %s flood of %s ran" % (kind, node)
     refused = sum(f.get("refused_by_node", 0) for f in floods)
-    return refused >= check["refused_at_least"], "%d requests refused by %s (%d sent)" % (refused, node, sum(f.get("sent", 0) for f in floods))
+    detail = "%d requests refused by %s (%d sent)" % (refused, node, sum(f.get("sent", 0) for f in floods))
+    ok = refused >= check.get("refused_at_least", 0)
+    if "silent_at_most" in check:
+        # A query the node read and neither answered nor refused. Those still in its bounded queue when the counters were read are
+        # counted too, so the bound to give is the size of that queue.
+        if any("read_by_node" not in f for f in floods):
+            return False, detail + "; the flood did not record what the node read and answered"
+        read = sum(f["read_by_node"] for f in floods)
+        silent = sum(f["read_by_node"] - f["answered_by_node"] for f in floods)
+        ok = ok and silent <= check["silent_at_most"]
+        detail += "; it read %d and left %d with no answer, at most %d allowed" % (read, silent, check["silent_at_most"])
+    return ok, detail
 
 
 _CHECKS = {

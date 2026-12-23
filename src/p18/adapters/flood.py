@@ -37,9 +37,17 @@ print(sent)
 """
 
 HTTP_FLOODER = r"""
-import json, socket, sys, threading, time
+import hashlib, hmac, json, socket, sys, threading, time
 port, seconds, rate, zone = int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 threads, counts, lock = int(sys.argv[5]), {}, threading.Lock()
+key_id, secret = (sys.argv[6], bytes.fromhex(sys.argv[7])) if len(sys.argv) > 7 else (None, None)
+def signed(body):
+    # The headers of a signed request (DS-03 8.2, auth.request_signature): an HMAC-SHA256 under the secret of five lines.
+    if key_id is None:
+        return ""
+    now = "%d" % int(time.time())
+    text = "\n".join(("POST", "/v1/ops", now, key_id, hashlib.sha256(body).hexdigest())).encode("ascii")
+    return "X-P18-Key: %s\r\nX-P18-Time: %s\r\nX-P18-Signature: %s\r\n" % (key_id, now, hmac.new(secret, text, hashlib.sha256).hexdigest())
 end = time.monotonic() + seconds
 def work(k):
     n = 0
@@ -55,7 +63,7 @@ def work(k):
         try:
             sock = socket.create_connection(("127.0.0.1", port), timeout=3)
             data = body.encode()
-            sock.sendall(("POST /v1/ops HTTP/1.0\r\nHost: flood\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(data)).encode() + data)
+            sock.sendall(("POST /v1/ops HTTP/1.0\r\nHost: flood\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n%s\r\n" % (len(data), signed(data))).encode() + data)
             status = int(sock.recv(64).split()[1])
             sock.close()
         except Exception:
@@ -73,9 +81,14 @@ def start_dns_flood(port: int, seconds: float, rate: int, query: bytes) -> subpr
     return subprocess.Popen([sys.executable, "-c", DNS_FLOODER, str(port), str(seconds), str(rate), query.hex()], stdout=subprocess.PIPE, text=True)
 
 
-def start_admin_flood(port: int, seconds: float, rate: int, zone: str) -> subprocess.Popen:
+def start_admin_flood(port: int, seconds: float, rate: int, zone: str, credentials: tuple[str, bytes] | None = None) -> subprocess.Popen:
+    """``credentials`` (key ID, secret) signs every request, as an administrator who sends too much: the flood then reaches the queue of
+    the node and its limit on writes. Without them every request is refused at the door, unauthenticated, and after 20 of them the
+    endpoint refuses the address of the flood for a minute (DS-03 8.6), with every other client on that address."""
     threads = max(16, min(512, rate // 2))  # enough requests in flight to fill the queue of the node when it falls behind
-    return subprocess.Popen([sys.executable, "-c", HTTP_FLOODER, str(port), str(seconds), str(rate), zone, str(threads)], stdout=subprocess.PIPE, text=True)
+    extra = [credentials[0], credentials[1].hex()] if credentials is not None else []
+    return subprocess.Popen([sys.executable, "-c", HTTP_FLOODER, str(port), str(seconds), str(rate), zone, str(threads)] + extra, stdout=subprocess.PIPE,
+                            text=True)
 
 
 def finish(process: subprocess.Popen, timeout: float) -> str:

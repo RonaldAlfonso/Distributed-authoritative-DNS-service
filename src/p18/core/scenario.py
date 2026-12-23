@@ -80,7 +80,8 @@ CHECKS = {
     "propagation": ({"p99_ms"}, set()),  # from Accepted to visible on every node (SOA polled by the load): p99 at most this
     "stopped": ({"node"}, {"reason"}),  # the node stopped itself while it ran, with a reason that contains this text
     "refused_to_start": ({"node", "code"}, set()),  # the node did not start on its damaged files, with this reason (SC-09)
-    "flood": ({"node", "kind", "refused_at_least"}, set()),  # level 3: the node itself refused that many requests of the flood
+    # level 3: the node itself refused that many requests of the flood, or left at most that many of the queries it read with no answer
+    "flood": ({"node", "kind"}, {"refused_at_least", "silent_at_most"}),
 }
 LOAD_FIELDS = ({"writes_per_s", "queries_per_s", "names"}, {"zone", "pairs", "node", "watch", "soa_only", "until_ms"})
 
@@ -275,8 +276,14 @@ def _check(obj, nodes: int, end: int, where: str):
             return "%s: give at_least or at_most, as counts" % where
     if kind == "refused_to_start" and not (isinstance(obj["code"], str) and obj["code"]):
         return "%s: code is the reason the store gives, such as damaged_log" % where
-    if kind == "flood" and not _int(obj["refused_at_least"], 0):
-        return "%s: refused_at_least is a count" % where
+    if kind == "flood":
+        given = [k for k in ("refused_at_least", "silent_at_most") if k in obj]
+        if not given:
+            return "%s: give refused_at_least or silent_at_most" % where
+        if not all(_int(obj[k], 0) for k in given):
+            return "%s: refused_at_least and silent_at_most are counts" % where
+        if "silent_at_most" in obj and obj["kind"] != "dns":
+            return "%s: silent_at_most is for a dns flood: it counts the queries the node read and did not answer" % where
     return None
 
 
