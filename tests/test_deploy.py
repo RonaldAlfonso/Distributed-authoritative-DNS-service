@@ -3,6 +3,7 @@
 No container is started here. The real thing, with Docker, is ``DockerDeploymentTest`` at the end, which runs only with ``P18_DOCKER=1``.
 """
 import ast
+import contextlib
 import io
 import json
 import os
@@ -64,7 +65,7 @@ class FakeDocker:
 
 
 def args(**overrides):
-    base = dict(name="p18", image="p18-node:latest", nodes=3, listen="127.0.0.1", dns_port=5301, admin_port=8801, subnet=None, no_build=False, go=False)
+    base = dict(name="p18", image=None, nodes=3, listen="127.0.0.1", dns_port=5301, admin_port=8801, subnet=None, no_build=False, go=False, python=False)
     base.update(overrides)
     return type("Args", (), base)()
 
@@ -240,9 +241,9 @@ class UpTest(Case):
         key = read(os.path.join(self.dir, "keys", "cluster.key")).strip()
         self.assertEqual(len(bytes.fromhex(key)), 32)
 
-    def test_go_builds_the_go_node_from_native_and_runs_it_with_the_same_command_line(self):
+    def test_by_default_it_builds_the_go_node_from_native_and_runs_it_with_the_same_command_line(self):
         docker = FakeDocker()
-        self.assertEqual(self.up(docker, go=True), 0)
+        self.assertEqual(self.up(docker), 0)
         build = next(call for call in docker.calls if call[0] == "build")
         self.assertEqual(build[:2], ["build", "-t"])
         self.assertEqual(build[2], deploy.GO_IMAGE)
@@ -255,9 +256,14 @@ class UpTest(Case):
             self.assertEqual(call[at + 1:at + 3], ["--id", call[call.index("--hostname") + 1]])
             self.assertIn("--cluster-key-file", call)
 
-    def test_an_image_given_by_name_is_kept_with_go(self):
-        self.assertEqual(deploy.image_of(args(go=True, image="mine:1")), "mine:1")
-        self.assertEqual(deploy.image_of(args(go=False)), deploy.DEFAULT_IMAGE)
+    def test_the_go_node_is_the_default_and_an_image_given_by_name_is_kept(self):
+        self.assertEqual(deploy.image_of(args()), deploy.GO_IMAGE)
+        self.assertEqual(deploy.image_of(args(go=True)), deploy.GO_IMAGE)
+        self.assertEqual(deploy.image_of(args(python=True)), deploy.PYTHON_IMAGE)
+        self.assertEqual(deploy.image_of(args(image="mine:1")), "mine:1")
+        self.assertEqual(deploy.image_of(args(python=True, image="mine:1")), "mine:1")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):  # one node or the other, not both
+            deploy.parser().parse_args(["up", "--go", "--python"])
 
     def test_only_the_up_of_a_new_group_starts_founders(self):
         docker = FakeDocker()
@@ -342,9 +348,9 @@ class UpTest(Case):
         self.up(docker, no_build=True)
         self.assertIn("build", docker.verbs(), "no image to use: it is built")
 
-    def test_the_build_uses_the_dockerfile_of_the_repository_and_the_repository_as_context(self):
+    def test_with_python_the_build_uses_the_dockerfile_of_the_repository_and_the_repository_as_context(self):
         docker = FakeDocker()
-        self.up(docker)
+        self.up(docker, python=True)
         build = next(c for c in docker.calls if c[0] == "build")
         self.assertEqual(build, ["build", "-t", "p18-node:latest", "-f", str(ROOT / "Dockerfile"), str(ROOT)])
 
@@ -597,7 +603,8 @@ class DockerDeploymentTest(unittest.TestCase):
         base = ["--dir", directory]
         out = io.StringIO()
         self.addCleanup(lambda: main(base + ["down", "--purge"], out=io.StringIO(), err=io.StringIO()))
-        self.assertEqual(main(base + ["up", "--nodes", "3", "--name", "p18t", "--dns-port", "25301", "--admin-port", "28801"], out=out, err=out), 0, out.getvalue())
+        self.assertEqual(main(base + ["up", "--python", "--nodes", "3", "--name", "p18t", "--dns-port", "25301", "--admin-port", "28801"], out=out, err=out), 0,
+                         out.getvalue())
         out = io.StringIO()
         self.assertEqual(main(base + ["demo", "--wait", "40"], out=out, err=out), 0, out.getvalue())
         self.assertEqual(out.getvalue().count("192.0.2.10"), 3)
