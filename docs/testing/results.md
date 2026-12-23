@@ -414,3 +414,37 @@ These runs are of `main` at `32e1944` (the commit that each section names) with 
 - **EXP-4 on the simulator** does not meet the threshold on 3 nodes, as on 2026-11-21 and 22: p99 3.0 s with the limit at 2.5 s, over 1000 kills, and a worst case of 4.3 s (4.0 s on 2026-11-21). On 5 nodes p99 is 2.5 s and it passes. It is the tail of split votes that the notes of 2026-11-21 explain and the decision of 2026-11-22 accepts. The numbers are the same as then.
 - **EXP-1 on the simulator.** All four rows pass, with 20 runs of 120 s each and no change left unseen.
 - **Not run again.** The 5 of 5 runs of every scenario of the acceptance of 2026-11-22: each scenario ran once at level 3 in the third run of the set, and the first two runs are described above.
+
+## The scenarios on the Go node, 2026-12-23
+
+Every scenario file at level 3, on five or three processes of the Go node (`native/bin/p18-node`), judged by the same harness and the same
+checks as the Python node:
+
+    cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
+    PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node docs/testing/scenarios/*.json
+
+**Conditions.** `main` at `13f22e1` with the changes of two pull requests applied: #144 (the flood scenarios, SC-12a and SC-12b) and the
+one that adds this section (SC-16, the Go node by default, and the fix of the Go loop below). macOS 26.6 on arm64, 10 cores, 24 GB of
+memory; Go 1.27.5; Python 3.12.16 for the harness. Load average 2.8 at the start. One run of each file; the whole set took 10 minutes.
+
+| Result | Scenarios |
+|--------|-----------|
+| Passed (34 of 34) | SC-00, SC-01, SC-02, SC-03, SC-03b, SC-04, SC-05a, SC-05b, SC-05c, SC-06, SC-07a, SC-07b, SC-07e, SC-07f, SC-07g, SC-07h, SC-08a, SC-08b, SC-09a to SC-09e, SC-10, SC-11a, SC-11b, SC-12a, SC-12b, SC-13a, SC-13b, SC-14a, SC-14b, SC-15, SC-16 |
+| Not at level 3 | SC-07c and SC-07d: points of a write that exist only in the simulator |
+
+**What the runs found on the way.**
+
+- **A bug of the Go runtime, found by SC-13b.** The first full run on the Go node, before the fix, passed every file but SC-13b (a slow disk
+  on a follower), which failed INV-6 in 3 of 5 runs: the follower answered Fresh with an entry missing more than 500 ms after its commit.
+  The Python node passed it 5 of 5. The Go loop woke on a `select`, which picks at random among the ready channels, so a tick could be
+  handled before frames that were already waiting. The tick moves the clock of the core to now, and a heartbeat that waited behind it was
+  then taken as just arrived: its lease ran from now while the commit it announced was old. The loop now takes the waiting frames first,
+  as `runtime.py` does; a test pins that order, and SC-13b passed 10 of 10 after the fix.
+- **SC-08b on the first runs on Go** failed because the Go runtime did not give the counters of the core in its stats, where the harness
+  reads `snapshot_installed`. Fixed in #143.
+- **SC-12a and SC-12b** failed the same way on the Go node and on the Python node, for reasons in the scenarios: the node answered the
+  whole DNS flood and had nothing to refuse, and the unsigned admin flood blocked the address of the probes. Changed in #144.
+- **SC-16 is new.** The leader and the node the administrator uses are killed together; the administrator's write, sent 50 ms later
+  through the failover client, tried its own node (down), the others (naming the dead leader) and the dead leader, and was accepted once by
+  the new leader, about 1.8 s after it was sent.
+
