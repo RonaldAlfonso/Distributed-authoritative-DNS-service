@@ -1,0 +1,118 @@
+{
+  "name": "SC-16 the leader and the node the administrator uses fail at once, and the administrator's write still goes through once",
+  "nodes": 5,
+  "seed": 16,
+  "fault_ids": [
+    "F1",
+    "F2",
+    "F15"
+  ],
+  "levels": [
+    3
+  ],
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    },
+    {
+      "at": 800,
+      "do": "write",
+      "zone": "example.test.",
+      "name": "www.example.test.",
+      "value": "192.0.2.1"
+    }
+  ],
+  "load": {
+    "writes_per_s": 2,
+    "queries_per_s": 10,
+    "names": [
+      "www.example.test."
+    ]
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "client_write",
+      "node": "$follower",
+      "zone": "example.test.",
+      "name": "before.example.test.",
+      "value": "192.0.2.10",
+      "id": "admin-before"
+    },
+    {
+      "at": 3000,
+      "do": "kill",
+      "node": "$leader"
+    },
+    {
+      "at": 3000,
+      "do": "kill",
+      "node": "$follower"
+    },
+    {
+      "at": 3050,
+      "do": "client_write",
+      "node": "$follower",
+      "zone": "example.test.",
+      "name": "during.example.test.",
+      "value": "192.0.2.20",
+      "id": "admin-during"
+    },
+    {
+      "at": 10000,
+      "do": "restart",
+      "node": "$leader"
+    },
+    {
+      "at": 10000,
+      "do": "restart",
+      "node": "$follower"
+    }
+  ],
+  "end": 20000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "outcome",
+      "id": "admin-before",
+      "status": "accepted"
+    },
+    {
+      "check": "outcome",
+      "id": "admin-during",
+      "status": "accepted"
+    },
+    {
+      "check": "leader_elected",
+      "among": [
+        "$follower2",
+        "$follower3",
+        "$follower4"
+      ],
+      "within_ms": 3500
+    },
+    {
+      "check": "answers",
+      "node": "$follower2",
+      "from": 3400,
+      "to": 9500,
+      "name": "www.example.test.",
+      "qtype": 1,
+      "rcode": "NOERROR",
+      "aa": true,
+      "min": 20
+    },
+    {
+      "check": "converged",
+      "within_ms": 8000,
+      "after": 10000
+    }
+  ]
+}
