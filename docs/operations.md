@@ -19,7 +19,9 @@ The service is a group of 3, 5, 7 or 9 nodes. Each node is one operating-system 
 From the root of the repository:
 
     export PYTHONPATH=src
-    python3 -m p18.adapters.deploy up --nodes 3
+    python3 -m p18.adapters.deploy up
+
+The group has **5 nodes** unless `--nodes` says 3, 7 or 9. Five is the size for the course's rule of two failures at once: with any two nodes down, three are a majority and the group goes on writing, and every node left answers fresh. With 3 nodes, two failures stop writes and the queries expire after the stale window.
 
 `up` does, in this order: checks that Docker answers; makes `./p18-deploy/keys/` (the key of the group and one administrator) and `./p18-deploy/data/<node>/`; builds the image `p18-node:latest` (every time, which is quick when nothing changed, so the image is never older than the source; `--no-build` uses an existing one); creates the network `p18-net` (with the range `--subnet` asks for, or the first free /24 of 172.16.0.0/12 that Docker accepts) and gives each node a fixed address in it; starts `p18-n1`, `p18-n2`, ... at those addresses; writes `./p18-deploy/deployment.json`. If a node cannot start, the ones already started and the network are removed and nothing is left behind.
 
