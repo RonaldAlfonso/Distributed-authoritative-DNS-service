@@ -61,8 +61,8 @@ on real processes (level 3), and, for the Go service, on real Go processes and c
 | Group | Scenarios and tests | Runs on |
 |-------|--------------------|---------|
 | P1 | SC-14a, two followers of five crash at once [F1, F2] | Python: simulator in CI, processes on request |
-| P2 | SC-14b, the leader and a follower of five crash at once [F1, F2, F15]; SC-02 [F15]; `GoDockerDeploymentTest`: five Go containers, the leader and another killed at once, the other three elect a leader in a later term and answer DNS, the two come back and follow it | Python: simulator in CI, processes on request; **Go: containers, in CI** |
-| P2, P4 | `tests/test_go_live.py`: the live harness isolates the Go leader (a new one is elected, the old one stops being Fresh), heals, pauses a node (it answers no query), kills the leader and restarts it | **Go, processes, in CI** |
+| P2 | SC-14b, the leader and a follower of five crash at once [F1, F2, F15]; SC-02 [F15]; `GoDockerDeploymentTest`: five Go containers run the demo writes, the leader and another are killed at once, the other three elect a leader in a later term, still answer DNS and take a new write, and the two come back on their files with that write | Python: simulator in CI, processes on request; **Go: processes on request (traced in 5.5), containers in CI** |
+| P2, P4 | `tests/test_go_live.py`: the live harness isolates the Go leader (a new one is elected, the old one stops being Fresh), heals, pauses a node (it answers no query), kills the leader and restarts it. `tests/test_livecluster.py` on Go nodes: signed writes, retries, a follower that names the leader, disk faults, restarts | **Go, processes, in CI** |
 | P3 | SC-09a to SC-09e (damaged files); SC-13a (failing disk); SC-15 (a node with an empty disk); SC-07a to SC-07h (a crash at each point of a write) | Python: simulator in CI, processes on request; the Go store replays the Python store's runs with power cuts and damaged files byte for byte (CI) |
 | P4 | SC-05a, SC-05b, SC-05c [F5, F6, F7, F11] | Python: simulator in CI, processes on request |
 | P5, P6 | SC-06 lossy network [F4, F9]; SC-11a and SC-11b paused follower and leader [F3]; SC-13b slow disk [F3]; SC-90, random faults over many seeds | Python: simulator in CI, processes on request |
@@ -72,8 +72,16 @@ on real processes (level 3), and, for the Go service, on real Go processes and c
 processes (`tests/test_scenarios_live.py`), and all of them on real processes with `P18_LEVEL3=all`; the last full set on the processes is in
 [results](../testing/results.md). Every scenario checks the invariants throughout (one leader per term, no committed entry lost, every node applies the same entries, every DNS
 answer matches the regime the node reported, no ID with two effects), and its own checks: writes accepted, a leader elected within a bound, the
-nodes Fresh again after recovery. **With the administrative endpoint of the Go node (lane A), the same scenario files run against Go processes**
-through `--node-command`, unchanged; until then, the Go service is checked on the groups that need no write (the two rows marked Go).
+nodes Fresh again after recovery.
+
+The same scenario files run against Go processes through `--node-command`, unchanged (`scenario_cli --level 3 --node-command
+native/bin/p18-node`). On 2026-12-22, on macOS:
+- 31 of the 33 that run at level 3 pass; SC-07c and SC-07d run only on the simulator.
+- SC-12a and SC-12b fail, **and they fail the same way with the Python node on the same machine**, so the cause is in the scenario and the
+  host, not in the Go node:
+  - SC-12a, the DNS flood: the node refuses no query, because the kernel drops the flood before the queue of the DNS server fills.
+  - SC-12b, the admin flood: the flood and the probes come from the same address, 127.0.0.1. The 20 failed authentications of the flood
+    block that address for a minute, as section 1 promises, and the probes of the scenario are refused with it.
 
 ## 5.4 What is not covered, and why
 
@@ -87,6 +95,85 @@ through `--node-command`, unchanged; until then, the Go service is checked on th
 
 ## 5.5 One pair traced through failure and recovery
 
-*To write from a run of SC-14b on the Go processes once the administrative endpoint is in:* the same `put_rrset` sent before, during and after
-the crash of the leader and a follower, with the messages, decisions and state changes of each step, what `dig` on each node answers at each
-moment, and the outcome the client gets. The run leaves its evidence in `runs/` (`history.jsonl`, `events-<node>.jsonl`, `verdict.json`).
+The pair: **the leader and a follower crash at the same moment**, in a group of five (group P2, scenario SC-14b). It is the hardest pair
+for the service: it loses the only node that takes writes and a second copy of the data at once, and it leaves exactly a majority.
+
+The run is SC-14b on five Go processes, with the scenario file as it is:
+
+    cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
+    PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node \
+        docs/testing/scenarios/sc-14b-leader-and-a-follower-crash-at-once.json
+
+The run kept its evidence in `runs/<time>-sc-14b-...-L3-1/`:
+- `history.jsonl`: every request and DNS answer, with the regime the node reported;
+- `events-<node>.jsonl`: the events of each node;
+- `faults.jsonl`;
+- `verdict.json`.
+
+What follows is the run of 2026-12-22. The times are milliseconds from the moment the group was stable.
+
+**The load.** For the 20 s of the scenario, a client writes twice a second and does not give up. `load-N` sets `www.example.test.` to
+`10.1.0.N`, and `pair-N` writes a pair of names that must always be seen together. It sends each write to the node it believes leads. When it
+gets no answer it tries the next node, and when it gets 421 it goes to the leader named, always with the same operation ID. Each of the five
+nodes is asked `www.example.test. A` ten times a second.
+
+### The timeline
+
+| ms | What happens | What DNS answers |
+|---:|--------------|------------------|
+| 0 to 3000 | `n4` leads in term 1. Writes are accepted by `n4`. The last before the crash are `load-4` (index 6, at 2025) and `pair-5` (index 7, at 2522), both committed on a majority | Every node: NOERROR, aa, Fresh, `10.1.0.4` |
+| 3001 | **`n4` (the leader) and `n0` (a follower) are killed with SIGKILL, together.** Their processes are gone; their files stay | `n1`, `n2`, `n3`: still Fresh, from the lease of the last heartbeat |
+| about 3300 | No heartbeat for the lease (L, 300 ms): `n1`, `n2` and `n3` can no longer prove they are current | NOERROR, aa, `10.1.0.4`, now in the **Stale** regime: the last data they applied, which is within the window W |
+| 3518, 3759 | The client's `load-6` and `pair-7` reach `n4` (no answer: it is down), then `n2` and `n1`, which answer 421 naming `n4`. They still name it: they heard it less than an election timeout ago | |
+| 3960 to 3966 | No contact with `n4` for the minimum election timeout (1 s): `n1`, `n2` and `n3` forget it as leader (`role` events with `leader: null`). From now on they grant Pre-Votes | Stale |
+| 4015 | The election timer of `n2` fires first (random, 1 to 2 s). Its Pre-Vote is granted by `n1` and `n3`, so it stands: it votes for itself in **term 2**, saves the term and vote to disk, and asks for votes | Stale |
+| 4055 | `n2` has the votes of `n1` and `n3`: three of five, a majority. It is **leader of term 2**, 1054 ms after the crash. Its log has entries 1 to 7, as every voter's does: a voter refuses a candidate whose log is behind its own | |
+| 4061, 4065 | `n1` and `n3` follow `n2` | |
+| about 4100 | `n2` appends the no-op of term 2 (index 8) and commits it with `n1` and `n3`. Only now does it take writes: the commit of its own term proves that it knows every committed entry | `n2` Fresh again (4103); `n1` and `n3` once they have applied up to `n2`'s commit (4302) |
+| 4266, 4294 | `load-8` at `n1` and `pair-7` at `n3`: 421, now naming `n2` | |
+| 4522 to 4563 | `pair-9`, `load-8`, `load-6` and `pair-7` are accepted by `n2` (indexes 9 to 12). The three that were refused earlier keep their IDs, and each takes effect once | `10.1.0.6` from 4603 |
+| 4055 to 10000 | The group of three takes every write: 2 a second, all accepted | `n1`, `n2`, `n3`: NOERROR, aa, Fresh, 38 or 39 answers each in this span (one Stale answer each on `n1` and `n3`, at the change of leader) |
+| 10002 | **`n4` and `n0` are started again, on their own files.** They are not founders: they recover their log, term and vote from disk, and wait | |
+| 10104 | Their files were last current 7 s before, beyond the window W of the scenario (5 s), so they start Expired: they will not answer from data they cannot prove current | `n0`, `n4`: **SERVFAIL** with extended error 24, regime Expired |
+| 10153 | Both get `AppendEntries` from `n2` in term 2. `n4` takes the higher term and becomes a follower (`role` event: follower of `n2`, term 2). `n2` sends them the entries they missed, 8 onwards, from its log | |
+| 10301 | They have applied up to `n2`'s commit and hold a lease: Fresh. The group has converged, 192 ms after the restart | `n0`, `n4`: NOERROR, aa, Fresh, `10.1.0.20`, the same as the other three |
+| 10400 to 20000 | Five nodes, one leader, writes accepted | Every node: NOERROR, aa, Fresh, 64 answers each |
+
+### What the client got
+
+- 45 answers to writes, for 40 operations (the creation of the zone and 39 writes of the load). A request sent to a node that was down got
+  no answer, and is not counted.
+- **40 accepted**, each operation once.
+- **5 refused with `not_leader`**: one at the start, when the client did not yet know the leader, and four during the change of leader.
+  Every one of them was then accepted with the same ID.
+- No write was answered Unknown, and none was lost.
+- `load-4` and `pair-5`, accepted by `n4` just before it was killed, are in `n2`'s log and on every node at the end.
+
+### Why it went this way
+
+**Nothing committed was lost.** A write is accepted only once it is on a majority of disks, so on three of the five nodes. Any two crashed
+nodes leave at least one of those three, and a node votes only for a candidate whose log is at least as complete as its own. So the next
+leader has every accepted write: here `n2` had entries 1 to 7.
+
+**The election waited for the leader to be gone.** A follower grants a vote or a Pre-Vote only after an election timeout without hearing a
+leader. So an election cannot depose a leader that is still talking to a majority. Here the first candidate stood about 1 s after the crash,
+and was elected 40 ms later.
+
+**DNS never answered something it could not stand behind.**
+- In the 1 s without a leader, the three survivors answered from what they had applied, in the Stale regime, within W. Section 1 promises
+  exactly that: a bounded staleness, never a value that was not committed.
+- The two restarted nodes answered SERVFAIL until they had caught up, because their files were older than W. They did not answer `10.1.0.4`,
+  which later writes had replaced long before. This is recovery before authority (C10).
+
+**Retries were safe.** The client sent `load-6`, `load-8` and `pair-7` to several nodes before one could take them. Each kept its ID, and
+the deduplication table, which is replicated state and so survives the change of leader, gives each ID one effect.
+
+**The verdict.** The scenario checked:
+- the invariants throughout (one leader per term, no committed entry lost, the same entries applied everywhere, every answer in the
+  regime its node reported, no ID with two effects);
+- at least 20 writes accepted (40);
+- a leader among the three survivors within 3.5 s (1.1 s);
+- at least 20 authoritative answers on each survivor while the two were down (38 each);
+- all five Fresh and converged within 8 s of the restart (0.2 s).
+
+Every check passed.

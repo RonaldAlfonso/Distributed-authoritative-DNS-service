@@ -250,16 +250,16 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 
 | Field | |
 |-------|-|
-| **Responsibility** | Run the node core: give it events, carry out its actions, and keep every queue bounded |
+| **Responsibility** | Run the node core: give it events, carry out its actions, and keep every queue bounded. Build, start and stop the DNS server (A1) and the administrative endpoint (A4), and open the audit file on the node's own disk |
 | **Placement** | Every node: one loop goroutine, one sender goroutine per peer, and a goroutine that encodes snapshots when there is one |
 | **Inputs → outputs** | Frames from the transport, requests from the admin endpoint, the clock → calls of the core; its actions → frames to the transport, replies to the waiting callers, the view for the DNS server, snapshots written by the loop |
 | **Owned state** | The inbox (1 024 frames), the administrative queue (256), a queue of 64 frames per peer, the published view, the callers waiting for an answer |
-| **Dependencies** | C4, A9, A5 and the store, A1 |
+| **Dependencies** | C4, A9, A5 and the store, A1, A4 (which calls back `Admin`, `Read`, `Stats` and `StoppedReason`: `*Runtime` is the `adminhttp.Node` it needs, and `adminhttp` does not import the runtime) |
 | **Protocol** | In each turn: up to 64 frames, then up to 32 requests (the writes among them as one batch), then a tick every 10 ms. A frame carries the time it arrived, and the core's clock never goes back |
 | **How it decides** | A full inbox drops the newest frame; a full administrative queue answers `rate_limited` at once; a newer AppendEntries replaces one still waiting for the same peer; a read the node cannot take is "no answer", never "not found" |
 | **Why** | One owner means the core needs no lock. Bounded queues turn overload into an explicit answer (C12) instead of memory growth. A goroutine per peer keeps a dead peer from holding up the others or the loop |
 | **Own failure / a dependency's** | A panic in the loop stops the node with the reason and answers every waiting caller; a transport that panics costs one frame, not its sender; a stop answers every caller at once |
-| **Evidence** | Three runtimes on real TCP, disks and DNS sockets: a change accepted by the leader is answered over UDP by every node; the group goes on when its leader stops and the node catches up from its directory; every queue rule tested, with the race detector |
+| **Evidence** | Three runtimes on real TCP, disks and DNS sockets: a change accepted by the leader is answered over UDP by every node; the same change POSTed over HTTP to the leader's endpoint is answered over DNS by every node, its retry is a duplicate, a follower answers 421 with the leader, and the leader's `audit.log` holds the records; the group goes on when its leader stops and the node catches up from its directory; every queue rule tested, with the race detector. Four mutations of the wiring of the endpoint (no start, no stop, no audit file, no stats) each fail a test |
 
 ## A9 transport between nodes (`internal/transport`)
 

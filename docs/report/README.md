@@ -9,8 +9,8 @@ describes the Go service in [`native/`](../../native), which is the service hand
 | 1 | Service and guarantees | [1-service.md](1-service.md) | Written |
 | 2 | Architecture without Ray: nodes, processes, communication paths, what replaces each responsibility of Ray | [2-architecture.md](2-architecture.md) | Written |
 | 3 | Component profile, for every component | [3-components.md](3-components.md) | Written, for every component of the Go service and for the admin client (A13), which stays in Python |
-| 4 | End-to-end operation: one `put_rrset` traced from the client to a `dig` on a follower | `4-operation.md` | To write, from a run of the Go nodes once the administrative endpoint is in |
-| 5 | Two failures and recovery: every pair of components, and one pair traced through failure and recovery | [5-failures.md](5-failures.md) | The pairs, their groups, how each is verified, and what is not covered: written. The traced pair: from a run of SC-14b on the Go processes once the administrative endpoint is in |
+| 4 | End-to-end operation: one `put_rrset` traced from the client to a `dig` on a follower | [4-operation.md](4-operation.md) | Written, from a run of five Go processes ([trace_write.py](trace_write.py)) |
+| 5 | Two failures and recovery: every pair of components, and one pair traced through failure and recovery | [5-failures.md](5-failures.md) | Written. The traced pair is the leader and a follower crashing at once (SC-14b), on five Go processes |
 | | Decision record: the seventeen questions | [decisions.md](decisions.md) | Written |
 
 ## Where the evidence is
@@ -23,8 +23,12 @@ The report cites evidence that a reader can run. The main pieces:
   are in `native/internal/*/`.
 - **The same harness judges both.** `tests/test_go_live.py` drives five Go processes with the live harness of the scenarios: elections, a
   partition of the leader, a pause, a crash and a restart.
-- **Two failures at once, in containers.** `tests/test_deploy.py`, `GoDockerDeploymentTest`: five Go containers, two killed together (the
-  leader among them), the other three elect a leader and answer DNS, the two come back.
+- **The same scenarios judge both.** The 35 scenario files run on Go processes through `--node-command`, unchanged: 31 of the 33 that run
+  on processes pass, and the other two fail the same way with the Python node (section 5.3). `tests/test_livecluster.py` runs on Go nodes in
+  CI: signed writes, retries, disk faults, restarts.
+- **Two failures at once, in containers.** `tests/test_deploy.py`, `GoDockerDeploymentTest`: five Go containers take the demo writes, two
+  are killed together (the leader among them), the other three elect a leader, answer DNS and take a new write, and the two come back with
+  it.
 - **CI** runs all of it on every pull request: the Go module with the race detector, the Python suite, and the containers.
 
 ## Related documents
