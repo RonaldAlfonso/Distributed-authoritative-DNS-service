@@ -7,8 +7,9 @@
 // disk failed, the process stays up: its status says stopped and why, it answers DNS until its data are no longer current and then
 // SERVFAIL, and it exits with status 1 when it is stopped. The events go to <data>/events.jsonl and to standard output.
 //
-// Not built here yet: the administrative endpoint (A4, lane A), which takes the --admin and --admin-keys flags, and the control channel
-// with fault injection (A12, T4). A node started with --faults or --control says so and exits with status 2.
+// For failure tests only, --faults, --control and --control-token-file start the node with fault injection and the control channel. A
+// node started without them takes no fault and opens no such port. Not built here yet: the administrative endpoint (A4, lane A), which
+// takes the --admin and --admin-keys flags; the ready line says "admin": null.
 package main
 
 import (
@@ -26,6 +27,9 @@ import (
 	"time"
 
 	"p18/internal/config"
+	"p18/internal/control"
+	"p18/internal/dns"
+	"p18/internal/faults"
 	"p18/internal/fsstore"
 	"p18/internal/node"
 	"p18/internal/obs"
@@ -119,6 +123,8 @@ type process struct {
 	server  *transport.PeerServer
 	sender  *transport.Sender
 	sink    *obs.Sink
+	control *control.Server // nil unless the node was started for failure tests
+	stop    chan struct{}   // the stop command of the control channel
 }
 
 // startError is a failure to build the node, with the exit status it gives.
@@ -130,8 +136,12 @@ type startError struct {
 func (e *startError) Error() string { return e.text }
 
 func build(n config.Node) (*process, error) {
-	if n.Faults || n.Control != nil {
-		return nil, &startError{2, "the control channel and fault injection are not built in the Go node yet (work package of A12 and T4)"}
+	var token string
+	if n.Control != nil {
+		var err error
+		if token, err = control.ReadToken(n.ControlToken); err != nil {
+			return nil, &startError{2, err.Error()}
+		}
 	}
 	var key []byte
 	if n.ClusterKeyFile != "" {
@@ -147,10 +157,19 @@ func build(n config.Node) (*process, error) {
 	if err := os.MkdirAll(n.Data, 0o755); err != nil {
 		return nil, &startError{2, err.Error()}
 	}
-	files, err := fsstore.Open(filepath.Join(n.Data, "store"))
+	disk, err := fsstore.Open(filepath.Join(n.Data, "store"))
 	if err != nil {
 		return nil, &startError{2, err.Error()}
 	}
+	var files ports.FileStore = disk
+	var injected *faults.Faults
+	if n.Faults {
+		faulty := faults.NewFiles(disk, func(string) { os.Exit(137) }) // a node that reaches a crash point ends as if killed
+		injected = faults.New(runtime.MonotonicMs, n.FaultSeed)
+		injected.AttachFiles(faulty)
+		files = faulty
+	}
+	metered := faults.NewMetered(files) // outermost: it times what the node waits for, an injected slow disk included
 	events := n.Events
 	if events == "" {
 		events = filepath.Join(n.Data, "events.jsonl")
@@ -168,10 +187,10 @@ func build(n config.Node) (*process, error) {
 	}
 	sender := transport.NewSender(peers)
 	cfg := nodeConfig(n, key)
-	rt, err := runtime.Recover(cfg, files, sender, runtime.Options{Sink: sink, DNSHost: n.DNS.Host, DNSPort: n.DNS.Port,
-		SegmentSize: n.FileOptions["segment_size"]})
+	rt, err := runtime.Recover(cfg, metered, sender, runtime.Options{Sink: sink, DNSHost: n.DNS.Host, DNSPort: n.DNS.Port,
+		SegmentSize: n.FileOptions["segment_size"], Faults: injected})
 	if err != nil {
-		files.Close()
+		disk.Close()
 		var rerr *runtime.RecoveryError
 		if errors.As(err, &rerr) {
 			return nil, &startError{1, "this node does not start, its files cannot be trusted: " + rerr.Reason}
@@ -185,17 +204,74 @@ func build(n config.Node) (*process, error) {
 		return nil, &startError{2, err.Error()}
 	}
 	server.OnError = rt.ReportError
-	return &process{rt, server, sender, fileSink}, nil
+	p := &process{runtime: rt, server: server, sender: sender, sink: fileSink, stop: make(chan struct{}, 1)}
+	if n.Control != nil {
+		channel, err := control.Listen(net.JoinHostPort(n.Control.Host, strconv.Itoa(n.Control.Port)), token, handlers(rt, p.stop))
+		if err != nil {
+			server.Stop()
+			rt.Stop()
+			return nil, &startError{2, err.Error()}
+		}
+		p.control = channel
+	}
+	return p, nil
+}
+
+// handlers is what the control channel can ask of a node.
+func handlers(rt *runtime.Runtime, stop chan struct{}) map[string]control.Handler {
+	return map[string]control.Handler{
+		"status": func(request map[string]any) (any, error) {
+			wait := 5.0
+			if w, ok := request["wait"].(json.Number); ok {
+				if f, err := w.Float64(); err == nil {
+					wait = f
+				}
+			}
+			data, err := rt.Read("status", dns.Name{}, "", time.Duration(wait*float64(time.Second)))
+			if err != nil {
+				return nil, fmt.Errorf("NoAnswer: %s", err)
+			}
+			return data, nil
+		},
+		"observe": func(request map[string]any) (any, error) {
+			text, _ := request["wire"].(string)
+			wire, err := hex.DecodeString(text)
+			if err != nil {
+				return nil, fmt.Errorf("ValueError: wire is a query in hexadecimal")
+			}
+			reply, regime, divergent, ok := rt.Observe(wire)
+			if !ok {
+				return nil, nil
+			}
+			return map[string]any{"reply": hex.EncodeToString(reply), "regime": regime, "divergent": divergent}, nil
+		},
+		"fault": func(request map[string]any) (any, error) {
+			command, _ := request["command"].(map[string]any)
+			return rt.Fault(command, 5*time.Second), nil
+		},
+		"stats": func(map[string]any) (any, error) { return rt.Stats(), nil },
+		"stop": func(map[string]any) (any, error) {
+			select {
+			case stop <- struct{}{}:
+			default:
+			}
+			return map[string]any{}, nil
+		},
+	}
 }
 
 // readyLine is the line the harness waits for: a JSON object with sorted keys, written as Python's json.dumps writes it, so that the
 // text "event": "ready" is found as it is.
-func readyLine(id string, peerPort int, dnsAddress string) string {
+func readyLine(id string, peerPort int, dnsAddress string, controlPort int) string {
 	host, port, _ := net.SplitHostPort(dnsAddress)
 	dnsPort, _ := strconv.Atoi(port)
 	hostJSON, _ := json.Marshal(host)
 	idJSON, _ := json.Marshal(id)
-	return fmt.Sprintf(`{"admin": null, "dns": [%s, %d], "event": "ready", "node": %s, "peers": %d}`, hostJSON, dnsPort, idJSON, peerPort)
+	channel := ""
+	if controlPort > 0 {
+		channel = fmt.Sprintf(`"control": %d, `, controlPort)
+	}
+	return fmt.Sprintf(`{"admin": null, %s"dns": [%s, %d], "event": "ready", "node": %s, "peers": %d}`, channel, hostJSON, dnsPort, idJSON, peerPort)
 }
 
 func run(args []string) int {
@@ -225,13 +301,20 @@ func run(args []string) int {
 		return 2
 	}
 	p.server.Start()
-	fmt.Println(readyLine(n.ID, p.server.Addr().(*net.TCPAddr).Port, p.runtime.DNSAddress()))
+	controlPort := 0
+	if p.control != nil {
+		p.control.Start()
+		controlPort = p.control.Addr().(*net.TCPAddr).Port
+	}
+	fmt.Println(readyLine(n.ID, p.server.Addr().(*net.TCPAddr).Port, p.runtime.DNSAddress(), controlPort))
 	code, said := 0, false
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for running := true; running; {
 		select {
 		case <-signals:
+			running = false
+		case <-p.stop:
 			running = false
 		case <-ticker.C:
 			if reason := p.runtime.StoppedReason(); reason != "" && reason != "stopped" && !said {
@@ -241,6 +324,9 @@ func run(args []string) int {
 				code, said = 1, true
 			}
 		}
+	}
+	if p.control != nil {
+		p.control.Stop()
 	}
 	p.server.Stop()
 	p.runtime.Stop()

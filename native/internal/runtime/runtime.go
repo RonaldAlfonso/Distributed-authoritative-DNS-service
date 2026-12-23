@@ -27,11 +27,13 @@ import (
 
 	"p18/internal/dns"
 	"p18/internal/dnsserver"
+	"p18/internal/faults"
 	"p18/internal/node"
 	"p18/internal/obs"
 	"p18/internal/ops"
 	"p18/internal/ports"
 	"p18/internal/raft"
+	"p18/internal/resolver"
 	"p18/internal/state"
 	"p18/internal/store"
 )
@@ -78,6 +80,9 @@ type Options struct {
 	OutboundSize int
 	TickMs       float64
 	SegmentSize  int64
+	// Faults, for a node that takes part in failure tests: they wrap the transport and the clock, and let the loop be paused. Without
+	// them none of that exists.
+	Faults *faults.Faults
 }
 
 type arrival struct {
@@ -98,6 +103,7 @@ type Runtime struct {
 	wall     func() float64
 	sink     ports.Sink
 	reporter *obs.Reporter
+	faults   *faults.Faults
 	tickMs   float64
 	inbox    chan arrival
 	admin    chan any
@@ -155,6 +161,10 @@ func New(cfg node.Config, storage node.Storage, transport Transport, restored ra
 	if opts.Clock == nil {
 		opts.Clock = MonotonicMs
 	}
+	if opts.Faults != nil {
+		transport = opts.Faults.WrapTransport(transport)
+		opts.Clock = opts.Faults.Clock.Now // a clock that can drift, over the one given
+	}
 	if opts.Wall == nil {
 		opts.Wall = obs.WallMs
 	}
@@ -184,14 +194,21 @@ func New(cfg node.Config, storage node.Storage, transport Transport, restored ra
 		return nil, err
 	}
 	r := &Runtime{cfg: cfg, core: core, clock: opts.Clock, wall: opts.Wall, sink: opts.Sink, reporter: obs.NewReporter(opts.Sink, cfg.NodeID),
-		tickMs: opts.TickMs, inbox: make(chan arrival, opts.InboxSize), admin: make(chan any, AdminQueue), out: map[string]*outbound{},
+		faults: opts.Faults, tickMs: opts.TickMs, inbox: make(chan arrival, opts.InboxSize), admin: make(chan any, AdminQueue), out: map[string]*outbound{},
 		stopCh: make(chan struct{}), loopDone: make(chan struct{}), futures: map[int64]chan any{}, stats: map[string]int64{}}
+	if opts.Faults != nil && opts.Faults.OnError == nil {
+		opts.Faults.OnError = r.ReportError // what a goroutine of the faults caught goes to the events of the node
+	}
 	for _, peer := range cfg.Peers {
 		r.out[peer] = newOutbound(peer, transport, opts.OutboundSize, r)
 	}
 	if opts.DNSHost != "" {
+		var paused func() bool
+		if opts.Faults != nil {
+			paused = opts.Faults.Paused
+		}
 		r.dns = dnsserver.New(opts.DNSHost, opts.DNSPort, func() *node.View { return r.view.Load() },
-			dnsserver.Options{Clock: r.clock, OnError: r.ReportError})
+			dnsserver.Options{Clock: r.clock, Paused: paused, OnError: r.ReportError})
 	}
 	return r, nil
 }
@@ -282,6 +299,12 @@ func (r *Runtime) Stats() map[string]any {
 		"outbound_now": outbound}
 	if r.dns != nil {
 		out["dns"] = r.dns.Stats()
+	}
+	if r.faults != nil {
+		out["faults"] = r.faults.State()
+	}
+	if m, ok := r.files.(interface{ Metrics() map[string]any }); ok {
+		out["disk"] = m.Metrics() // how many fsyncs and how long they took
 	}
 	reported, suppressed := r.reporter.Counts()
 	out["errors"] = map[string]any{"reported": reported, "suppressed": suppressed}
@@ -402,6 +425,35 @@ func (r *Runtime) stoppedRead(what string) (any, error) {
 	return map[string]any{"node": r.cfg.NodeID, "role": nil, "regime": regime, "stopped": reason}, nil
 }
 
+// Observe answers a DNS query as the DNS server would and says in which regime the node was when it did: what a test needs to judge
+// the answer. ok is false if the node has no view yet or is paused (a stopped process answers nothing).
+func (r *Runtime) Observe(query []byte) (reply []byte, regime string, divergent bool, ok bool) {
+	view := r.view.Load()
+	if view == nil || (r.faults != nil && r.faults.Paused()) {
+		return nil, "", false, false
+	}
+	now := r.clock()
+	reply = resolver.Resolve(view, now, query, true)
+	if reply == nil {
+		return nil, "", false, false
+	}
+	return reply, string(view.RegimeAt(now)), len(view.Divergent) > 0, true
+}
+
+// Fault applies a fault command. Only a node started with faults takes them.
+func (r *Runtime) Fault(command map[string]any, timeout time.Duration) map[string]any {
+	if r.faults == nil {
+		return map[string]any{"ok": false, "error": "this node was not started for fault injection"}
+	}
+	return r.faults.Apply(command, func(zoneText, name, value string) string {
+		result, err := r.InLoop(func(c *node.Core) any { return faults.CorruptRecord(c.State, zoneText, name, value) }, timeout)
+		if err != nil {
+			return err.Error()
+		}
+		return result.(string)
+	})
+}
+
 // InLoop runs fn on the loop goroutine, which owns the core, and returns what it returns.
 func (r *Runtime) InLoop(fn func(*node.Core) any, timeout time.Duration) (any, error) {
 	if reason := r.StoppedReason(); reason != "" {
@@ -491,6 +543,14 @@ func (r *Runtime) loop() {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
+		if r.faults != nil && r.faults.Paused() {
+			select { // a stopped process: frames and requests wait in their queues
+			case <-r.stopCh:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+			continue
+		}
 		wait := time.Duration(max(0, min(nextTick-r.clock(), 50)) * float64(time.Millisecond))
 		timer.Reset(wait)
 		var first any
@@ -498,6 +558,9 @@ func (r *Runtime) loop() {
 		case <-r.stopCh:
 			return
 		case a := <-r.inbox:
+			if !r.holdWhilePaused() {
+				return
+			}
 			r.handleFrame(a)
 			for i := 1; i < FramesPerTurn; i++ {
 				select {
@@ -510,6 +573,9 @@ func (r *Runtime) loop() {
 			}
 		case item := <-r.admin:
 			first = item
+			if !r.holdWhilePaused() {
+				return
+			}
 		case <-timer.C:
 		}
 		if !timer.Stop() {
@@ -528,6 +594,19 @@ func (r *Runtime) loop() {
 			nextTick = max(nextTick+r.tickMs, now)
 		}
 	}
+}
+
+// holdWhilePaused waits while the node is paused, holding what the loop has just taken: a pause that came while the loop waited for work
+// must stop it before it handles that work, as a stopped process would. It is false if the node stopped meanwhile.
+func (r *Runtime) holdWhilePaused() bool {
+	for r.faults != nil && r.faults.Paused() {
+		select {
+		case <-r.stopCh:
+			return false
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 func (r *Runtime) stopping() bool {
