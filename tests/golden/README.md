@@ -1,6 +1,6 @@
 # Golden vectors (T1)
 
-Byte-level cases shared by the Python and the Go versions. There are five sets, each with a script that writes it and fails with `--check` when it is out of date:
+Byte-level cases shared by the Python and the Go versions. There are six sets, each with a script that writes it and fails with `--check` when it is out of date:
 
 | File | What it fixes | Described in |
 |------|---------------|--------------|
@@ -9,6 +9,7 @@ Byte-level cases shared by the Python and the Go versions. There are five sets, 
 | `auth.json` | Signed administrative requests and answers (DS-03 8.2) | `auth.md` |
 | `raft-traces.jsonl.gz` | Every call on a Raft node in ten seeded chaos runs, with what crossed its boundary, for `native/internal/raft` to replay | The docstring of `build_raft_traces.py` |
 | `core-cases.jsonl.gz` | Names, DNS messages, rdata, operations, runs of the state machine and snapshots, most of them damaged on purpose, with what the Python core gave, for `native/internal/state` to replay | The docstring of `build_core_cases.py` |
+| `store-traces.jsonl.gz` | Runs of the store with power cuts, damaged files and recoveries, with the bytes of every file after each step, and damaged copies of the files read as each format, for `native/internal/store` to replay | The docstring of `build_store_traces.py` |
 
 ## DNS answers
 
