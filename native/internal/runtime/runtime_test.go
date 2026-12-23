@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"p18/internal/dns"
+	"p18/internal/faults"
 	"p18/internal/fsstore"
 	"p18/internal/memfs"
 	"p18/internal/node"
@@ -416,6 +417,48 @@ func idle(t *testing.T, opts Options) *Runtime {
 		t.Fatal(err)
 	}
 	return rt
+}
+
+// TestTheFramesThatWaitAreTakenBeforeTheRequestsOfTheTurn: a frame that waited in the inbox is handed to the core before a request or a tick
+// of the same turn, as runtime.py does. A select picks at random among the ready channels; without the rule a tick could come first and give
+// a heartbeat that waited the time of the tick, so a lease that runs from now with an old commit (SC-13b on a slow disk, INV-6). Here the
+// loop is paused while frames and then a request are queued, and on resume the request must find every frame already handled.
+func TestTheFramesThatWaitAreTakenBeforeTheRequestsOfTheTurn(t *testing.T) {
+	injected := faults.New(MonotonicMs, 1)
+	rt := idle(t, Options{Faults: injected})
+	if err := rt.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+	dropped := func(core *node.Core) any {
+		total := 0
+		for key, value := range core.Counters() {
+			if strings.HasPrefix(key, "frame_dropped") {
+				total += value
+			}
+		}
+		return total
+	}
+	base, _ := rt.InLoop(dropped, 2*time.Second)
+	const frames = 20
+	for round := 0; round < 20; round++ {
+		injected.Apply(map[string]any{"do": "pause"}, nil)
+		time.Sleep(20 * time.Millisecond) // the loop has seen the pause
+		for i := 0; i < frames; i++ {
+			rt.Deliver([]byte("not a frame")) // the core drops it and counts it
+		}
+		result := make(chan any, 1)
+		go func() {
+			seen, _ := rt.InLoop(dropped, 5*time.Second)
+			result <- seen
+		}()
+		time.Sleep(20 * time.Millisecond) // the request waits in the admin queue next to the frames
+		injected.Apply(map[string]any{"do": "resume"}, nil)
+		want := base.(int) + (round+1)*frames
+		if seen := (<-result).(int); seen != want {
+			t.Fatalf("round %d: the request saw %d frames dropped, want %d: it was taken before frames that waited", round, seen, want)
+		}
+	}
 }
 
 func TestDeliverNeverBlocksAndAFullInboxDropsTheNewest(t *testing.T) {
