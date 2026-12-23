@@ -76,12 +76,14 @@ nodes Fresh again after recovery.
 
 The same scenario files run against Go processes through `--node-command`, unchanged (`scenario_cli --level 3 --node-command
 native/bin/p18-node`). On 2026-12-22, on macOS:
-- 31 of the 33 that run at level 3 pass; SC-07c and SC-07d run only on the simulator.
-- SC-12a and SC-12b fail, **and they fail the same way with the Python node on the same machine**, so the cause is in the scenario and the
-  host, not in the Go node:
-  - SC-12a, the DNS flood: the node refuses no query, because the kernel drops the flood before the queue of the DNS server fills.
-  - SC-12b, the admin flood: the flood and the probes come from the same address, 127.0.0.1. The 20 failed authentications of the flood
-    block that address for a minute, as section 1 promises, and the probes of the scenario are refused with it.
+- All 33 that run at level 3 pass; SC-07c and SC-07d run only on the simulator.
+- SC-12a and SC-12b passed only after a change to the scenarios (#144). Before it they failed the same way with the Python node, so the
+  cause was in the scenarios, not in the node:
+  - SC-12a, the DNS flood, asked the node to refuse at least one query. A node now answers the whole flood of one generator (about
+    120 000 queries in 4 s, Go and Python alike), so it had nothing to refuse. The check is now that the node leaves no query it read
+    without an answer or a REFUSED.
+  - SC-12b, the admin flood, was unsigned. Its 20 failed authentications blocked 127.0.0.1 for a minute, as section 1 promises, and the
+    probes of the scenario come from that address too. The flood is now signed, as an administrator who sends too much, and gets 429.
 
 ## 5.4 What is not covered, and why
 

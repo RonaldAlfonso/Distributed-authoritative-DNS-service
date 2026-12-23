@@ -23,8 +23,8 @@ The report cites evidence that a reader can run. The main pieces:
   are in `native/internal/*/`.
 - **The same harness judges both.** `tests/test_go_live.py` drives five Go processes with the live harness of the scenarios: elections, a
   partition of the leader, a pause, a crash and a restart.
-- **The same scenarios judge both.** The 35 scenario files run on Go processes through `--node-command`, unchanged: 31 of the 33 that run
-  on processes pass, and the other two fail the same way with the Python node (section 5.3). `tests/test_livecluster.py` runs on Go nodes in
+- **The same scenarios judge both.** The 35 scenario files run on Go processes through `--node-command`, unchanged: the 33 that run on
+  processes pass, two of them after a change to the flood scenarios that applies to both nodes (section 5.3). `tests/test_livecluster.py` runs on Go nodes in
   CI: signed writes, retries, disk faults, restarts.
 - **Two failures at once, in containers.** `tests/test_deploy.py`, `GoDockerDeploymentTest`: five Go containers take the demo writes, two
   are killed together (the leader among them), the other three elect a leader, answer DNS and take a new write, and the two come back with
