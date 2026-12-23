@@ -391,7 +391,12 @@ def _rdata_text(rtype: int, rd) -> str:
     if rtype == TYPE_A:
         return ".".join(str(b) for b in rd.address)
     if rtype == TYPE_AAAA:
-        return str(ipaddress.IPv6Address(rd.address))
+        address = ipaddress.IPv6Address(rd.address)
+        if address.ipv4_mapped is not None:
+            # RFC 5952 section 5. Python writes it so since the patch releases of 2025 (3.10.17, 3.12.10 and on), and as ::ffff:102:304
+            # before them: written here, the text does not depend on the patch release.
+            return "::ffff:" + str(address.ipv4_mapped)
+        return str(address)
     if rtype in (TYPE_NS, TYPE_CNAME):
         return rd.name.to_text()
     if rtype == TYPE_MX:
