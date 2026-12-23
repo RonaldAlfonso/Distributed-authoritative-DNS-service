@@ -365,8 +365,15 @@ func TestAWriteOverHTTPOnTheLeaderIsAnsweredByEveryNodeOverDNSAndAudited(t *test
 			t.Fatalf("%s cannot say what became of w1", id)
 		}
 	}
-	if stats := leader.Stats(); stats["admin_http"] == nil {
+	stats := leader.Stats()
+	if stats["admin_http"] == nil {
 		t.Fatal("the stats of the runtime do not count the endpoint")
+	}
+	if counters, _ := stats["node"].(map[string]any); counters == nil || counters["admin_appended"] == nil {
+		t.Fatalf("the stats do not carry the counters of the core, as the harness reads them: %v", stats["node"])
+	}
+	if d, _ := stats["dns"].(map[string]any); d == nil || d["queue_now"] == nil {
+		t.Fatalf("the DNS stats have no queue_now: %v", stats["dns"])
 	}
 	address := leader.AdminAddress()
 	c.halt(l)

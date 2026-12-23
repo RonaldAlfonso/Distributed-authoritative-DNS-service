@@ -123,6 +123,7 @@ type Runtime struct {
 	audit    *adminhttp.AuditLog
 	files    ports.FileStore
 	view     atomic.Pointer[node.View]
+	counters atomic.Pointer[map[string]int64] // a copy of the counters of the core, made by the loop after it acts, for Stats
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	loopDone chan struct{}
@@ -328,6 +329,29 @@ func (r *Runtime) DNSAddress() string {
 	return r.dns.Addr().String()
 }
 
+// copyCounters publishes a copy of the counters of the core when they changed. Only the loop goroutine calls it (through do), so the core
+// is read by its owner; Stats reads the copy.
+func (r *Runtime) copyCounters() {
+	counters := r.core.Counters()
+	if last := r.counters.Load(); last != nil && len(*last) == len(counters) {
+		same := true
+		for k, v := range counters {
+			if (*last)[k] != int64(v) {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+	copied := make(map[string]int64, len(counters))
+	for k, v := range counters {
+		copied[k] = int64(v)
+	}
+	r.counters.Store(&copied)
+}
+
 // AdminAddress is where the administrative endpoint listens, "" for none.
 func (r *Runtime) AdminAddress() string {
 	if r.endpoint == nil {
@@ -345,6 +369,13 @@ func (r *Runtime) Stats() map[string]any {
 	}
 	r.mu.Unlock()
 	out["boot_ms"] = r.core.BootMs()
+	node := map[string]any{} // the counters of the core, by the names of the status view, as runtime.py gives them
+	if counters := r.counters.Load(); counters != nil {
+		for k, v := range *counters {
+			node[k] = v
+		}
+	}
+	out["node"] = node
 	outbound := map[string]any{}
 	for peer, o := range r.out {
 		outbound[peer] = o.length()
@@ -352,7 +383,9 @@ func (r *Runtime) Stats() map[string]any {
 	out["queues"] = map[string]any{"inbox_now": len(r.inbox), "inbox_bound": cap(r.inbox), "admin_now": len(r.admin), "admin_bound": cap(r.admin),
 		"outbound_now": outbound}
 	if r.dns != nil {
-		out["dns"] = r.dns.Stats()
+		dnsStats := r.dns.Stats()
+		dnsStats["queue_now"] = r.dns.QueueLength()
+		out["dns"] = dnsStats
 	}
 	if r.endpoint != nil {
 		out["admin_http"] = r.endpoint.Stats() // requests served and refused, connections turned away, workers busy, requests waiting
@@ -753,6 +786,7 @@ func (r *Runtime) answerCall(c call) {
 }
 
 func (r *Runtime) do(actions []node.Action) {
+	defer r.copyCounters()
 	for _, action := range actions {
 		switch a := action.(type) {
 		case node.Send:
