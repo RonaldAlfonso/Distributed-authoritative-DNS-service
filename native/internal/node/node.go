@@ -394,6 +394,9 @@ func (c *Core) Start(nowMs, wallMs float64) []Action {
 // View is the view last published.
 func (c *Core) View() *View { return c.view }
 
+// BootMs is the boot number of this process: a changed value means the process was restarted.
+func (c *Core) BootMs() uint64 { return c.bootMs }
+
 // Joining says whether the node is still waiting to be brought up to date by a leader.
 func (c *Core) Joining() bool { return c.joining }
 

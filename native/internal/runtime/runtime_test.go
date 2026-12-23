@@ -1,0 +1,446 @@
+package runtime
+
+// The tests of tests/test_runtime.py, on real sockets and real disks: runtimes joined by the TCP transport, each with its directory, each
+// answering DNS on its own port.
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"p18/internal/dns"
+	"p18/internal/fsstore"
+	"p18/internal/memfs"
+	"p18/internal/node"
+	"p18/internal/ops"
+	"p18/internal/raft"
+	"p18/internal/transport"
+)
+
+func fast() raft.Config {
+	c := raft.DefaultConfig()
+	c.HeartbeatMs, c.ElectionMinMs, c.ElectionMaxMs, c.LeaseMs, c.StepdownMs, c.StaleWindowMs = 10, 250, 500, 60, 60, 2000
+	return c
+}
+
+func name(t *testing.T, text string) dns.Name {
+	n, err := dns.ParseName(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func createZone(t *testing.T) *ops.Operation {
+	soa := dns.SOA{Mname: name(t, "ns1.example.com."), Rname: name(t, "admin.example.com."), Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400,
+		Minimum: 120}
+	op, err := ops.MakeCreateZone(name(t, "example.com."), soa, 300, []dns.Name{name(t, "ns1.example.com.")}, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+func putA(t *testing.T, owner string, octet byte) *ops.Operation {
+	p, err := ops.MakePut(name(t, owner), dns.TypeA, 60, []dns.Rdata{dns.A{Address: []byte{10, 0, 0, octet}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := ops.MakePutRRset(name(t, "example.com."), p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+func waitFor(condition func() bool, timeout time.Duration) bool {
+	end := time.Now().Add(timeout)
+	for time.Now().Before(end) {
+		if condition() {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return condition()
+}
+
+type member struct {
+	rt      *Runtime
+	server  *transport.PeerServer
+	sender  *transport.Sender
+	deliver func([]byte)
+	mu      sync.Mutex
+}
+
+// cluster is runtimes on 127.0.0.1, on the TCP transport, each with a directory of its own.
+type cluster struct {
+	t       *testing.T
+	ids     []string
+	dirs    map[string]string
+	addrs   map[string]string
+	members map[string]*member
+}
+
+func newCluster(t *testing.T, size int) *cluster {
+	c := &cluster{t: t, dirs: map[string]string{}, addrs: map[string]string{}, members: map[string]*member{}}
+	root := t.TempDir()
+	for i := 0; i < size; i++ {
+		id := fmt.Sprintf("n%d", i)
+		c.ids = append(c.ids, id)
+		c.dirs[id] = filepath.Join(root, id)
+		m := &member{}
+		server, err := transport.Listen("127.0.0.1:0", func(frame []byte) {
+			m.mu.Lock()
+			deliver := m.deliver
+			m.mu.Unlock()
+			if deliver != nil {
+				deliver(frame)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.server = server
+		server.Start()
+		c.addrs[id] = server.Addr().String()
+		c.members[id] = m
+	}
+	for _, id := range c.ids {
+		c.start(id, true)
+	}
+	t.Cleanup(c.stop)
+	return c
+}
+
+func (c *cluster) start(id string, founder bool) {
+	var peers []string
+	addrs := map[string]string{}
+	for _, p := range c.ids {
+		if p != id {
+			peers = append(peers, p)
+			addrs[p] = c.addrs[p]
+		}
+	}
+	cfg := node.DefaultConfig("local", id, peers, uint64(time.Now().UnixMilli()))
+	cfg.Raft, cfg.Bootstrap = fast(), founder
+	files, err := fsstore.Open(c.dirs[id])
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	sender := transport.NewSender(addrs)
+	rt, err := Recover(cfg, files, sender, Options{DNSHost: "127.0.0.1"})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	m := c.members[id]
+	m.mu.Lock()
+	m.rt, m.sender, m.deliver = rt, sender, rt.Deliver
+	m.mu.Unlock()
+	if err := rt.Start(); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// halt stops a node as a crash would: the process is gone. Its files stay.
+func (c *cluster) halt(id string) {
+	m := c.members[id]
+	m.mu.Lock()
+	m.deliver = nil
+	rt, sender := m.rt, m.sender
+	m.rt = nil
+	m.mu.Unlock()
+	rt.Stop()
+	sender.Stop()
+}
+
+func (c *cluster) stop() {
+	for _, id := range c.ids {
+		if c.members[id].rt != nil {
+			c.halt(id)
+		}
+		c.members[id].server.Stop()
+	}
+}
+
+func (c *cluster) running() []*Runtime {
+	var out []*Runtime
+	for _, id := range c.ids {
+		if rt := c.members[id].rt; rt != nil {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+func status(rt *Runtime) map[string]any {
+	data, err := rt.Read("status", dns.Name{}, "", 2*time.Second)
+	if err != nil {
+		return nil
+	}
+	s, _ := data.(map[string]any)
+	return s
+}
+
+// leader is the node that every running node names as leader, when they agree and every one is fresh.
+func (c *cluster) leader() string {
+	seen := ""
+	for _, rt := range c.running() {
+		s := status(rt)
+		if s == nil || s["regime"] != "fresh" || s["leader"] == nil {
+			return ""
+		}
+		if l := s["leader"].(string); seen == "" || seen == l {
+			seen = l
+		} else {
+			return ""
+		}
+	}
+	if seen != "" && c.members[seen].rt == nil {
+		return "" // they still name a node that is gone: its lease has not ended yet
+	}
+	return seen
+}
+
+func (c *cluster) settle() string {
+	var l string
+	if !waitFor(func() bool { l = c.leader(); return l != "" }, 15*time.Second) {
+		c.t.Fatal("no leader that every node names and is fresh")
+	}
+	return l
+}
+
+// dig asks a node a question over UDP, as dig does.
+func dig(t *testing.T, rt *Runtime, owner string) *dns.Message {
+	query, err := dns.EncodeMessage(&dns.Message{Header: dns.Header{ID: 7}, Questions: []dns.Question{{Name: name(t, owner), Qtype: dns.TypeA,
+		Qclass: dns.ClassIN}}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("udp", rt.DNSAddress())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	conn.Write(query)
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := dns.DecodeMessage(buf[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func answers(m *dns.Message, octet byte) bool {
+	return m.Header.Rcode == dns.RcodeNoError && len(m.Answers) == 1 && m.Answers[0].Data.(dns.A).Address[3] == octet
+}
+
+func TestAChangeOnTheLeaderIsAnsweredByEveryNodeOverDNS(t *testing.T) {
+	c := newCluster(t, 3)
+	l := c.settle()
+	leader := c.members[l].rt
+	if o := leader.Admin(createZone(t), "z1", "admin", 5*time.Second); o.Status != "accepted" {
+		t.Fatalf("%+v", o)
+	}
+	if o := leader.Admin(putA(t, "www.example.com.", 1), "w1", "admin", 5*time.Second); o.Status != "accepted" {
+		t.Fatalf("%+v", o)
+	}
+	for _, id := range c.ids {
+		rt := c.members[id].rt
+		if !waitFor(func() bool { return answers(dig(t, rt, "www.example.com."), 1) }, 5*time.Second) {
+			t.Fatalf("%s does not answer the change over DNS", id)
+		}
+	}
+	if m := dig(t, leader, "nope.example.com."); m.Header.Rcode != dns.RcodeNXDomain || !m.Header.AA {
+		t.Fatalf("a missing name: rcode %d", m.Header.Rcode)
+	}
+}
+
+func TestAFollowerSaysWhoTheLeaderIs(t *testing.T) {
+	c := newCluster(t, 3)
+	l := c.settle()
+	for _, id := range c.ids {
+		if id == l {
+			continue
+		}
+		if o := c.members[id].rt.Admin(putA(t, "www.example.com.", 1), "w1", "admin", 5*time.Second); o.Code != "not_leader" || o.Leader != l {
+			t.Fatalf("%+v", o)
+		}
+	}
+}
+
+func TestTheGroupGoesOnWhenItsLeaderStopsAndTheNodeCatchesUpFromItsDisk(t *testing.T) {
+	c := newCluster(t, 3)
+	l := c.settle()
+	c.members[l].rt.Admin(createZone(t), "z1", "admin", 5*time.Second)
+	c.members[l].rt.Admin(putA(t, "www.example.com.", 1), "w1", "admin", 5*time.Second)
+	c.halt(l)
+	next := c.settle()
+	if next == l {
+		t.Fatal("a stopped node is the leader")
+	}
+	if o := c.members[next].rt.Admin(putA(t, "www.example.com.", 2), "w2", "admin", 5*time.Second); o.Status != "accepted" {
+		t.Fatalf("%+v", o)
+	}
+	// a retry on the new leader of what the old one took gets the recorded outcome
+	if o := c.members[next].rt.Admin(putA(t, "www.example.com.", 1), "w1", "admin", 5*time.Second); !o.Duplicate {
+		t.Fatalf("a retry was applied again: %+v", o)
+	}
+	c.start(l, false) // the same directory: it reads its log back and is brought up to date
+	c.settle()
+	rt := c.members[l].rt
+	if !waitFor(func() bool { return answers(dig(t, rt, "www.example.com."), 2) }, 5*time.Second) {
+		t.Fatal("the restarted node does not answer the change made while it was down")
+	}
+}
+
+func TestADamagedDiskStopsTheStartInsteadOfGuessing(t *testing.T) {
+	files := memfs.New()
+	files.Set("meta", []byte("not a record"))
+	files.Set("hardstate", []byte("x"))
+	_, err := Recover(node.DefaultConfig("local", "n0", []string{"n1"}, 1), files, transport.NewSender(nil), Options{})
+	var rerr *RecoveryError
+	if !errors.As(err, &rerr) {
+		t.Fatalf("%v", err)
+	}
+}
+
+// --- the queues -------------------------------------------------------------------------------------
+
+func idle(t *testing.T, opts Options) *Runtime {
+	cfg := node.DefaultConfig("local", "n0", []string{"n1", "n2"}, 1)
+	cfg.Raft = fast()
+	rt, err := Recover(cfg, memfs.New(), transport.NewSender(nil), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rt
+}
+
+func TestDeliverNeverBlocksAndAFullInboxDropsTheNewest(t *testing.T) {
+	rt := idle(t, Options{InboxSize: 2})
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 5; i++ {
+			rt.Deliver([]byte{byte(i)})
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Deliver blocked")
+	}
+	if rt.stats["inbox_dropped"] != 3 || len(rt.inbox) != 2 || (<-rt.inbox).frame[0] != 0 {
+		t.Fatalf("%v", rt.stats)
+	}
+}
+
+func TestAFullAdminQueueAnswersRateLimitedAtOnce(t *testing.T) {
+	rt := idle(t, Options{})
+	for i := 0; i < AdminQueue; i++ {
+		rt.admin <- node.AdminRead{}
+	}
+	start := time.Now()
+	o := rt.Admin(putA(t, "www.example.com.", 1), "w1", "admin", 5*time.Second)
+	if o.Code != "rate_limited" || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("%+v after %v", o, time.Since(start))
+	}
+	if _, err := rt.Read("status", dns.Name{}, "", time.Second); !errors.As(err, new(*NoAnswer)) {
+		t.Fatal("a read the node cannot take must say so, and not look like a missing thing:", err)
+	}
+}
+
+func TestStoppingAnswersTheCallersThatWait(t *testing.T) {
+	rt := idle(t, Options{})
+	results := make(chan node.AdminOutcome, 1)
+	go func() { results <- rt.Admin(putA(t, "www.example.com.", 1), "w1", "admin", 10*time.Second) }()
+	time.Sleep(50 * time.Millisecond) // the request waits in the queue of a loop that never started
+	rt.Stop()
+	select {
+	case o := <-results:
+		if o.Status != "unknown" {
+			t.Fatalf("%+v", o)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a caller still waits after the stop")
+	}
+	if o := rt.Admin(putA(t, "www.example.com.", 1), "w2", "admin", time.Second); o.Code != "not_ready" {
+		t.Fatalf("a stopped node answers at once: %+v", o)
+	}
+	if s, err := rt.Read("status", dns.Name{}, "", time.Second); err != nil || s.(map[string]any)["stopped"] != "stopped" {
+		t.Fatalf("the status of a stopped node says why: %v %v", s, err)
+	}
+}
+
+// --- the senders ------------------------------------------------------------------------------------
+
+type gate struct {
+	mu    sync.Mutex
+	open  chan struct{}
+	sent  [][]byte
+	panic bool
+}
+
+func (g *gate) Send(dst string, frame []byte) {
+	<-g.open
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.panic {
+		panic("a transport that fails")
+	}
+	g.sent = append(g.sent, frame)
+}
+
+func frame(kind byte, mark byte) []byte { return []byte{'P', '1', '8', 'N', 1, kind, 0, mark} }
+
+func TestANewerAppendEntriesReplacesTheOneThatWaitedAndOtherFramesStay(t *testing.T) {
+	rt := idle(t, Options{})
+	g := &gate{open: make(chan struct{})}
+	o := newOutbound("n1", g, 8, rt)
+	o.start()
+	defer o.stop()
+	o.put(frame(1, 0)) // taken by the goroutine, which waits at the gate
+	time.Sleep(20 * time.Millisecond)
+	o.put(frame(appendEntries, 1))
+	o.put(frame(3, 2))
+	o.put(frame(appendEntries, 3))
+	close(g.open)
+	waitFor(func() bool { g.mu.Lock(); defer g.mu.Unlock(); return len(g.sent) == 3 }, time.Second)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.sent) != 3 || g.sent[1][7] != 2 || g.sent[2][7] != 3 {
+		t.Fatalf("%v", g.sent)
+	}
+}
+
+func TestAFullOutboundQueueDropsAndCountsAndAFailingTransportDoesNotEndTheSender(t *testing.T) {
+	rt := idle(t, Options{})
+	g := &gate{open: make(chan struct{})}
+	o := newOutbound("n1", g, 2, rt)
+	o.start()
+	defer o.stop()
+	o.put(frame(1, 0))
+	time.Sleep(20 * time.Millisecond)
+	for i := 1; i <= 4; i++ {
+		o.put(frame(1, byte(i)))
+	}
+	if rt.stats["outbound_dropped"] != 2 {
+		t.Fatal(rt.stats)
+	}
+	g.mu.Lock()
+	g.panic = true
+	g.mu.Unlock()
+	close(g.open)
+	if !waitFor(func() bool { rt.mu.Lock(); defer rt.mu.Unlock(); return rt.stats["send_errors"] == 3 }, time.Second) {
+		t.Fatal("the sender stopped at the first failure:", rt.stats)
+	}
+}
