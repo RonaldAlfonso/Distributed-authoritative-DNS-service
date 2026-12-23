@@ -36,6 +36,12 @@ shows each node. It asks each node for its signed status, so it also proves that
 
 The nodes need a few seconds to elect a leader (an election timeout is 1 to 2 seconds).
 
+### The Go node
+
+    python3 -m p18.adapters.deploy up --go
+
+does the same with the node of `native/` (the service of 2027-01-01). The image `p18-node-go:latest` is built from `native/Dockerfile` in two stages: the official Go toolchain, pinned by digest, compiles one static binary from the standard library only, and the image that runs holds that binary and nothing else (about 6 MB). The containers get the same `docker run`, the same network, ports, keys and flags as the Python node, and `kill`, `start`, `stop`, `restart` and `logs` work the same. Until the Go node has its administrative endpoint (lane A), `status` and `demo`, which ask that endpoint, do not answer; the leader is in the events of each node (`logs`, the `role` events). `tests/test_deploy.py`, `GoDockerDeploymentTest`, starts five Go containers, kills two at once (the leader among them) and checks that the other three elect another leader and answer DNS, and that the two come back on their files; CI runs it.
+
 ### What `up` made
 
 | Path | What |

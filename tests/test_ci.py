@@ -39,6 +39,7 @@ class WorkflowTest(unittest.TestCase):
         text = "\n".join(lines())
         self.assertIn('P18_DOCKER: "1"', text)
         self.assertIn("tests.test_deploy.DockerDeploymentTest", text)
+        self.assertIn("tests.test_deploy.GoDockerDeploymentTest", text)  # and the same with the Go node
 
     def test_it_reads_the_repository_and_nothing_more(self):
         text = "\n".join(lines())

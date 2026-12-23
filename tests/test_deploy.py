@@ -64,7 +64,7 @@ class FakeDocker:
 
 
 def args(**overrides):
-    base = dict(name="p18", image="p18-node:latest", nodes=3, listen="127.0.0.1", dns_port=5301, admin_port=8801, subnet=None, no_build=False)
+    base = dict(name="p18", image="p18-node:latest", nodes=3, listen="127.0.0.1", dns_port=5301, admin_port=8801, subnet=None, no_build=False, go=False)
     base.update(overrides)
     return type("Args", (), base)()
 
@@ -239,6 +239,25 @@ class UpTest(Case):
         self.assertEqual([n["id"] for n in state["nodes"]], ["n1", "n2", "n3"])
         key = read(os.path.join(self.dir, "keys", "cluster.key")).strip()
         self.assertEqual(len(bytes.fromhex(key)), 32)
+
+    def test_go_builds_the_go_node_from_native_and_runs_it_with_the_same_command_line(self):
+        docker = FakeDocker()
+        self.assertEqual(self.up(docker, go=True), 0)
+        build = next(call for call in docker.calls if call[0] == "build")
+        self.assertEqual(build[:2], ["build", "-t"])
+        self.assertEqual(build[2], deploy.GO_IMAGE)
+        self.assertTrue(build[4].endswith(os.path.join("native", "Dockerfile")) and build[5].endswith("native"), build)
+        runs = [call for call in docker.calls if call[0] == "run"]
+        state = deploy.load_state(self.dir)
+        self.assertEqual((state["image"], state["go"]), (deploy.GO_IMAGE, True))
+        for call in runs:  # the image of the Go node, and after it the flags of server.py, as for the Python node
+            at = call.index(deploy.GO_IMAGE)
+            self.assertEqual(call[at + 1:at + 3], ["--id", call[call.index("--hostname") + 1]])
+            self.assertIn("--cluster-key-file", call)
+
+    def test_an_image_given_by_name_is_kept_with_go(self):
+        self.assertEqual(deploy.image_of(args(go=True, image="mine:1")), "mine:1")
+        self.assertEqual(deploy.image_of(args(go=False)), deploy.DEFAULT_IMAGE)
 
     def test_only_the_up_of_a_new_group_starts_founders(self):
         docker = FakeDocker()
@@ -600,6 +619,67 @@ class DockerDeploymentTest(unittest.TestCase):
                 break
             time.sleep(1)
         self.assertEqual(out.getvalue().count("fresh"), 3, out.getvalue())
+
+
+
+def roles(container):
+    """The leader and the term of the last role event of a container (the events of the node on its standard output)."""
+    done = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
+    leader, term = None, 0
+    for line in (done.stdout + done.stderr).splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "role":
+            leader, term = event.get("leader"), event.get("term", 0)
+    return leader, term
+
+
+@unittest.skipUnless(os.environ.get("P18_DOCKER") == "1" and shutil.which("docker"), "set P18_DOCKER=1 with Docker running to start real containers")
+class GoDockerDeploymentTest(unittest.TestCase):
+    """Five containers of the Go node: they elect a leader, answer DNS on their published ports, and go on when two of them are killed at once,
+    the leader among them; the two come back on their files. ``status`` and ``demo`` need the administrative endpoint, which the Go node does not
+    have yet, so the leader is read from the events of each container."""
+
+    def agreed(self, ids):
+        seen = {roles("p18g-" + node) for node in ids}
+        return seen.pop() if len(seen) == 1 else (None, 0)
+
+    def wait_agreed(self, ids, not_leader=None, timeout=40):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            leader, term = self.agreed(ids)
+            if leader is not None and leader != not_leader:
+                return leader, term
+            time.sleep(0.5)
+        self.fail("%s did not agree on a leader" % ", ".join(ids))
+
+    def test_five_go_containers_survive_two_failures_at_once(self):
+        directory = tempfile.mkdtemp(prefix="p18-docker-go-")
+        self.addCleanup(lambda: shutil.rmtree(directory, ignore_errors=True))
+        base = ["--dir", directory]
+        out = io.StringIO()
+        self.addCleanup(lambda: main(base + ["down", "--purge"], out=io.StringIO(), err=io.StringIO()))
+        self.assertEqual(main(base + ["up", "--go", "--nodes", "5", "--name", "p18g", "--dns-port", "26301", "--admin-port", "29801"], out=out, err=out), 0,
+                         out.getvalue())
+        ids = ["n1", "n2", "n3", "n4", "n5"]
+        leader, term = self.wait_agreed(ids)
+        for index in range(5):  # every node answers DNS on its published port: REFUSED, as no zone exists yet
+            reply = deploy.dig(26301 + index, "example.test.", timeout=3)
+            self.assertEqual(reply.header.rcode, 5, index)
+        other = next(node for node in ids if node != leader)
+        for victim in (leader, other):
+            self.assertEqual(main(base + ["kill", victim], out=io.StringIO(), err=io.StringIO()), 0)
+        rest = [node for node in ids if node not in (leader, other)]
+        new, new_term = self.wait_agreed(rest, not_leader=leader)
+        self.assertGreater(new_term, term)
+        for node in rest:
+            reply = deploy.dig(26301 + ids.index(node), "example.test.", timeout=3)
+            self.assertEqual(reply.header.rcode, 5, node)
+        for victim in (leader, other):
+            self.assertEqual(main(base + ["start", victim], out=io.StringIO(), err=io.StringIO()), 0)
+        self.assertEqual(self.wait_agreed(ids)[0], new, "the two come back on their files and follow the new leader")
 
 
 if __name__ == "__main__":

@@ -62,6 +62,10 @@ jobs:
         env:
           P18_DOCKER: "1"
         run: python3 -m unittest tests.test_deploy.DockerDeploymentTest -v
+      - name: Five Go containers survive two failures at once
+        env:
+          P18_DOCKER: "1"
+        run: python3 -m unittest tests.test_deploy.GoDockerDeploymentTest -v
 
   go:
     name: Go module
