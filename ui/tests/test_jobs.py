@@ -49,6 +49,11 @@ class JobRunnerTest(unittest.TestCase):
         self.assertEqual(job.state, FAILED)
         self.assertEqual(list(job.steps[2].lines), [])
 
+    def test_an_exit_code_the_step_expects_is_not_a_failure(self):
+        job = self.run_job([Step(py("import sys; sys.exit(1)"), "refused", ok_codes=(0, 1)), Step(py("print('next')"), "after")])
+        self.assertEqual([s.state for s in job.steps], [OK, OK])
+        self.assertEqual(job.steps[0].returncode, 1)
+
     def test_the_error_output_is_kept_with_the_output(self):
         job = self.run_job([Step(py("import sys; print('out'); sys.stderr.write('err\\n')"), "mix")])
         self.assertEqual(sorted(job.steps[0].lines), ["err", "out"])

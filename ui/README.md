@@ -1,136 +1,118 @@
 # Console of the P18 DNS service
 
-A page that starts the group of nodes, shows how it comes up, and lets an administrator and simulated clients use it. Every button runs one of the
-commands of the README ("Use the nodes from other terminals") and shows the line it runs before and after. Nothing is simulated: the nodes are the
-Ray actors of the prototype, and what the diagram shows is what they say about themselves.
+A page that brings up a group of Go nodes in Docker, draws how they talk to each other and replicate, and walks through the service step by step:
+every card runs a real command, shows that exact command before it runs, explains what it does and why, and says what to watch on the map while it
+happens. The page is in Spanish.
 
-It is a tool next to the project and not a part of it. It lives in this folder, nothing in `src/` or `tests/` knows about it, and deleting the folder
-leaves the repository as it was. It uses the project in two ways: it runs its commands, and to read the state of the nodes it uses
-`p18.adapters.admin_client` as a library (reads only). It needs Python 3.10 or newer and nothing else; the page loads no font, script or image from
-outside, so it works with no network.
+Nothing on the page is simulated. The nodes are the `p18-node` containers that `deploy up` starts, the commands are the ones of
+[docs/operations.md](../docs/operations.md), and everything the map draws comes from a real source (see "Where each thing comes from").
+
+It is a tool next to the service and not a part of it: nothing in `src/`, `native/` or `tests/` knows about it, and deleting this folder leaves the
+repository as it was. It needs Python 3.10 or newer, Docker, and `dig` for the DNS cards; the page loads no font, script or image from outside.
 
 ## Start it
 
-    python3 ui/server.py --ray-python ~/.venvs/p18-ray/bin/python
+    python3 ui/server.py
 
-It prints an address with a token, `http://127.0.0.1:8080/?t=...`; open that one. `--ray-python` is the interpreter that has Ray (`pip install ray==2.60.0`);
-it is used only to start the nodes, and every other command uses `--python` (by default, the interpreter that runs the console).
+It prints an address with a token, `consola: http://127.0.0.1:8080/?t=...`, and opens it. Then follow the "Recorrido" tab from the top: build the
+image, bring up the group, write, and break things.
 
 | Option | Default | |
 |---|---|---|
-| `--bind` | `127.0.0.1` | Address to listen on. Only a container needs another one (`0.0.0.0`): see "With Docker" |
 | `--port` | 8080 | Port of the console; `0` picks a free one |
-| `--public-port` | `--port` | The port that the browser uses, if the container publishes another |
-| `--dir` | `/tmp/p18` | Where the group keeps its keys and files. The same directory again keeps the zones |
-| `--python` | this one | Interpreter of `admin_client`, the clients and the rest |
-| `--ray-python` | `--python` | Interpreter that has Ray |
+| `--dir` | `~/p18-consola` | `deploy --dir`: the keys, the data of each node and `deployment.json`. The same directory again finds the same group |
+| `--name` | `p18c` | Name of the group: prefix of its containers and of its network |
+| `--dns-port` | 5401 | DNS port of the first node on the host; node *i* uses this + *i* − 1 |
+| `--admin-port` | 8901 | Admin port of the first node on the host |
+| `--python` | this one | Interpreter of the project commands (`deploy`, `admin_client`, `clients`) |
 | `--no-open` | | Do not open the browser |
 
-Ctrl-C in the terminal stops the console and, if the group is running, the group: Ctrl-C is sent to the nodes' command as a person would.
+Ctrl-C stops the console and leaves the group running: the "Apagar el grupo" card, or `deploy --dir DIR down`, stops it. A console started again
+with the same `--dir` picks the group up where it was.
 
-## Language
+The group gets its own name and ports so that it does not collide with a group started by hand with the defaults of `deploy` (`p18`, 5301, 8801).
 
-The page is in English and Spanish. It starts in the language of the browser; the EN / ES switch at the top right changes it at once, in everything
-(buttons, diagram, tables, the labels of the jobs that already ran, and the messages of the server) and the choice is remembered in the browser.
+## The tabs
 
-What the project prints itself, such as the output of a command or the messages of `ray_demo`, stays as it is: it is the output of the command and not
-a text of the console. The values of the protocol (`applied`, `not_leader`, the RCODEs) are not translated either. The texts are in `static/i18n.js`. The
-server sends its own messages in English with a key and its parameters, and the page looks the key up in its Spanish catalog; a test checks that the two
-languages have the same keys and the same placeholders, that every text that the HTML or the script asks for exists, and that every message of the server
-is translated.
+**Recorrido**: five chapters of cards, from the simple to the complex.
 
-## What each button runs
-
-| Button | Command (the page shows it, with the real ports) |
+| Chapter | Cards |
 |---|---|
-| Start group | `PYTHONPATH=src python3 -m p18.adapters.ray_demo --nodes N --no-demo --dir DIR` |
-| Stop group | Ctrl-C to that command |
-| Create `example.test.` | three `python3 -m p18.adapters.admin_client --node LEADER --credentials DIR/keys/root.json submit ID '{...}'`: zone, `ns1`, `www` |
-| Write, wait, ask all | one `submit` of a `put_rrset`, `sleep 1`, and `python3 -m p18.adapters.clients --node ... --expect ADDRESS --json` |
-| Send operation | one `submit` of `create_zone`, `delete_zone`, `put_rrset` or `delete_rrset`, to the leader or to the node you choose (a follower answers `not_leader` and names the leader) |
-| Run clients | `python3 -m p18.adapters.clients --node ... --name ... --clients N --seconds S [--qps R] [--expect V] --json` |
-| Ask (dig) | `dig @127.0.0.1 -p PORT NAME TYPE +norecurse +short`, only if `dig` is installed |
+| 1. Levantar el grupo | build the image; `deploy up` with 3, 5, 7 or 9 nodes; `deploy status` |
+| 2. Escribir y replicar | create `example.test.`; write a record through the leader; write through a follower (and see `not_leader`); `dig` every node |
+| 3. Fallas: nodos que caen | kill a follower; kill the leader (an election); kill the leader and a follower at once; start what is down |
+| 4. Fallas: red y procesos | take the leader off the network and back; freeze the leader (`docker pause`) and unfreeze it; stop (SIGTERM) and start a node |
+| 5. Tamaño y apagado | change the size of the group; `deploy down`, with or without the data |
 
-Operation IDs are made by the console, one for each operation, so a button can be pressed again. The one difference from the README is `--json` on the
-clients, which the page needs to draw the table; the command that is shown has it.
+A card shows its command when it scrolls into view ("Ver comando" shows it again with the current choices), and "Ejecutar" runs it. A card that
+cannot run now says why under its buttons (no group yet, no leader, nothing down...).
 
-## What the page shows, and where it comes from
+**Laboratorio**: the same actions without the explanations. Each node has the buttons that fit its state (a node that is down can only be started,
+an isolated one can be reconnected...), a form writes any operation through all the nodes or through one, and there are `dig`, the simulated clients
+and the state of an operation by its id.
 
-| On the screen | Source |
+**Comandos**: every job the console ran, with the exact line of each step, its output and its exit code. A running job can be cancelled.
+
+**Zona**: the content of a zone as the leader has it, with its version and its hash.
+
+## What each card runs
+
+Every command is a fixed list of arguments for `subprocess`, never text for a shell ([p18ui/commands.py](p18ui/commands.py)), so nothing typed in a
+form can become a second command. What is typed is checked first: zone and record names, record types, numbers and their range, node names
+(`n1`..`n99`, and the node must be in the group).
+
+| Action | Command |
 |---|---|
-| A node appears | The table of ports that `ray_demo` prints as each node starts. Nodes that have not printed yet are dashed slots |
-| Role, term, regime, `idx`, leader | `GET /v1/status` of each node, once a second, signed with the key of the group. A node that does not answer is *down*; one that never answered is *starting* |
-| A dot from the leader to a follower | The follower's applied index grew between two polls: an entry was replicated. It is an observation drawn as an animation, not a trace of the frames |
-| Dots from the administrator or the clients, lit links | A job with that command is running now |
-| Note beside the administrator | The JSON that `admin_client` printed (`accepted`, `refused`, `rejected`, and the leader to ask) |
-| Notes beside the nodes | The result of the clients: answered, p99, and lost or wrong answers |
-| Zones tab | `GET /v1/zones` and `GET /v1/zones/{zone}` of the leader |
-| Commands tab | Every command that ran, its output (the last 300 lines) and its exit status |
+| build, up, status, down | `python3 -m p18.adapters.deploy --dir DIR build` / `up --nodes N --name NAME --dns-port P --admin-port P` / `status` / `down [--purge]` |
+| kill, stop, start, restart a node | `python3 -m p18.adapters.deploy --dir DIR kill n2` |
+| isolate, reconnect | `docker network disconnect NET CONTAINER`, `docker network connect --ip IP NET CONTAINER` (the same address its neighbours know) |
+| freeze, unfreeze | `docker pause CONTAINER`, `docker unpause CONTAINER` |
+| write | `python3 -m p18.adapters.admin_client --node n1=127.0.0.1:8901 ... --credentials DIR/keys/root.json --deadline 20 submit ID JSON` |
+| state of an operation | `python3 -m p18.adapters.admin_client --node ... op ID` |
+| dig | `dig @127.0.0.1 -p PORT NAME TYPE +norecurse +time=2 +tries=1` |
+| clients | `python3 -m p18.adapters.clients --node 127.0.0.1:PORT ... --name NAME --clients N --seconds S --json` |
+| resize | `deploy down --purge`, then `deploy up --nodes N`: the group is fixed, so a new size is a new group |
 
-Right after a write, a follower can still answer with the old value for a few tens of milliseconds. "Write, wait, ask all" waits a second for that; the
-clients, asked without waiting, count those answers as wrong.
+A write "por todos" gives the client every node: it follows the node that says it is the leader. A write through one node shows what that node
+answers, so a follower answers `not_leader`. An exit code of 1 from `admin_client` is a refused operation, an answer of the service, and the step
+counts as done. "Líder" and "un seguidor" are resolved when the card runs, with what the console sees at that moment.
 
-## Safety
+Only one job that changes the whole group (build, up, down, resize) runs at a time. After every step that changes containers the console reads
+Docker again, so the next card does not decide with an old picture.
 
-The console starts commands, so it is careful about who asks. It listens on `127.0.0.1` only. Every call to `/api` carries the token that is made at each
-start (it is in the address that the console prints); a request with another `Host` (a DNS rebinding) or another `Origin` is refused, and no CORS header
-is sent. A button is a fixed command: what a person types is checked (names, types, TTL, numbers, at most 64 clients for 60 s) and goes in as one
-argument of a list, never to a shell. The clients can only ask the nodes of the group. The key of the group is read on the server and never sent to the
-page. Every dynamic text goes into the page as text, never as HTML.
+## Where each thing comes from
 
-## With Docker
+[p18ui/observer.py](p18ui/observer.py) reads four sources every half second:
 
-The image holds the whole prototype (Python 3.10, Ray 2.60.0, `dig`, `src/` and this console), so nothing has to be installed on the machine but Docker,
-and the `--ray-python` option is not needed. It is 382 MB. From the root of the repository:
+- **`deployment.json`**, written by `deploy up`: the nodes, their containers, their fixed addresses and their ports.
+- **Docker**: `docker ps -a --filter name=^NAME-` gives the state of each container (running, paused, exited) and its networks. A running container
+  that is not on the network of the group is drawn as isolated.
+- **The signed status of each node**: `GET /v1/status` with the key of the administrator, only for the nodes that are running and on the network.
+  It gives the role, the term, the leader it knows, the regime (Fresh, Stale, Expired), the indexes, and on the leader the `match_index` and the lag
+  of each follower. Its counters `frame_sent,type=...` say how many frames of each type the node sent.
+- **The events of each node**: `DIR/data/NODE/events.jsonl`, read from the disk as the node writes it, so they keep coming from an isolated node.
+  The role changes become lines in the "Eventos" panel; the steps of each operation (`appended` on the leader, `applied` on each node, `replied` to
+  the client) become the bars of the replication panel, with the milliseconds between them.
 
-    docker build -f ui/Dockerfile -t p18-console .
-    docker run --rm --init --stop-timeout 60 -p 127.0.0.1:8080:8080 -v p18-data:/data p18-console
+The dots that travel on the map come from the counters: how many frames of each type each node sent since the previous reading. The counter does
+not say to whom; the map infers it from the role (an AppendEntries goes from the leader to its followers, a reply goes back to the leader, a vote
+request goes to every node).
 
-It prints the address with the token (`http://127.0.0.1:8080/?t=...`). Why each flag:
+## Who may use it
 
-| Flag | Why |
-|---|---|
-| `-p 127.0.0.1:8080:8080` | Inside the container the console listens on every interface, so that the host can reach it. The host must publish the port **on its loopback only**: with `-p 8080:8080` it would be open to the network, protected by the token and the check of the `Host` header alone (the console warns of it when it starts). Another port of the host, such as `-p 127.0.0.1:9000:8080`, needs `--public-port 9000` after the name of the image |
-| `--init` | Ray starts many processes; a minimal init reaps them |
-| `--stop-timeout 60` | `docker stop` sends SIGTERM, the console stops the group with Ctrl-C as it does in a terminal. With 3, 5 and 9 nodes it took 2, 1.4 and 1.4 s, always with exit status 0; 60 s is a margin for a machine that is loaded |
-| `-v p18-data:/data` | The group keeps its keys and zones there. A new container on the same volume found the zone again |
+The server runs commands on the machine, so it guards who asks ([p18ui/app.py](p18ui/app.py)):
 
-**What is pinned.** The base image is pinned by its digest (`python:3.10-slim`, which is Python 3.10.22 on Debian 13 today), Ray is at `2.60.0`, as in
-`pyproject.toml`, and the packages that it pulls in are at the versions of `ui/constraints.txt` (18 pins, Ray among them). A build later gives the same Python environment as one
-today; a test checks that every package in the file is pinned and that Ray is the version of the project. What is not pinned is `dnsutils`, the package
-with `dig` that is taken from the Debian archive when the image is built: only the *Ask (dig)* button uses it. To update the pins, see the header of the
-file.
-
-The container runs as a user that is not root. The ports of the nodes (DNS and administration) are inside the container and are not published: use the
-buttons of the console, or `docker exec`.
-
-**About `/dev/shm`.** With the 64 MB that Docker gives by default, Ray warns in the output of the group that its object store is on the disk of the
-container and "will harm performance". For this prototype it did not: a new container started the group of three nodes in 6 s with the default, with
-`--shm-size=1g` and with `--shm-size=8g` (three rounds of each, interleaved), and eight clients over six seconds got 68.9 to 70.5 thousand answers with a p99 of
-1.7 ms in all of them. `--shm-size=8g` makes the warning disappear and changes nothing else that was measured.
-
-**About the time to start.** About 6 s on a machine that is quiet, in a new container each time. When the machine is loaded it takes much longer: it took 47 s
-with a load average above 20, and once, in that state, the group did not come up in two minutes (`GetTimeoutError` from `ray_demo`). It did not happen again
-in thirty-odd starts on a quiet machine, so the cause is the load of the machine and not the container; the console then says what the command said.
-
-The prototype also runs with no console, by changing the command:
-
-    docker run --rm --entrypoint python p18-console -m p18.adapters.ray_demo --nodes 3 --exit-after-demo
-
-This is one container with all the nodes inside, as Ray actors, as on a machine without Docker. A container for each node, with its own network and disk,
-is what the native implementation of the second phase does (`delivery-2`, `docs/operations.md`): the nodes of this prototype do not talk over sockets but
-through Ray, so there is nothing for a network between containers to carry.
-
-## Not built
-
-- Killing, stopping and starting one node, and cutting the network between nodes. They are methods of `RayCluster`, which only exist in the process
-  that started the group, so they need the console to own the group instead of running `ray_demo`. Not done: this version only runs commands.
-- A section to manage the server (keys, users, metrics), as the consoles of other DNS servers have.
-- More than one group at a time, and choosing the ports: `ray_demo` picks them.
+- It listens on `127.0.0.1` only.
+- Every `/api` call carries the token printed at start (the page keeps it in the tab's session storage and drops it from the address bar).
+- The `Host` header must be the loopback address of the console, so a page reached through another name (DNS rebinding) is refused.
+- A call with an `Origin` must come from the console itself, and there are no CORS headers, so no other page can read an answer.
+- A refused request closes its connection, so its body is never read as a second request.
+- The key of the administrator stays on the server: the page never sees it.
 
 ## Tests
 
-    PYTHONPATH=src:ui python3 -m unittest discover -s ui/tests -t ui
+    cd ui && python3 -m unittest discover -s tests -t .
 
-They cover the commands and what is refused, the job runner with real subprocesses (output, failure, Ctrl-C, a command that ignores it), the state of the
-group from the output of `ray_demo` and from fake polls, and the HTTP server with its token, host and origin checks. They need no Ray and no browser.
+They check what is typed, the arguments of every command, the plan of every action and of every card of the guide with each of its options, the
+observer against fake Docker and status sources and real event files, the job runner with real processes, and the HTTP server with its guards.
+They need neither Docker nor a group.

@@ -1,689 +1,429 @@
-'use strict';
-/* The console of the P18 DNS service.
- *
- * The page keeps no state of its own about the group: every 700 ms it asks the console for the state (the nodes that the group printed, what each node
- * says about itself, the commands that ran) and draws it. A button posts what the form says; the console checks it, runs the fixed command and the
- * job appears in the list. All text that comes from outside (command output, zone data) is put in with textContent and never as HTML.
- */
-(() => {
-  const $ = (id) => document.getElementById(id);
-  const SVGNS = 'http://www.w3.org/2000/svg';
-  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+"use strict";
+// La página de la consola. Lee el estado cada medio segundo (/api/state), dibuja el mapa, los eventos y la replicación, y corre las acciones
+// (/api/run) mostrando antes el comando exacto (/api/preview). Todo texto que viene del servidor entra como texto, nunca como HTML.
 
-  // --- the token and the calls -------------------------------------------------------------------------------------------------------------------
-  const query = new URLSearchParams(location.search);
-  let token = query.get('t');
+const params = new URLSearchParams(location.search);
+if (params.get("t")) { sessionStorage.setItem("p18token", params.get("t")); history.replaceState(null, "", "/" + location.hash); }
+const TOKEN = sessionStorage.getItem("p18token") || "";
+
+const SVGNS = "http://www.w3.org/2000/svg";
+const COLORS = { leader: "#fbbf24", follower: "#60a5fa", candidate: "#a78bfa", none: "#475569",
+  fresh: "#34d399", stale: "#fbbf24", expired: "#f87171", starting: "#94a3b8" };
+const MSG = { AppendEntries: ["#fbbf24", 4], InstallSnapshot: ["#f472b6", 5], PreVote: ["#a78bfa", 4], RequestVote: ["#a78bfa", 5],
+  PreVoteReply: ["#c4b5fd", 3], VoteReply: ["#c4b5fd", 3], AppendReply: ["#93c5fd", 3], SnapshotReply: ["#f9a8d4", 3] };
+
+let state = null, seq = 0, events = [], guide = null, positions = {}, particles = [], lastPoll = 0;
+const watched = new Map(); // job id -> callback de cuando cambia
+
+// --- utilidades -------------------------------------------------------------------------------------------------------------------------
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") node.className = v; else if (k.startsWith("on")) node.addEventListener(k.slice(2), v); else if (v !== undefined && v !== null) node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined) node.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return node;
+}
+function svg(tag, attrs, text) {
+  const node = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+async function api(path, body) {
+  const opts = { headers: { "X-Console-Token": TOKEN } };
+  if (body !== undefined) { opts.method = "POST"; opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({ error: "respuesta ilegible" }));
+  if (!res.ok) throw new Error(data.error || ("error " + res.status));
+  return data;
+}
+function clock(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  return d.toLocaleTimeString("es", { hour12: false }) + "." + String(d.getMilliseconds()).padStart(3, "0");
+}
+const roleName = r => ({ leader: "líder", follower: "seguidor", candidate: "candidato" }[r] || "—");
+const dockerName = s => ({ running: "corriendo", paused: "congelado", isolated: "aislado (sin red)", exited: "caído", missing: "sin contenedor",
+  created: "creado", dead: "muerto", restarting: "reiniciando" }[s] || s);
+
+// --- estado -----------------------------------------------------------------------------------------------------------------------------
+
+async function poll() {
   try {
-    if (token) sessionStorage.setItem('console-token', token); else token = sessionStorage.getItem('console-token');
-  } catch (e) { /* no storage: the token stays in memory */ }
-  if (query.has('t')) history.replaceState(null, '', location.pathname);
-
-  async function api(method, path, body) {
-    const init = { method, headers: { 'X-Console-Token': token || '' } };
-    if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
-    let res;
-    try { res = await fetch(path, init); } catch (e) { return { ok: false, status: 0, data: { error: 'cannot reach the console', local: 'err.unreachable' } }; }
-    let data;
-    try { data = await res.json(); } catch (e) { data = { error: 'the console sent something that is not JSON', local: 'err.notjson' }; }
-    return { ok: res.ok, status: res.status, data };
-  }
-
-  // --- small helpers -----------------------------------------------------------------------------------------------------------------------------
-  function h(tag, props, ...kids) {
-    const e = document.createElement(tag);
-    for (const [k, v] of Object.entries(props || {})) {
-      if (v === undefined || v === null || v === false) continue;
-      if (k === 'class') e.className = v; else if (k === 'text') e.textContent = v; else e.setAttribute(k, v === true ? '' : v);
+    const data = await api("/api/state?since=" + seq);
+    document.getElementById("conn").textContent = "conectado";
+    const before = state;
+    state = data;
+    if (data.group.events.length) { events = events.concat(data.group.events).slice(-250); seq = data.group.seq; renderEvents(data.group.events.length); }
+    if (data.group.seq < seq) { seq = data.group.seq; events = []; renderEvents(0); } // un grupo nuevo
+    spawnMessages(before, data);
+    render();
+    for (const [id, cb] of watched) {
+      const job = data.jobs.find(j => j.id === id);
+      if (job) cb(job);
     }
-    for (const kid of kids.flat(Infinity)) if (kid !== null && kid !== undefined && kid !== false) e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
-    return e;
+  } catch (e) {
+    document.getElementById("conn").textContent = "sin conexión: " + e.message;
   }
-  function s(tag, attrs, text) {
-    const e = document.createElementNS(SVGNS, tag);
-    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
-    if (text !== undefined) e.textContent = text;
-    return e;
-  }
-  const setText = (e, t) => { if (e.textContent !== t) e.textContent = t; };
-  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour12: false });
-  const seconds = (a, b) => { const d = Math.max(0, b - a); return d < 10 ? d.toFixed(1) + ' s' : Math.round(d) + ' s'; };
-  const num = (n) => (typeof n === 'number' ? n.toLocaleString(lang === 'es' ? 'es-ES' : 'en-US') : String(n));
-  const ms = (n) => (n === null || n === undefined ? '–' : n < 10 ? n.toFixed(2) : n.toFixed(1));
+  setTimeout(poll, 500);
+}
 
-  // --- the language ----------------------------------------------------------------------------------------------------------------------------
-  // The catalogs are in i18n.js. Whatever the server says carries its English text and a key; in Spanish the key is looked up in I18N_ERR.
-  const CAT = window.I18N || { en: {} };
-  const ERR = window.I18N_ERR || {};
-  let lang = 'en';
-  try { lang = localStorage.getItem('console-lang') || ''; } catch (e) { /* no storage */ }
-  if (!CAT[lang]) lang = String(navigator.language || 'en').toLowerCase().startsWith('es') ? 'es' : 'en';
-  const fmt = (text, params) => text.replace(/\{(\w+)\}/g, (m, k) => (params && params[k] !== undefined && params[k] !== null ? params[k] : m));
-  function lookup(key) {
-    if (CAT[lang] && CAT[lang][key] !== undefined) return CAT[lang][key];
-    return CAT.en[key];
-  }
-  const t = (key, params) => { const v = lookup(key); return v === undefined ? key : fmt(v, params); };
-  // a word that the server sends (a role, a state, a status): in the catalog if it is there, as it came if not
-  const word = (prefix, value) => (value !== null && value !== undefined && lookup(prefix + '.' + value) !== undefined ? t(prefix + '.' + value) : String(value ?? ''));
-  // `code` and **bold** in a text of the catalog, as nodes: never HTML
-  function rich(text) {
-    return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter((x) => x !== '').map((part) => {
-      if (part.startsWith('`')) return h('code', { text: part.slice(1, -1) });
-      if (part.startsWith('**')) return h('b', { text: part.slice(2, -2) });
-      return document.createTextNode(part);
-    });
-  }
-  function errText(data) {
-    if (!data) return t('err.generic');
-    if (data.local) return t(data.local);
-    if (lang !== 'en' && data.key && ERR[lang] && ERR[lang][data.key]) {
-      const params = Object.assign({}, data.params || {});
-      if (params.field) params.what = t('fld.' + params.field);
-      if (params.state) params.state = word('state', params.state);
-      return fmt(ERR[lang][data.key], params);
-    }
-    return data.error || t('err.generic');
-  }
-  function applyStatic() {
-    document.documentElement.lang = lang;
-    document.querySelectorAll('[data-i18n]').forEach((e) => e.replaceChildren(...rich(t(e.dataset.i18n))));
-    document.querySelectorAll('[data-i18n-attr]').forEach((e) => {
-      for (const pair of e.dataset.i18nAttr.split(';')) { const [attr, key] = pair.split(':'); e.setAttribute(attr, t(key)); }
-    });
-    document.querySelectorAll('.langbtn').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.lang === lang)));
-  }
-  function setLang(next) {
-    if (!CAT[next] || next === lang) return;
-    lang = next;
-    try { localStorage.setItem('console-lang', lang); } catch (e) { /* no storage */ }
-    applyStatic();
-    for (const k of Object.values(dia.actors)) k.querySelector('.t').textContent = t('actor.' + (k.classList.contains('admin') ? 'admin' : 'clients'));
-    for (const rec of jobEls.values()) rec.root.remove();
-    jobEls.clear();
-    for (const id of ['paneZones', 'paneNode', 'running', 'groupLine']) delete $(id).dataset.sig;
-    ui.nodeSig = '';
-    $('paneJobs').replaceChildren();
-    if (S) { render(); for (const key of Object.keys(forms)) schedulePreview(key, true); }
-  }
-  document.querySelectorAll('.langbtn').forEach((b) => b.addEventListener('click', () => setLang(b.dataset.lang)));
-  const jobLabel = (job) => (job.meta && job.meta.i18n ? t(job.meta.i18n.k, job.meta.i18n.p) : job.label);
-  const stepLabel = (st) => (st.i18n ? t(st.i18n.k, st.i18n.p) : st.label);
+function render() {
+  renderSummary(); renderMap(); renderOps(); renderLab(); renderJobs();
+}
 
-  function toast(message, kind) {
-    const el = h('div', { class: 'toast' + (kind === 'info' ? ' info' : '') }, h('b', { text: t(kind === 'info' ? 'toast.note' : 'toast.error') + ' ' }), message);
-    $('toasts').append(el);
-    setTimeout(() => el.remove(), 7000);
-  }
-  function copy(text, button) {
-    const done = () => { const old = button.textContent; button.textContent = t('copied'); setTimeout(() => { button.textContent = old; }, 1100); };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done)); else fallbackCopy(text, done);
-  }
-  function fallbackCopy(text, done) {
-    const area = h('textarea', { style: 'position:fixed;left:-999px' }); area.value = text; document.body.append(area); area.select();
-    try { document.execCommand('copy'); done(); } catch (e) { toast(t('toast.copy_by_hand')); }
-    area.remove();
-  }
+function renderSummary() {
+  const box = document.getElementById("summary");
+  box.replaceChildren();
+  const g = state.group;
+  if (!g.deployed) { box.append(el("span", { class: "chip warn" }, "no hay grupo desplegado: empieza por «Levantar el grupo»")); return; }
+  const leaders = g.nodes.filter(n => n.status && n.status.role === "leader");
+  const terms = g.nodes.filter(n => n.status).map(n => n.status.term);
+  const up = g.nodes.filter(n => n.docker === "running").length;
+  box.append(el("span", { class: "chip" }, g.nodes.length + " nodos · " + up + " corriendo"));
+  box.append(el("span", { class: "chip " + (leaders.length === 1 ? "ok" : "bad") }, leaders.length === 1 ? "líder: " + leaders[0].id : (leaders.length ? "líderes: " + leaders.map(l => l.id).join(", ") : "sin líder")));
+  if (terms.length) box.append(el("span", { class: "chip" }, "término " + Math.max(...terms)));
+  const majority = Math.floor(g.nodes.length / 2) + 1;
+  box.append(el("span", { class: "chip " + (up >= majority ? "ok" : "bad") }, "mayoría: " + majority + (up >= majority ? " ✓" : " ✗")));
+  box.append(el("span", { class: "chip" }, g.image || ""));
+}
 
-  // --- state of the page -------------------------------------------------------------------------------------------------------------------------
-  let S = null;
-  const ui = { tab: 'jobs', selected: null, formError: {}, off: new Set(), nodeSig: '', seq: null, jobs: null, finished: new Set(), crown: new Map(),
-               activity: { admin: null, clients: null }, selectsReady: false, previewTimers: {}, previewSig: {} };
+// --- el mapa ----------------------------------------------------------------------------------------------------------------------------
 
-  // --- the diagram -------------------------------------------------------------------------------------------------------------------------------
-  const CX = 480, CY = 280;
-  const ADMIN = { x: 100, y: 280, w: 150, h: 62 }, CLIENTS = { x: 860, y: 280, w: 150, h: 62 };
-  const layer = { links: $('gLinks'), alinks: $('gActorLinks'), actors: $('gActors'), nodes: $('gNodes'), badges: $('gBadges'), pulses: $('gPulses') };
-  const dia = { size: 0, pos: new Map(), r: 34, slots: new Map(), ghosts: new Map(), links: new Map(), alinks: new Map(), actors: {}, badges: new Map() };
+function layout(nodes) {
+  const cx = 330, cy = 215, r = nodes.length > 5 ? 175 : 160;
+  positions = {};
+  nodes.forEach((n, i) => {
+    const a = -Math.PI / 2 + 2 * Math.PI * i / nodes.length;
+    positions[n.id] = [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+  });
+  positions.__admin = [70, 430];
+}
 
-  function layoutFor(count) {
-    const k = Math.max(count, 3);
-    const ry = k <= 3 ? 150 : k <= 5 ? 172 : 192;
-    dia.r = k <= 5 ? 36 : 30;
-    dia.pos.clear();
-    for (let i = 0; i < count; i++) {
-      const a = -Math.PI / 2 + (2 * Math.PI * i) / count;
-      dia.pos.set('n' + i, { x: CX + ry * 1.3 * Math.cos(a), y: CY + ry * Math.sin(a) });
-    }
+function renderMap() {
+  const map = document.getElementById("map");
+  const g = state.group;
+  map.replaceChildren();
+  if (!g.deployed) {
+    map.append(svg("text", { x: 330, y: 230, "text-anchor": "middle", fill: "#94a3b8", "font-size": 18 }, "Sin grupo. Usa «Levantar el grupo» en el recorrido."));
+    return;
   }
-
-  function makeActor(kind, box, title, sub) {
-    const g = s('g', { class: 'actor ' + kind + ' dim', transform: 'translate(' + box.x + ',' + box.y + ')' });
-    g.append(s('rect', { x: -box.w / 2, y: -box.h / 2, width: box.w, height: box.h, rx: 12 }),
-             s('text', { class: 't', y: -3 }, title), s('text', { class: 's', y: 15 }, sub));
-    layer.actors.append(g);
-    return g;
-  }
-  dia.actors.admin = makeActor('admin', ADMIN, t('actor.admin'), 'admin_client');
-  dia.actors.clients = makeActor('clients', CLIENTS, t('actor.clients'), 'adapters.clients');
-
-  function edgePoint(from, to, radius) {
-    const dx = to.x - from.x, dy = to.y - from.y, d = Math.hypot(dx, dy) || 1;
-    return { x: to.x - (dx / d) * radius, y: to.y - (dy / d) * radius };
-  }
-
-  function rebuildLinks(ids) {
-    layer.links.replaceChildren(); layer.alinks.replaceChildren(); dia.links.clear(); dia.alinks.clear();
-    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
-      const a = dia.pos.get(ids[i]), b = dia.pos.get(ids[j]);
-      const line = s('line', { class: 'link', x1: a.x, y1: a.y, x2: b.x, y2: b.y });
-      layer.links.append(line); dia.links.set(ids[i] + '|' + ids[j], line);
-    }
-    for (const id of ids) {
-      const p = dia.pos.get(id);
-      for (const [who, box] of [['admin', ADMIN], ['clients', CLIENTS]]) {
-        const from = { x: box.x + (who === 'admin' ? box.w / 2 : -box.w / 2), y: box.y };
-        const to = edgePoint(from, p, dia.r + 4);
-        const line = s('line', { class: 'alink ' + who, x1: from.x, y1: from.y, x2: to.x, y2: to.y });
-        layer.alinks.append(line); dia.alinks.set(who + ':' + id, line);
+  layout(g.nodes);
+  const byId = Object.fromEntries(g.nodes.map(n => [n.id, n]));
+  const leader = g.nodes.find(n => n.status && n.status.role === "leader");
+  // líneas de replicación: del líder a cada seguidor, con el atraso que el líder ve
+  if (leader) {
+    const repl = (leader.status.replication) || {};
+    for (const n of g.nodes) {
+      if (n.id === leader.id) continue;
+      const [x1, y1] = positions[leader.id], [x2, y2] = positions[n.id];
+      const r = repl[n.id];
+      const lag = r ? r.lag_entries : null;
+      const ok = n.docker === "running";
+      map.append(svg("line", { x1, y1, x2, y2, stroke: ok ? (lag ? "#fbbf24" : "#334155") : "#3b1d24", "stroke-width": lag ? 3 : 2, "stroke-dasharray": ok ? "" : "6 6" }));
+      if (r) {
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+        map.append(svg("text", { x: mx, y: my - 4, "text-anchor": "middle", fill: lag ? "#fbbf24" : "#64748b", "font-size": 11 }, lag ? "atraso " + lag : "al día"));
       }
     }
   }
-
-  function makeSlot(id) {
-    const p = dia.pos.get(id), r = dia.r;
-    const slot = s('g', { transform: 'translate(' + p.x + ',' + p.y + ')' });
-    const node = s('g', { class: 'node enter starting', tabindex: '0', role: 'button', 'aria-label': 'Node ' + id });
-    const roleLabel = s('text', { class: 'role', y: -r - 14 }, t('role.starting'));
-    const body = s('circle', { class: 'body', r });
-    const halo = s('circle', { class: 'halo', r: r + 8 });
-    const label = s('text', { class: 'id' }, id);
-    const sub = s('text', { class: 'sub', y: r + 18 }, '');
-    node.append(halo, body, label, roleLabel, sub);
-    slot.append(node);
-    node.addEventListener('click', () => selectNode(id));
-    node.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNode(id); } });
-    layer.nodes.append(slot);
-    setTimeout(() => node.classList.remove('enter'), 600);
-    return { slot, node, roleLabel, sub, role: null };
-  }
-
-  function makeGhost(id) {
-    const p = dia.pos.get(id);
-    const g = s('g', { transform: 'translate(' + p.x + ',' + p.y + ')', opacity: '.32' });
-    g.append(s('circle', { r: dia.r, fill: 'none', stroke: 'currentColor', 'stroke-dasharray': '4 6', 'stroke-width': '1.6', style: 'color:var(--muted)' }));
-    layer.nodes.append(g);
-    return g;
-  }
-
-  function syncDiagram(group) {
-    const present = group.nodes.map((n) => n.id);
-    const wanted = Math.max(group.expected || 0, present.length);
-    const live = group.state === 'starting' || group.state === 'up' || group.state === 'stopping';
-    const size = live ? wanted : 0;
-    if (size !== dia.size) {
-      for (const [, rec] of dia.slots) { rec.node.classList.add('leaving'); const slot = rec.slot; setTimeout(() => slot.remove(), 380); }
-      for (const [, g] of dia.ghosts) g.remove();
-      dia.slots.clear(); dia.ghosts.clear(); dia.size = size;
-      layoutFor(size);
-      $('net').classList.toggle('dense', size > 5);
-      rebuildLinks(Array.from(dia.pos.keys()));
+  // el administrador
+  const [ax, ay] = positions.__admin;
+  map.append(svg("rect", { x: ax - 55, y: ay - 18, width: 110, height: 36, rx: 9, fill: "#2a1f3a", stroke: "#f472b6" }));
+  map.append(svg("text", { x: ax, y: ay + 5, "text-anchor": "middle", fill: "#f9a8d4", "font-size": 13 }, "administrador"));
+  for (const n of g.nodes) {
+    const [x, y] = positions[n.id];
+    const s = n.status;
+    const role = s ? s.role : "none";
+    const down = !["running", "isolated", "paused"].includes(n.docker);  // congelado sigue vivo: no se tacha
+    const grp = svg("g", { class: "node" });
+    grp.append(svg("circle", { cx: x, cy: y, r: 47, fill: "none", stroke: s ? (COLORS[s.regime] || "#475569") : "#1f2937", "stroke-width": 5 }));
+    grp.append(svg("circle", { cx: x, cy: y, r: 40, fill: down ? "#111827" : "#132038", stroke: down ? "#374151" : COLORS[role], "stroke-width": 3 }));
+    grp.append(svg("text", { x, y: y - 10, "text-anchor": "middle", fill: down ? "#6b7280" : "#e2e8f0", "font-size": 17, "font-weight": 700 }, n.id));
+    const inner = s ? roleName(role) : down ? "" : ({ isolated: "sin red", paused: "congelado" }[n.docker] || "no responde");
+    if (inner) grp.append(svg("text", { x, y: y + 7, "text-anchor": "middle", fill: s ? COLORS[role] : "#94a3b8", "font-size": 12 }, inner));
+    if (s) grp.append(svg("text", { x, y: y + 22, "text-anchor": "middle", fill: "#94a3b8", "font-size": 11 }, "T" + s.term + " · ap " + s.last_applied + "/" + s.commit_index));
+    // la etiqueta de Docker y del régimen, debajo
+    const tag = n.docker === "running" ? (s ? s.regime : "no responde") : dockerName(n.docker);
+    const tagColor = n.docker === "running" ? (s ? (COLORS[s.regime] || "#94a3b8") : "#f87171") : (n.docker === "paused" ? "#22d3ee" : n.docker === "isolated" ? "#fbbf24" : "#f87171");
+    grp.append(svg("text", { x, y: y + 64, "text-anchor": "middle", fill: tagColor, "font-size": 12, "font-weight": 600 }, tag));
+    if (down) {
+      grp.append(svg("line", { x1: x - 26, y1: y - 26, x2: x + 26, y2: y + 26, stroke: "#f87171", "stroke-width": 4 }));
+      grp.append(svg("line", { x1: x - 26, y1: y + 26, x2: x + 26, y2: y - 26, stroke: "#f87171", "stroke-width": 4 }));
     }
-    // nodes that the group has printed are real; the ones it has not printed yet are dashed slots
-    for (const id of dia.pos.keys()) {
-      if (present.includes(id)) {
-        if (dia.ghosts.has(id)) { dia.ghosts.get(id).remove(); dia.ghosts.delete(id); }
-        if (!dia.slots.has(id)) dia.slots.set(id, makeSlot(id));
-      } else if (!dia.ghosts.has(id) && !dia.slots.has(id)) dia.ghosts.set(id, makeGhost(id));
-    }
-    for (const id of Array.from(dia.slots.keys())) if (!present.includes(id) && live) {
-      const rec = dia.slots.get(id); rec.slot.remove(); dia.slots.delete(id);
-    }
-    for (const n of group.nodes) {
-      const rec = dia.slots.get(n.id);
-      if (rec) updateNode(rec, n, group);
-    }
-    const lead = group.leader;
-    for (const [key, line] of dia.links) line.classList.toggle('lead', !!lead && key.split('|').includes(lead));
-    $('empty').classList.toggle('gone', size > 0);
-    layer.nodes.querySelectorAll('.node').forEach((e) => e.classList.toggle('selected', e.getAttribute('aria-label') === 'Node ' + ui.selected));
-    for (const kind of ['admin', 'clients']) dia.actors[kind].classList.toggle('dim', !(group.state === 'up' && group.nodes.some((n) => n.up)));
+    if (n.docker === "paused") grp.append(svg("circle", { cx: x, cy: y, r: 40, fill: "#22d3ee", opacity: 0.12, stroke: "#22d3ee", "stroke-width": 2, "stroke-dasharray": "3 4" }));
+    if (n.docker === "isolated") grp.append(svg("circle", { cx: x, cy: y, r: 56, fill: "none", stroke: "#fbbf24", "stroke-width": 2, "stroke-dasharray": "4 5" }));
+    map.append(grp);
   }
+  map.append(svg("g", { id: "particles" }));
+}
 
-  function updateNode(rec, n, group) {
-    const node = rec.node;
-    const starting = !n.up && !n.seen;  // it has not answered yet: it is coming up, it is not down
-    const down = !n.up && n.seen;
-    const leader = n.up && n.role === 'leader';
-    const stale = n.up && n.regime && n.regime !== 'fresh';
-    node.classList.toggle('starting', starting);
-    node.classList.toggle('down', down);
-    node.classList.toggle('leader', leader);
-    node.classList.toggle('stale', !!stale);
-    const role = down ? t('role.down') : starting ? t('role.starting') : !n.up ? t('role.unknown') : n.joining ? t('role.joining') : (n.role ? word('role', n.role) : t('role.unknown'));
-    setText(rec.roleLabel, role);
-    let sub = '';
-    if (n.up) sub = t('node.sub', { term: n.term ?? '–', idx: n.last_applied ?? '–' }) + (stale ? ' · ' + word('regime', n.regime) : '');
-    setText(rec.sub, sub);
-    if (leader && rec.role !== 'leader' && rec.role !== null && !reduceMotion) { node.classList.add('crown'); setTimeout(() => node.classList.remove('crown'), 1200); }
-    rec.role = n.up ? n.role : rec.role;
-  }
-
-  // pulses: a dot that goes from one point to another -------------------------------------------------------------------------------------------
-  function pulse(from, to, kind, duration) {
-    if (!from || !to) return;
-    const dot = s('circle', { class: 'pulse ' + kind, r: kind === 'repl' ? 5 : 4.5, cx: from.x, cy: from.y });
-    layer.pulses.append(dot);
-    if (reduceMotion) { setTimeout(() => dot.remove(), 300); return; }
-    const t0 = performance.now(), d = duration || 700;
-    const ease = (k) => (k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2);
-    const step = (now) => {
-      const k = Math.min(1, (now - t0) / d), e = ease(k);
-      dot.setAttribute('cx', from.x + (to.x - from.x) * e); dot.setAttribute('cy', from.y + (to.y - from.y) * e);
-      dot.setAttribute('opacity', k > .85 ? String((1 - k) / .15) : '1');
-      if (k < 1) requestAnimationFrame(step); else dot.remove();
-    };
-    requestAnimationFrame(step);
-  }
-  const point = (id) => dia.pos.get(id);
-  const actorPoint = (kind) => { const b = kind === 'admin' ? ADMIN : CLIENTS; return { x: b.x + (kind === 'admin' ? b.w / 2 : -b.w / 2), y: b.y }; };
-  const towards = (from, id) => { const p = point(id); return p ? edgePoint(from, p, dia.r + 4) : null; };
-
-  setInterval(() => {  // the traffic of what is running now
-    const a = ui.activity;
-    if (a.admin && point(a.admin)) pulse(actorPoint('admin'), towards(actorPoint('admin'), a.admin), 'admin', 620);
-    if (a.clients) a.clients.forEach((id, i) => { if (point(id)) setTimeout(() => pulse(actorPoint('clients'), towards(actorPoint('clients'), id), 'clients', 560), i * 45); });
-  }, 650);
-
-  // badges: a short note beside a node or an actor ------------------------------------------------------------------------------------------------
-  function badge(key, anchor, lines, kind, direction) {
-    if (!anchor) return;
-    const old = dia.badges.get(key);
-    if (old) { clearTimeout(old.timer); old.el.remove(); }
-    const w = Math.max(...lines.map((l) => l.length)) * 6.6 + 22, hgt = 14 * lines.length + 12;
-    const dx = direction.x * ((direction.dist || 0) + w / 2 * Math.abs(direction.x)), dy = direction.y * ((direction.dist || 0) + hgt / 2 * Math.abs(direction.y));
-    // the outer group places it with translate() and the inner one is animated: a CSS transform would replace the attribute of the same element
-    const x = Math.min(954 - w / 2, Math.max(6 + w / 2, anchor.x + dx)), y = Math.min(554 - hgt / 2, Math.max(6 + hgt / 2, anchor.y + dy));  // inside the picture
-    const place = s('g', { transform: 'translate(' + x + ',' + y + ')' });
-    const g = s('g', { class: 'badge in ' + kind });
-    g.append(s('rect', { x: -w / 2, y: -hgt / 2, width: w, height: hgt, rx: 8 }));
-    lines.forEach((l, i) => g.append(s('text', { y: -hgt / 2 + 17 + i * 14 }, l)));
-    place.append(g);
-    layer.badges.append(place);
-    const timer = setTimeout(() => { place.remove(); dia.badges.delete(key); }, 14000);
-    dia.badges.set(key, { el: place, timer });
-  }
-  function nodeBadge(id, lines, kind) {
-    const p = point(id);
-    if (!p) return;
-    const vx = p.x - CX, vy = p.y - CY, d = Math.hypot(vx, vy) || 1;
-    badge('node:' + id, p, lines, kind, { x: vx / d, y: vy / d, dist: dia.r + 40 });
-  }
-
-  function onFinished(job) {
-    if (job.kind === 'group') {
-      if (job.state === 'failed') toast(S.group.note ? t('toast.group_failed', { detail: S.group.note }) : t('toast.group_failed.generic'));
-      return;
-    }
-    const admin = [...job.steps].reverse().find((st) => st.result && st.result.status && st.command.includes('admin_client'));
-    if (admin) {
-      const r = admin.result;
-      const kind = r.status === 'accepted' ? 'ok' : r.status === 'refused' ? 'warn' : 'bad';
-      const text = word('res', r.status) + ' · ' + (r.code || '?') + (r.leader ? ' → ' + r.leader : '');
-      badge('admin', { x: ADMIN.x, y: ADMIN.y + ADMIN.h / 2 }, [text, r.version ? t('res.version', { v: r.version }) : (r.duplicate ? t('res.duplicate') : '')].filter(Boolean), kind, { x: 0, y: 1, dist: 12 });
-      if (r.status === 'refused' && r.leader && job.meta.node) pulse(point(job.meta.node), point(r.leader), 'warn', 800);
-    }
-    const clients = job.steps.find((st) => st.result && st.result.all && st.result.nodes);
-    if (clients) {
-      const byPort = new Map(S.group.nodes.map((n) => [n.dns, n.id]));
-      for (const [label, r] of Object.entries(clients.result.nodes)) {
-        const id = byPort.get(parseInt(label.split(':').pop(), 10));
-        if (!id) continue;
-        const bad = r.timeouts || r.malformed || r.wrong;
-        nodeBadge(id, [t('bd.answered', { n: num(r.answered) }), t('bd.p99', { ms: ms(r.p99_ms) })].concat(bad ? [(r.wrong ? t('bd.wrong', { n: num(r.wrong) }) + ' ' : '') + (r.timeouts ? t('bd.lost', { n: num(r.timeouts) }) : '')].filter(Boolean) : []), bad ? 'bad' : 'ok');
+// Los mensajes: de los contadores que subieron desde la lectura anterior, con el destino deducido del rol.
+function spawnMessages(before, now) {
+  if (!before || !now.group.deployed || !before.group.deployed) return;
+  const nodes = now.group.nodes;
+  const running = nodes.filter(n => n.docker === "running").map(n => n.id);
+  const leader = nodes.find(n => n.status && n.status.role === "leader");
+  const candidates = nodes.filter(n => n.status && n.status.role === "candidate").map(n => n.id);
+  const voters = nodes.filter(n => n.rates && (n.rates.sent.RequestVote || n.rates.sent.PreVote)).map(n => n.id);
+  for (const n of nodes) {
+    if (!n.rates) continue;
+    for (const [type, count] of Object.entries(n.rates.sent)) {
+      if (!count) continue;
+      let targets;
+      if (type === "AppendEntries" || type === "InstallSnapshot" || type === "PreVote" || type === "RequestVote") targets = running.filter(id => id !== n.id);
+      else if (type === "AppendReply" || type === "SnapshotReply") targets = leader ? [leader.id] : [];
+      else targets = (candidates.length ? candidates : voters).filter(id => id !== n.id);
+      const shown = Math.min(count, type === "AppendEntries" ? targets.length * 2 : 4);
+      for (let k = 0; k < shown; k++) {
+        const to = targets[k % Math.max(1, targets.length)];
+        if (!to) continue;
+        particles.push({ from: n.id, to, type, start: performance.now() + (k / Math.max(1, shown)) * 450, dur: 420 });
       }
     }
-    if (job.state === 'failed' && !admin && !clients) {
-      const st = job.steps.find((x) => x.state === 'failed');
-      toast(st && st.tail.length ? t('toast.job_failed', { label: jobLabel(job), line: st.tail[st.tail.length - 1] }) : t('toast.job_failed.generic', { label: jobLabel(job) }));
+  }
+  // una escritura en curso: del administrador al líder
+  if (now.jobs.some(j => j.state === "running" && j.kind === "admin") && leader) {
+    particles.push({ from: "__admin", to: leader.id, type: "admin", start: performance.now(), dur: 600 });
+  }
+  if (particles.length > 400) particles = particles.slice(-400);
+}
+
+function animate(t) {
+  const layer = document.getElementById("particles");
+  if (layer) {
+    layer.replaceChildren();
+    particles = particles.filter(p => t < p.start + p.dur);
+    for (const p of particles) {
+      if (t < p.start) continue;
+      const a = positions[p.from], b = positions[p.to];
+      if (!a || !b) continue;
+      const f = (t - p.start) / p.dur;
+      const x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f;
+      const [color, size] = p.type === "admin" ? ["#f472b6", 6] : (MSG[p.type] || ["#e2e8f0", 3]);
+      layer.append(svg("circle", { cx: x, cy: y, r: size, fill: color, opacity: 0.95 }));
     }
   }
+  requestAnimationFrame(animate);
+}
 
-  // --- selects and forms -----------------------------------------------------------------------------------------------------------------------
-  function fillSelect(sel, items, keep) {
-    const before = keep ? sel.value : null;
-    sel.replaceChildren(...items.map((it) => h('option', { value: it.value, text: it.text })));
-    if (before && items.some((it) => it.value === before)) sel.value = before;
-  }
-  function initSelects(settings) {
-    fillSelect($('nodes'), settings.node_counts.map((n) => ({ value: n, text: String(n) })));
-    fillSelect($('aKind'), settings.operations.map((o) => ({ value: o, text: o })));
-    $('aKind').value = 'put_rrset';
-    fillSelect($('aType'), settings.record_types.map((t) => ({ value: t, text: t })));
-    fillSelect($('cType'), settings.query_types.map((t) => ({ value: t, text: t })));
-    $('digBlock').hidden = !settings.dig;
-    ui.selectsReady = true;
-  }
-  function showKindFields() {
-    const kind = $('aKind').value;
-    document.querySelectorAll('[data-for]').forEach((f) => { f.hidden = !f.dataset.for.split(' ').includes(kind); });
-  }
-  const forms = {
-    start: () => ({ action: 'start', form: { nodes: $('nodes').value } }),
-    example: () => ({ action: 'example_zone', form: {} }),
-    verify: () => ({ action: 'write_and_verify', form: { address: $('vAddress').value } }),
-    submit: () => ({ action: 'submit', form: { kind: $('aKind').value, node: $('aNode').value, zone: $('aZone').value, name: $('aName').value, type: $('aType').value,
-                                              ttl: $('aTtl').value, ns: $('aNs').value, rdata: $('aData').value } }),
-    clients: () => ({ action: 'clients', form: { name: $('cName').value, type: $('cType').value, clients: $('cClients').value, seconds: $('cSeconds').value, qps: $('cQps').value,
-                                                 nodes: S ? S.group.nodes.map((n) => n.id).filter((id) => !ui.off.has(id)) : [], expect: $('cCheck').checked ? $('cExpect').value : undefined } }),
-    dig: () => ({ action: 'dig', form: { node: $('dNode').value, name: $('dName').value, type: 'A' } }),
-  };
-  const targets = { start: ['cmdStart', null], example: ['cmdExample', null], verify: ['cmdVerify', 'errVerify'], submit: ['cmdSubmit', 'errSubmit'],
-                    clients: ['cmdClients', 'errClients'], dig: ['cmdDig', null] };
+// --- eventos y replicación --------------------------------------------------------------------------------------------------------------
 
-  function schedulePreview(key, now) {
-    clearTimeout(ui.previewTimers[key]);
-    ui.previewTimers[key] = setTimeout(() => preview(key), now ? 0 : 250);
-  }
-  async function preview(key) {
-    const [cmdId, errId] = targets[key];
-    const request = forms[key]();
-    const sig = JSON.stringify(request);
-    const r = await api('POST', '/api/preview', request);
-    if (JSON.stringify(forms[key]()) !== sig) return;  // the form changed while the console answered
-    const cmd = $(cmdId), err = errId ? $(errId) : null;
-    if (!r.ok || r.data.error) {
-      cmd.replaceChildren(); if (err) setText(err, errText(r.data) || t('pv.cannot')); ui.formError[key] = true;
-    } else {
-      cmd.replaceChildren(document.createTextNode(r.data.commands.join('\n')));
-      if (r.data.placeholder) cmd.append(h('div', { class: 'ph', text: t('pv.placeholder') }));
-      if (err) setText(err, ''); ui.formError[key] = false;
+function renderEvents(fresh) {
+  const box = document.getElementById("events");
+  if (!events.length) { box.replaceChildren(el("p", { class: "empty" }, "Sin eventos todavía.")); return; }
+  box.replaceChildren(...events.slice().reverse().slice(0, 160).map((e, i) =>
+    el("div", { class: "ev " + (e.stage || e.kind) + (i < fresh ? " fresh" : "") }, el("span", { class: "t" }, clock(e.t)), el("span", { class: "n" }, e.node || ""),
+      el("span", { class: "x" }, e.text))));
+}
+
+function renderOps() {
+  const box = document.getElementById("ops");
+  const ops = (state.group.ops || []).filter(o => o.appended || o.refused.length).slice(-4).reverse();
+  if (!ops.length) { box.replaceChildren(el("p", { class: "empty" }, "Todavía no hay escrituras.")); return; }
+  box.replaceChildren(...ops.map(op => {
+    const rows = [];
+    const t0 = op.appended ? op.appended.t : null;
+    if (op.appended) {
+      const applied = Object.entries(op.applied).sort((a, b) => a[1].t - b[1].t);
+      const max = Math.max(50, ...applied.map(([, v]) => v.t - t0));
+      rows.push(el("div", { class: "row" }, el("b", {}, op.appended.node), el("div", { class: "bar" }, el("i", { class: "lead", style: "left:0" })), el("span", {}, "agregó · índice " + op.appended.index)));
+      for (const [node, v] of applied) {
+        const dt = Math.max(0, v.t - t0);
+        rows.push(el("div", { class: "row" }, el("b", {}, node), el("div", { class: "bar" }, el("i", { style: "left:" + Math.min(97, 100 * dt / max) + "%" })),
+          el("span", {}, (v.accepted ? "aplicó" : "rechazó") + " +" + dt.toFixed(1) + " ms")));
+      }
     }
-    renderControls();
-  }
-  for (const [key, ids] of Object.entries({ start: ['nodes'], verify: ['vAddress'], submit: ['aKind', 'aNode', 'aZone', 'aName', 'aType', 'aTtl', 'aNs', 'aData'],
-                                            clients: ['cName', 'cType', 'cClients', 'cSeconds', 'cQps', 'cCheck', 'cExpect'], dig: ['dNode', 'dName'] })) {
-    for (const id of ids) $(id).addEventListener(id === 'cCheck' || $(id).tagName === 'SELECT' ? 'change' : 'input', () => schedulePreview(key));
-  }
-  $('aKind').addEventListener('change', showKindFields);
-  $('cCheck').addEventListener('change', () => { $('cExpect').disabled = !$('cCheck').checked; });
+    const head = el("div", { class: "head" }, el("span", { class: "id" }, op.id),
+      el("span", {}, op.replied ? ("respuesta: " + op.replied.status + " (" + op.replied.code + ")" + (t0 ? " +" + (op.replied.t - t0).toFixed(1) + " ms" : "")) : (op.appended ? "esperando…" : "")));
+    const refused = op.refused.length ? el("div", { class: "refused" }, op.refused.map(r => r.node + ": " + r.code).join(" · ")) : null;
+    return el("div", { class: "op" }, head, rows, refused);
+  }));
+}
 
-  async function act(path, body, errId) {
-    const r = await api('POST', path, body);
-    if (!r.ok) { if (errId) setText($(errId), errText(r.data)); else toast(errText(r.data) || t('act.refused')); } else if (errId) setText($(errId), '');
-    tick();
-  }
-  $('btnStart').addEventListener('click', () => act('/api/group/start', { nodes: $('nodes').value }));
-  $('btnStop').addEventListener('click', () => act('/api/group/stop', {}));
-  $('btnExample').addEventListener('click', () => act('/api/admin/example-zone', {}));
-  $('btnVerify').addEventListener('click', () => act('/api/admin/write-and-verify', { address: $('vAddress').value }, 'errVerify'));
-  $('btnSubmit').addEventListener('click', () => act('/api/admin/submit', forms.submit().form, 'errSubmit'));
-  $('btnClients').addEventListener('click', () => act('/api/clients/run', forms.clients().form, 'errClients'));
-  $('btnDig').addEventListener('click', () => act('/api/dig', forms.dig().form));
+// --- acciones: vista previa, correr y seguir --------------------------------------------------------------------------------------------
 
-  // --- controls --------------------------------------------------------------------------------------------------------------------------------
-  function renderControls() {
-    if (!S) return;
-    const g = S.group, jobs = S.jobs;
-    const up = g.state === 'up' && g.nodes.some((n) => n.up);
-    const leader = !!g.leader;
-    const busy = (kinds) => jobs.some((j) => kinds.includes(j.kind) && (j.state === 'running' || j.state === 'queued'));
-    const set = (id, disabled, why) => { const b = $(id); b.disabled = !!disabled; b.title = disabled && why ? why : ''; };
-    set('btnStart', !(g.state === 'stopped' || g.state === 'failed') || ui.formError.start, t('why.group_is', { state: word('state', g.state) }));
-    set('btnStop', !(g.state === 'starting' || g.state === 'up'), t('why.not_running'));
-    const needLeader = !up ? t('why.start_first') : !leader ? t('why.wait_leader') : '';
-    const adminBusy = busy(['admin', 'verify']) ? t('why.admin_busy') : '';
-    set('btnExample', needLeader || adminBusy, needLeader || adminBusy);
-    set('btnVerify', needLeader || adminBusy || ui.formError.verify, needLeader || adminBusy || t('why.fix_addr'));
-    set('btnSubmit', needLeader || adminBusy || ui.formError.submit, needLeader || adminBusy || t('why.fix_form'));
-    const clientsBusy = busy(['clients', 'verify']) ? t('why.clients_busy') : '';
-    set('btnClients', !up || clientsBusy || ui.formError.clients || !S.group.nodes.some((n) => !ui.off.has(n.id)), !up ? t('why.start_first') : clientsBusy || t('why.fix_form'));
-    set('btnDig', !up || ui.formError.dig, t('why.start_first'));
-    $('nodes').disabled = !(g.state === 'stopped' || g.state === 'failed');
-    const up2 = g.nodes.filter((n) => n.up).length;
-    let line;
-    if (g.state === 'stopped') line = g.note_key === 'ended' ? t('gl.ended') : t('gl.not_running');
-    else if (g.state === 'failed') line = t('gl.failed', { detail: g.note || t('gl.failed.generic') });
-    else if (g.state === 'starting') line = t('gl.starting', { have: g.nodes.length, expected: g.expected });
-    else if (g.state === 'stopping') line = t('gl.stopping');
-    else line = g.leader ? t('gl.up', { up: up2, total: g.nodes.length, leader: g.leader }) : t('gl.up.noleader', { up: up2, total: g.nodes.length });
-    const box = $('groupLine');
-    box.classList.toggle('bad', g.state === 'failed');
-    if (box.dataset.sig !== line) { box.replaceChildren(...rich(line)); box.dataset.sig = line; }
+// Un bloque que prepara una acción: muestra el comando, lo corre y sigue su salida.
+function runner(action, getParams, opts = {}) {
+  const box = el("div", { class: "runner" });
+  const cmds = el("div", {});
+  const err = el("div", { class: "error" });
+  const out = el("div", {});
+  const run = el("button", { class: opts.danger ? "danger" : "" }, opts.label || "Ejecutar");
+  const refresh = el("button", { class: "secondary" }, "Ver comando");
+  async function preview() {
+    err.textContent = "";
+    try {
+      const p = await api("/api/preview", { action, params: getParams() });
+      cmds.replaceChildren(...p.steps.map(s => el("div", { class: "cmd" }, el("span", { class: "lbl" }, s.label), s.command)));
+      run.disabled = false;
+    } catch (e) { cmds.replaceChildren(); err.textContent = e.message; run.disabled = true; }
   }
+  run.addEventListener("click", async () => {
+    err.textContent = ""; run.disabled = true;
+    try {
+      const { job } = await api("/api/run", { action, params: getParams() });
+      follow(job, out, () => { run.disabled = false; if (opts.onDone) opts.onDone(); });
+    } catch (e) { err.textContent = e.message; run.disabled = false; }
+  });
+  refresh.addEventListener("click", preview);
+  box.append(cmds, err, el("div", { class: "form" }, refresh, run), out);
+  box.preview = preview;
+  return box;
+}
 
-  function renderSelectors(group) {
-    const ids = group.nodes.map((n) => n.id);
-    const sig = ids.join(',') + '|' + group.leader + '|' + group.state;
-    if (sig === ui.nodeSig) return;
-    ui.nodeSig = sig;
-    fillSelect($('aNode'), [{ value: 'leader', text: group.leader ? t('sel.leader.is', { id: group.leader }) : t('sel.leader') }].concat(ids.map((id) => ({ value: id, text: id }))), true);
-    fillSelect($('dNode'), ids.map((id) => ({ value: id, text: id })), true);
-    ui.off.forEach((id) => { if (!ids.includes(id)) ui.off.delete(id); });
-    $('cNodes').replaceChildren(...ids.map((id) => {
-      const chip = h('button', { class: 'chip' + (ui.off.has(id) ? '' : ' on'), type: 'button', 'aria-pressed': String(!ui.off.has(id)), text: id });
-      chip.addEventListener('click', () => {
-        if (ui.off.has(id)) ui.off.delete(id); else ui.off.add(id);
-        chip.classList.toggle('on', !ui.off.has(id)); chip.setAttribute('aria-pressed', String(!ui.off.has(id)));
-        schedulePreview('clients', true);
-      });
-      return chip;
-    }));
-    for (const key of ['submit', 'verify', 'clients', 'dig', 'example']) schedulePreview(key, true);
+function follow(jobId, out, done) {
+  async function show() {
+    try {
+      const job = await api("/api/jobs/" + jobId);
+      out.replaceChildren(...job.steps.map(s => el("div", {},
+        el("div", {}, el("span", { class: "state " + s.state }, s.state), " ", s.label, s.returncode !== null ? " · código " + s.returncode : ""),
+        el("div", { class: "out" }, (s.lines && s.lines.length ? s.lines.join("\n") : (s.state === "queued" ? "en cola…" : s.state === "skipped" ? "(no se corrió)" : "…"))))));
+      if (job.state === "running" || job.state === "queued") setTimeout(show, 500); else { watched.delete(jobId); done && done(job); }
+    } catch (e) { out.textContent = e.message; done && done(); }
   }
+  show();
+}
 
-  function renderHeader(group, jobs) {
-    const pill = $('groupPill');
-    pill.className = 'pill s-' + group.state;
-    const up = group.nodes.filter((n) => n.up).length;
-    const counts = { have: group.nodes.length, expected: group.expected, up, total: group.nodes.length, leader: group.leader };
-    const text = { stopped: t('pill.stopped'), failed: t('pill.failed'), stopping: t('pill.stopping'), starting: t('pill.starting', counts),
-                   up: group.leader ? t('pill.up', counts) : t('pill.up.noleader', counts) }[group.state];
-    setText($('groupPillText'), text);
-    // what runs now
-    const running = jobs.filter((j) => (j.state === 'running' || j.state === 'queued') && (j.kind !== 'group' || group.state === 'starting' || group.state === 'stopping'));
-    const sig = running.map((j) => j.id + ':' + j.steps.findIndex((x) => x.state === 'running')).join(',');
-    const bar = $('running');
-    bar.hidden = running.length === 0;
-    if (bar.dataset.sig === sig) return;
-    bar.dataset.sig = sig;
-    bar.replaceChildren(...running.map((j) => {
-      const k = Math.max(0, j.steps.findIndex((x) => x.state === 'running')), st = j.steps[k];
-      const item = h('div', { class: 'run-item' }, h('span', { class: 'spinner' }), h('b', { text: jobLabel(j) }),
-                     j.steps.length > 1 ? h('span', { class: 'stepname', text: t('run.step', { k: k + 1, n: j.steps.length, label: stepLabel(st) }) }) : null,
-                     h('code', { text: st ? st.command : '' }));
-      if (j.kind !== 'group') { const b = h('button', { class: 'btn', type: 'button', text: t('run.cancel') }); b.addEventListener('click', () => act('/api/jobs/' + j.id + '/cancel', {})); item.append(b); }
-      return item;
-    }));
-  }
+// --- el recorrido -----------------------------------------------------------------------------------------------------------------------
 
-  // --- the diagram follows the state -----------------------------------------------------------------------------------------------------------
-  function renderDiagram(group, jobs) {
-    syncDiagram(group);
-    const events = group.events || [];
-    if (ui.seq === null) ui.seq = events.length ? events[events.length - 1].seq : 0;
-    for (const e of events) if (e.seq > ui.seq) { pulse(point(e.from), point(e.to), 'repl', 820); ui.seq = e.seq; }
-    let admin = null, clients = null;
-    for (const j of jobs) {
-      if (j.state !== 'running') continue;
-      const st = j.steps.find((x) => x.state === 'running');
-      if (!st) continue;
-      if (st.command.includes('p18.adapters.admin_client')) admin = j.meta.node || group.leader;
-      else if (st.command.includes('p18.adapters.clients')) clients = j.meta.nodes || group.nodes.map((n) => n.id);
-    }
-    ui.activity.admin = admin; ui.activity.clients = clients;
-    dia.actors.admin.classList.toggle('active', !!admin);
-    dia.actors.clients.classList.toggle('active', !!clients);
-    for (const [key, line] of dia.alinks) {
-      const [who, id] = key.split(':');
-      line.classList.toggle('active', who === 'admin' ? admin === id : !!clients && clients.includes(id));
-    }
-    // the jobs that ended since the last look
-    if (ui.jobs === null) { ui.jobs = new Map(); for (const j of jobs) { ui.jobs.set(j.id, j.state); if (j.state !== 'running' && j.state !== 'queued') ui.finished.add(j.id); } return; }
-    for (const j of jobs) {
-      const was = ui.jobs.get(j.id);
-      ui.jobs.set(j.id, j.state);
-      if ((j.state !== 'running' && j.state !== 'queued') && !ui.finished.has(j.id)) { ui.finished.add(j.id); onFinished(j); }
-    }
-  }
+async function loadGuide() {
+  guide = await api("/api/guide");
+  const box = document.getElementById("tab-guide");
+  box.replaceChildren(el("div", { class: "panel" }, el("h3", {}, "Recorrido"),
+    el("p", { class: "hint" }, "Capítulos de tarjetas, de lo simple a lo complejo. Cada tarjeta explica qué hace y por qué, muestra el comando real antes de correrlo, y dice qué mirar en el mapa.")));
+  guide.chapters.forEach((ch, i) => {
+    const det = el("details", { class: "chapter" }, el("summary", {}, ch.title));
+    if (i === 0) det.open = true;
+    for (const card of ch.cards) det.append(cardView(card));
+    box.append(det);
+  });
+}
 
-  // --- the bottom panel ------------------------------------------------------------------------------------------------------------------------
-  function setTab(name) {
-    ui.tab = name;
-    document.querySelectorAll('.tab').forEach((t) => { const on = t.dataset.tab === name; t.classList.toggle('on', on); t.setAttribute('aria-selected', String(on)); });
-    for (const [n, id] of [['jobs', 'paneJobs'], ['zones', 'paneZones'], ['node', 'paneNode']]) $(id).classList.toggle('on', n === name);
+function cardView(card) {
+  const inputs = {};
+  const fields = el("div", { class: "form" });
+  for (const [name, label, kind, def, options] of card.fields) {
+    const input = kind === "choice" ? el("select", {}, options.map(o => el("option", { value: o }, o))) : el("input", { value: def });
+    if (kind === "choice") input.value = def;
+    inputs[name] = input;
+    fields.append(el("label", {}, label, input));
   }
-  document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => setTab(t.dataset.tab)));
-  function selectNode(id) {
-    ui.selected = id; setTab('node'); renderNode(true);
-    layer.nodes.querySelectorAll('.node').forEach((e) => e.classList.toggle('selected', e.getAttribute('aria-label') === 'Node ' + id));
-  }
+  const getParams = () => { const p = Object.assign({}, card.params); for (const [k, v] of Object.entries(inputs)) p[k] = v.value; return p; };
+  const node = el("div", { class: "card" });
+  const r = runner(card.action, getParams, { onDone: () => node.classList.add("done"), danger: card.action === "node" || card.action === "kill_two" || card.action === "down" });
+  for (const input of Object.values(inputs)) input.addEventListener("change", () => r.preview());
+  node.append(...[el("h4", {}, card.title), ...card.body.map(p => el("p", {}, p)), card.fields.length ? fields : null,
+    el("div", { class: "watch" }, el("b", {}, "Qué mirar: "), card.watch), r].filter(Boolean));
+  // la vista previa se pide cuando la tarjeta se ve, y otra vez al volver a ella (el líder puede haber cambiado)
+  const io = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) r.preview(); });
+  io.observe(node);
+  return node;
+}
 
-  const jobEls = new Map();
-  function resultView(step) {
-    const r = step.result;
-    if (!r || typeof r !== 'object') return null;
-    if (r.status && ('code' in r || 'leader' in r)) {
-      const cls = r.status === 'accepted' ? 'good' : r.status === 'refused' ? 'warntxt' : 'badtxt';
-      return h('div', { class: 'result' }, h('span', { class: cls, text: word('res', r.status) }), ' · ', r.code || '', r.leader ? ' · ' + t('res.ask', { leader: r.leader }) : '',
-               r.version ? ' · ' + t('res.version', { v: r.version }) : '', r.index ? ' · ' + t('res.index', { i: r.index }) : '', r.duplicate ? ' · ' + t('res.duplicate') : '');
-    }
-    if (r.all && r.nodes) {
-      const byPort = new Map((S ? S.group.nodes : []).map((n) => [n.dns, n.id]));
-      const rows = Object.entries(r.nodes).map(([label, v]) => [byPort.get(parseInt(label.split(':').pop(), 10)) || label, v]).concat([[t('t.all'), r.all]]);
-      const cols = [[t('t.sent'), (v) => num(v.sent)], [t('t.answered'), (v) => num(v.answered)], ['NOERROR', (v) => num(v.rcodes.NOERROR || 0)], ['NXDOMAIN', (v) => num(v.rcodes.NXDOMAIN || 0)],
-                    ['REFUSED', (v) => num(v.rcodes.REFUSED || 0)], [t('t.lost'), (v) => num(v.timeouts), true], [t('t.malformed'), (v) => num(v.malformed), true], [t('t.wrong'), (v) => num(v.wrong), true],
-                    ['p50 ms', (v) => ms(v.p50_ms)], ['p99 ms', (v) => ms(v.p99_ms)], ['max ms', (v) => ms(v.max_ms)]];
-      const table = h('table', { class: 't' }, h('thead', {}, h('tr', {}, h('th', { text: t('t.node') }), cols.map((c) => h('th', { text: c[0] })))),
-                      h('tbody', {}, rows.map(([id, v]) => h('tr', {}, h('td', { text: id }), cols.map((c) => { const cell = c[1](v); return h('td', { class: c[2] && cell !== '0' ? 'neg' : '', text: cell }); })))));
-      return h('div', { class: 'result' }, h('div', { text: t('res.clients', { clients: r.clients, seconds: r.seconds, qps: num(Math.round(r.qps_achieved)) }) }), table);
-    }
-    return null;
-  }
+// --- el laboratorio ---------------------------------------------------------------------------------------------------------------------
 
-  function createJob(job) {
-    const stateEl = h('span', { class: 'state' }), label = h('span', { class: 'jl' }), when = h('span', { class: 'when' });
-    const steps = job.steps.map((st) => {
-      const state = h('span', { class: 'state' }), cmd = h('code', { text: st.command }), out = h('pre', { class: 'out' }), result = h('div');
-      const btn = h('button', { class: 'copy', type: 'button', text: t('copy') });
-      btn.addEventListener('click', () => copy(st.command, btn));
-      const label = h('span', { class: 'sl' });
-      const root = h('div', { class: 'step' }, h('div', { class: 'head' }, state, label), h('div', { class: 'cmdline' }, cmd, btn), out, result);
-      return { root, state, label, out, result, sig: '' };
-    });
-    const root = h('details', { class: 'job' }, h('summary', {}, stateEl, label, when), h('div', { class: 'steps' }, steps.map((x) => x.root)));
-    const rec = { root, stateEl, label, when, steps, detail: null, fetching: false, detailState: '' };
-    root.addEventListener('toggle', () => { if (root.open) fetchDetail(job.id, rec, true); });
-    return rec;
-  }
-  async function fetchDetail(id, rec, force) {
-    if (rec.fetching) return;
-    rec.fetching = true;
-    const r = await api('GET', '/api/jobs/' + id);
-    rec.fetching = false;
-    if (r.ok) { rec.detail = r.data; rec.detailState = r.data.state; if (S) updateJob(rec, S.jobs.find((j) => j.id === id) || r.data); }
-  }
-  function updateJob(rec, job) {
-    rec.stateEl.className = 'state ' + job.state; setText(rec.stateEl, word('js', job.state));
-    setText(rec.label, jobLabel(job));
-    const end = job.finished || S.now;
-    setText(rec.when, clock(job.created) + ' · ' + seconds(job.created, end));
-    job.steps.forEach((st, i) => {
-      const view = rec.steps[i];
-      if (!view) return;
-      view.state.className = 'state ' + st.state; setText(view.state, word('js', st.state) + (st.returncode !== null && st.returncode !== 0 ? ' (' + st.returncode + ')' : ''));
-      setText(view.label, stepLabel(st));
-      const full = rec.root.open && rec.detail && rec.detail.steps[i] && rec.detail.steps[i].lines;
-      let lines = full ? rec.detail.steps[i].lines : st.tail;
-      let text = lines.join('\n');
-      if (full && rec.detail.steps[i].dropped) text = t('out.dropped', { n: rec.detail.steps[i].dropped }) + '\n' + text;
-      if (view.out.textContent !== text) { const stick = view.out.scrollTop + view.out.clientHeight >= view.out.scrollHeight - 4; view.out.textContent = text; if (stick) view.out.scrollTop = view.out.scrollHeight; }
-      const sig = JSON.stringify(st.result) + S.group.nodes.map((n) => n.dns + n.id).join();
-      if (view.sig !== sig) { view.sig = sig; const rv = resultView(st); view.result.replaceChildren(...(rv ? [rv] : [])); }
-    });
-    if (rec.root.open && (job.state === 'running' || rec.detailState !== job.state)) fetchDetail(job.id, rec);
-  }
-  function renderJobs(jobs) {
-    const pane = $('paneJobs');
-    setText($('countJobs'), jobs.length ? String(jobs.length) : '');
-    if (!jobs.length) { if (!pane.querySelector('.none')) { pane.replaceChildren(h('div', { class: 'none', text: t('jobs.none') })); } jobEls.clear(); return; }
-    pane.querySelectorAll('.none').forEach((e) => e.remove());
-    jobs.forEach((job, index) => {
-      let rec = jobEls.get(job.id);
-      if (!rec) { rec = createJob(job); jobEls.set(job.id, rec); }
-      const at = pane.children[index];
-      if (at !== rec.root) pane.insertBefore(rec.root, at || null);
-      updateJob(rec, job);
-    });
-    for (const [id, rec] of jobEls) if (!jobs.some((j) => j.id === id)) { rec.root.remove(); jobEls.delete(id); }
-  }
+const LAB_ACTIONS = [["kill", "Matar", true], ["stop", "Detener", false], ["start", "Levantar", false], ["pause", "Congelar", true],
+  ["unpause", "Descongelar", false], ["isolate", "Aislar", true], ["heal", "Reconectar", false]];
+// qué acciones tienen sentido según el estado de Docker del nodo
+const LAB_FITS = { running: ["kill", "stop", "pause", "isolate"], isolated: ["heal", "kill", "stop"], paused: ["unpause", "kill"],
+  exited: ["start"], created: ["start"], missing: [] };
+let labSignature = "";
 
-  function renderZones(zones) {
-    setText($('countZones'), zones.length ? String(zones.length) : '');
-    const sig = JSON.stringify(zones.map((z) => [z.zone, z.version, z.hash]));
-    const pane = $('paneZones');
-    if (pane.dataset.sig === sig) return;
-    pane.dataset.sig = sig;
-    if (!zones.length) { pane.replaceChildren(h('div', { class: 'none', text: t('z.none') })); return; }
-    pane.replaceChildren(...zones.map((z) => h('div', { class: 'zone' },
-      h('h3', {}, z.zone, h('span', { text: t('z.meta', { v: z.version, hash: z.hash.slice(0, 12), n: z.total }) })),
-      h('table', { class: 't left' }, h('thead', {}, h('tr', {}, ['z.name', 'z.type', 'z.ttl', 'z.data'].map((c) => h('th', { text: t(c) })))),
-        h('tbody', {}, z.records.map((r) => h('tr', {}, h('td', { text: r.name }), h('td', { text: r.type }), h('td', { text: String(r.ttl) }), h('td', { text: (r.rdata || []).join('  ·  ') }))))))));
-  }
+function labOpen(title, action, getParams, explain) {
+  const box = document.getElementById("lab-runner");
+  const r = runner(action, getParams);
+  box.replaceChildren(el("div", { class: "panel" }, el("h3", {}, title), explain ? el("p", { class: "hint" }, explain) : null, r));  // el() salta los null
+  r.preview();
+  box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
 
-  function renderNode(force) {
-    const pane = $('paneNode');
-    const n = S && S.group.nodes.find((x) => x.id === ui.selected);
-    setText($('nodeTitle'), ui.selected || '');
-    if (!n) { if (pane.dataset.sig !== 'none') { pane.dataset.sig = 'none'; pane.replaceChildren(h('div', { class: 'none', text: t('n.none') })); } return; }
-    const sig = JSON.stringify(n) + S.settings.group_dir + lang;
-    if (!force && pane.dataset.sig === sig) return;
-    pane.dataset.sig = sig;
-    const kv = [[t('n.role'), n.up ? (n.role ? word('role', n.role) : t('role.unknown')) : t('role.down')], [t('n.regime'), n.regime ? word('regime', n.regime) : '–'], [t('n.term'), n.term ?? '–'],
-                [t('n.leader'), n.leader || '–'], [t('n.index'), (n.last_applied ?? '–') + ' / ' + (n.commit_index ?? '–') + ' / ' + (n.last_index ?? '–')],
-                [t('n.recovery'), n.recovery_ms === null || n.recovery_ms === undefined ? '–' : n.recovery_ms + ' ms'],
-                [t('n.dns'), '127.0.0.1:' + n.dns], [t('n.admin'), '127.0.0.1:' + n.admin]];
-    if (n.divergent && n.divergent.length) kv.push([t('n.divergent'), n.divergent.join(', ')]);
-    const repl = Object.entries(n.replication || {});
-    const dir = S.settings.group_dir;
-    const cmds = ['dig @127.0.0.1 -p ' + n.dns + ' www.example.test. +norecurse',
-                  'PYTHONPATH=src python3 -m p18.adapters.admin_client --node 127.0.0.1:' + n.admin + ' --credentials ' + dir + '/keys/root.json status'];
-    pane.replaceChildren(
-      h('h3', { text: t('n.title', { id: n.id }) }),
-      h('dl', { class: 'kv' }, kv.map(([k, v]) => [h('dt', { text: k }), h('dd', { text: String(v) })])),
-      repl.length ? h('div', {}, h('div', { class: 'blocktitle', text: t('n.repl.title') }),
-        h('table', { class: 't' }, h('thead', {}, h('tr', {}, ['n.repl.follower', 'n.repl.match', 'n.repl.lag'].map((c) => h('th', { text: t(c) })))),
-          h('tbody', {}, repl.map(([id, v]) => h('tr', {}, h('td', { text: id }), h('td', { text: String(v.match_index) }), h('td', { text: String(v.lag_entries) })))))) : null,
-      h('div', { class: 'blocktitle', text: t('n.cmds') }),
-      h('div', { class: 'cmds' }, cmds.map((c) => { const b = h('button', { class: 'copy', type: 'button', text: t('copy') }); b.addEventListener('click', () => copy(c, b));
-                                                   return h('div', { class: 'cmdline', style: 'display:flex;gap:8px;align-items:flex-start' }, h('code', { text: c, style: 'flex:1;word-break:break-all;white-space:pre-wrap;font-size:11.5px' }), b); })));
-  }
+const EXPLAIN = {
+  kill: "docker kill: el proceso muere de golpe; sus archivos quedan. Si es el líder, los demás eligen otro en 1 a 2 s.",
+  stop: "SIGTERM: el nodo termina ordenadamente, con código 0.",
+  start: "Un contenedor nuevo con la misma carpeta de datos: recupera su log y se pone al día.",
+  pause: "docker pause congela el proceso: no ejecuta nada, pero no pierde nada.",
+  unpause: "Lo despierta: si hubo un líder nuevo, ve el término mayor y pasa a seguidor.",
+  isolate: "docker network disconnect: sin red, ni con sus vecinos ni con el host. Lo que hace se ve en sus eventos.",
+  heal: "docker network connect con su misma dirección: vuelve y se pone al día.",
+};
 
-  // --- everything ------------------------------------------------------------------------------------------------------------------------------
-  function render() {
-    if (!ui.selectsReady) { initSelects(S.settings); showKindFields(); for (const key of Object.keys(forms)) schedulePreview(key, true); }
-    renderSelectors(S.group);
-    renderHeader(S.group, S.jobs);
-    renderDiagram(S.group, S.jobs);
-    renderControls();
-    renderJobs(S.jobs);
-    renderZones(S.group.zones);
-    renderNode(false);
+function renderLab() {
+  const g = state.group;
+  const via = document.getElementById("lab-via");
+  const sig = g.deployed ? g.nodes.map(n => n.id + n.docker + (n.status ? n.status.role : "")).join() : "none";
+  if (sig !== labSignature) {
+    labSignature = sig;
+    const current = via.value;
+    via.replaceChildren(el("option", { value: "todos" }, "todos (el cliente busca al líder)"), ...(g.deployed ? g.nodes.map(n => el("option", { value: n.id }, "solo " + n.id)) : []));
+    if (current) via.value = current;
+    const box = document.getElementById("lab-nodes");
+    if (!g.deployed) { box.replaceChildren(el("p", { class: "empty" }, "Sin grupo.")); return; }
+    box.replaceChildren(...g.nodes.map(n => el("div", { class: "labnode" }, el("b", {}, n.id),
+      el("span", { class: "st" }, (n.status ? roleName(n.status.role) + " · " : "") + dockerName(n.docker)),
+      ...LAB_ACTIONS.filter(([op]) => (LAB_FITS[n.docker] || ["start"]).includes(op)).map(([op, label, danger]) => el("button", { class: danger ? "danger" : "secondary",
+        onclick: () => labOpen(label + " " + n.id, "node", () => ({ op, node: n.id }), EXPLAIN[op]) }, label)),
+      n.docker === "exited" || n.docker === "missing" ? "" : el("button", { class: "secondary", onclick: () => labOpen("dig a " + n.id, "dig", () => ({ node: n.id, name: document.getElementById("lab-qname").value, type: document.getElementById("lab-qtype").value }), "Pregunta por DNS a este nodo.") }, "dig"))));
   }
+}
 
-  function banner(message) {
-    const b = $('banner');
-    b.hidden = !message;
-    if (message) b.textContent = message;
-  }
+function setupLab() {
+  const v = id => document.getElementById(id).value;
+  document.getElementById("lab-write").addEventListener("click", () => labOpen("Escribir", "operation", () => ({
+    kind: v("lab-kind"), zone: v("lab-zone"), name: v("lab-name"), type: v("lab-type"), rdata: v("lab-rdata"), via: v("lab-via") }),
+  "Una escritura firmada. Por «todos», el cliente sigue al líder; por un nodo, se ve lo que contesta ese nodo."));
+  document.getElementById("lab-dig").addEventListener("click", () => labOpen("dig a todos los nodos", "dig_all", () => ({ name: v("lab-qname"), type: v("lab-qtype") }),
+    "Cada nodo responde desde su copia. La bandera aa dice que responde con autoridad."));
+  document.getElementById("lab-load").addEventListener("click", () => labOpen("Carga DNS", "clients", () => ({ name: v("lab-qname"), clients: v("lab-clients"), seconds: v("lab-seconds") }),
+    "Clientes simulados en paralelo: cuántas respuestas, con qué código, y la latencia de cada nodo."));
+  document.getElementById("lab-op").addEventListener("click", () => labOpen("Qué pasó con una operación", "op_state", () => ({ id: v("lab-opid") }),
+    "Cualquier nodo responde desde su tabla de deduplicación, que es estado replicado."));
+}
 
-  let inflight = false, failures = 0;
-  async function tick() {
-    if (inflight) return;
-    inflight = true;
-    const r = await api('GET', '/api/state');
-    inflight = false;
-    if (!r.ok) {
-      failures++;
-      if (r.status === 403) banner(t('ban.refused'));
-      else if (failures >= 2) banner(t('ban.lost'));
-      return;
-    }
-    failures = 0; banner(null); S = r.data;
-    try { render(); } catch (e) { console.error(e); banner(t('ban.draw', { msg: e.message })); }
-  }
+// --- comandos y zona --------------------------------------------------------------------------------------------------------------------
 
-  applyStatic();
-  if (!token) banner(t('ban.token'));
-  setInterval(tick, 700);
-  tick();
-})();
+let jobsSignature = "";
+function renderJobs() {
+  const sig = state.jobs.map(j => j.id + j.state).join();
+  if (sig === jobsSignature) return;
+  jobsSignature = sig;
+  const box = document.getElementById("jobs");
+  if (!state.jobs.length) { box.replaceChildren(el("p", { class: "empty" }, "Todavía no se corrió nada.")); return; }
+  box.replaceChildren(...state.jobs.map(j => {
+    const out = el("div", {});
+    const det = el("details", { class: "job" }, el("summary", {}, el("span", { class: "state " + j.state }, j.state), j.label),
+      ...j.steps.map(s => el("div", { class: "cmd" }, el("span", { class: "lbl" }, s.label + " · " + s.state + (s.returncode !== null ? " · código " + s.returncode : "")), s.command)), out);
+    det.addEventListener("toggle", () => { if (det.open) follow(j.id, out); });
+    return det;
+  }));
+}
+
+async function loadZone() {
+  const view = document.getElementById("zone-view");
+  try {
+    const data = await api("/api/zone?name=" + encodeURIComponent(document.getElementById("zone-name").value));
+    if (!data.zone) { view.replaceChildren(el("p", { class: "empty" }, "Ningún nodo tiene esa zona, o ninguno responde.")); return; }
+    const z = data.zone;
+    view.replaceChildren(el("p", { class: "hint" }, "Leída de " + data.node + " · versión " + z.version + " · régimen " + z.regime + " · hash " + String(z.hash).slice(0, 16) + "…"),
+      el("table", { class: "zone" }, el("tr", {}, el("th", {}, "nombre"), el("th", {}, "tipo"), el("th", {}, "ttl"), el("th", {}, "datos")),
+        ...(z.records || []).map(r => el("tr", {}, el("td", {}, r.name), el("td", {}, r.type), el("td", {}, r.ttl), el("td", {}, r.rdata.join(", "))))));
+  } catch (e) { view.replaceChildren(el("p", { class: "error" }, e.message)); }
+}
+
+// --- arranque ---------------------------------------------------------------------------------------------------------------------------
+
+document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("active", x === b));
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + b.dataset.tab));
+}));
+document.getElementById("zone-load").addEventListener("click", loadZone);
+setupLab();
+{ // #lab, #jobs o #zone en la dirección abre esa pestaña
+  const start = document.querySelector('.tabs button[data-tab="' + location.hash.slice(1) + '"]');
+  if (start) start.click();
+}
+loadGuide().catch(e => { document.getElementById("tab-guide").textContent = "No pude cargar el recorrido: " + e.message; });
+poll();
+requestAnimationFrame(animate);
