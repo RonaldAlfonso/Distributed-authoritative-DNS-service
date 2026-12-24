@@ -103,6 +103,7 @@ The directory of a chaos run that passed is deleted unless `--keep-passing`; the
 |------|--------|
 | `create_zone` | `zone`, optional `ttl` |
 | `write` | `zone`, `name`, `value`; optional `id` (default `write-N`), `type` (`A` default, `CNAME`, `TXT`), `node` (default the leader), `if_version`, `ttl`, `tries` (send it that many times at once). Not retried: what the scenario writes is what happens |
+| `client_write` | Level 3 only. `node`, `zone`, `name`, `value`; optional `id`, `type`, `ttl`, `deadline_ms` (default 20000). An administrator's write through the failover client (`admin_client.FailoverClient`, A13), as the command line makes it with `--node` repeated: `node` is the node the administrator uses, asked first, then the others. The client follows `not_leader`, moves on from a node that does not answer, and sends the same ID every time. The final answer is the reply of the write; `faults.jsonl` keeps what each node said |
 | `partition` | `groups`: lists of nodes, at least two. Nodes in different groups cannot talk |
 | `isolate` | `node`: it cannot talk to anyone |
 | `heal` | Every node can talk again |
@@ -169,8 +170,8 @@ The course keeps a library of fault and workload scenarios with stable ids, so t
 | Id | Scenario of the library | Files |
 |----|-------------------------|-------|
 | F0 | Baseline | `sc-00` |
-| F1 | Single process crash | `sc-02`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-13a`, `sc-14a`, `sc-14b` |
-| F2 | Crash and restart | `sc-01`, `sc-07a` to `sc-07h`, `sc-08a`, `sc-08b`, `sc-09a` to `sc-09e`, `sc-14a`, `sc-14b`, `sc-15` |
+| F1 | Single process crash | `sc-02`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-13a`, `sc-14a`, `sc-14b`, `sc-16` |
+| F2 | Crash and restart | `sc-01`, `sc-07a` to `sc-07h`, `sc-08a`, `sc-08b`, `sc-09a` to `sc-09e`, `sc-14a`, `sc-14b`, `sc-15`, `sc-16` |
 | F3 | Slow node | `sc-11a`, `sc-11b`, `sc-13b` |
 | F4 | Packet loss | `sc-06` |
 | F5 | Minority partition | `sc-05a`, `sc-05b` |
@@ -180,13 +181,13 @@ The course keeps a library of fault and workload scenarios with stable ids, so t
 | F9 | Duplicate request delivery | `sc-03`, `sc-03b`, `sc-06` |
 | F11 | Stale replica read | `sc-05a` to `sc-05c`, `sc-11a`, `sc-11b` |
 | F12 | Concurrent conflicting writes | `sc-04` |
-| F15 | Leader failure | `sc-02`, `sc-05a`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-11b`, `sc-14b` |
+| F15 | Leader failure | `sc-02`, `sc-05a`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-11b`, `sc-14b`, `sc-16` |
 | F16 | Overload | `sc-12a`, `sc-12b` |
 | F20, F21 | Unauthorized operation, replay of an authenticated mutation | the security cases SEC-01 to SEC-10 of the test plan (tests, not scenario files) |
 
 Not used, because the design has no such mechanism: F10 (stale discovery: the group is static), F13 and F14 (two-phase commit: an operation changes one zone and is one entry of the log), F17 (retry amplification), F18 (churn: no dynamic membership) and F19 (CRDTs: one order of writes, given by the leader). `sc-10` has no id: a zone that diverges silently on one node is a scenario of this project, which the library has no id for.
 
-**Two failures at once.** `sc-14a` (two followers of five) and `sc-14b` (the leader and a follower of five) are the level-two fault tolerance that the final examination asks for: the service goes on answering, a write is accepted by the three that remain, and when the two nodes are started again they catch up. A group of three has one failure to give, which is why the group of the service is five; a test shows that a third failure in `sc-14a` makes the scenario fail.
+**Two failures at once.** `sc-14a` (two followers of five) and `sc-14b` (the leader and a follower of five) are the level-two fault tolerance that the final examination asks for: the service goes on answering, a write is accepted by the three that remain, and when the two nodes are started again they catch up. `sc-16` is the same pair seen from the administrator: the leader and the node the administrator uses fail together, and a write the administrator sends right after, through the failover client, is accepted once by the new leader. A group of three has one failure to give, which is why the group of the service is five; a test shows that a third failure in `sc-14a` makes the scenario fail.
 
 ## The files
 
@@ -207,6 +208,7 @@ Not used, because the design has no such mechanism: F10 (stale discovery: the gr
 | `sc-09a`, `sc-09b`, `sc-09c`, `sc-09d`, `sc-09e` | SC-09: the last record is cut and the node starts; a byte of the log is changed and it refuses with `damaged_log`; the newest snapshot is damaged and the node starts from the older one and the log; the hardstate is deleted and it refuses with `damaged_hardstate`; every snapshot is damaged on a log that starts late and it refuses with `damaged_snapshot`. The others keep the majority and keep answering |
 | `sc-15-node-with-empty-disk` | SC-15: in a group of three an entry is acknowledged by the leader and one follower while the third is cut off, then both are killed, the follower gets an empty disk, and the group is whole again except for the leader. The follower joins (it neither votes nor stands for election) and the third node, which lacks the entry, cannot lead: nobody is elected until the leader returns, and then no acknowledged change is lost. Without the rule (every start a founder) INV-1 and INV-3 fail |
 | `sc-14a`, `sc-14b` | SC-14: two nodes of five crash at once (two followers; the leader and a follower), the service goes on, and both catch up when they return |
+| `sc-16-leader-and-the-administrators-node-fail-at-once` | SC-16, level 3 only: the leader and the node the administrator uses are killed together in a group of five. A write the administrator sends 50 ms later with the failover client (A13) finds its node down and the others naming the dead leader, waits, and is accepted once by the new leader, with the same ID throughout. A write sent before the failures, to the same node, was redirected to the leader |
 | `sc-13a`, `sc-13b` | SC-13: the disk of a follower fails (the node stops with the reason and its data expires); the disk of a follower is slow (replication slows, queries do not; Ray only) |
 | `sc-10-divergent-zone` | SC-10, up to the point of marking the zone, and that another zone of the same node is not affected; the return to Current needs `InstallSnapshot` |
 | `sc-11a-paused-follower`, `sc-11b-paused-leader` | SC-11. They are also the regression test of a rule found by the first chaos run on Ray: a frame is handled with the time it arrived, not the time the loop takes it, so a heartbeat that queued up in a paused process has expired when it is read (a fault the simulator reproduces: `NodeSim(arrival_stamps=False)` makes both scenarios fail INV-6) |

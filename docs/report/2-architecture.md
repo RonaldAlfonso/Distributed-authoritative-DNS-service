@@ -6,7 +6,7 @@ Ray handled, to explain which component takes it over and how*. Everything here 
 ## 2.1 The deployed system
 
 A group is five containers by default (3, 7 or 9 on request), each with one process: the node. They are started by
-`python -m p18.adapters.deploy up --go` with one plain `docker run` each, on one network of their own, with no Compose file, no orchestrator,
+`python -m p18.adapters.deploy up` with one plain `docker run` each, on one network of their own, with no Compose file, no orchestrator,
 no restart policy and no health check ([operations](../operations.md)). Docker runs the processes and gives them a network, and decides nothing
 else: who is a member, who leads, when a node is suspected and what happens then are decided by our code.
 

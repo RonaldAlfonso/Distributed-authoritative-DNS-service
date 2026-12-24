@@ -644,6 +644,7 @@ func (r *Runtime) loop() {
 		wait := time.Duration(max(0, min(nextTick-r.clock(), 50)) * float64(time.Millisecond))
 		timer.Reset(wait)
 		var first any
+		framesTaken := 0
 		select {
 		case <-r.stopCh:
 			return
@@ -652,15 +653,7 @@ func (r *Runtime) loop() {
 				return
 			}
 			r.handleFrame(a)
-			for i := 1; i < FramesPerTurn; i++ {
-				select {
-				case a := <-r.inbox:
-					r.handleFrame(a)
-					continue
-				default:
-				}
-				break
-			}
+			framesTaken = 1
 		case item := <-r.admin:
 			first = item
 			if !r.holdWhilePaused() {
@@ -677,6 +670,11 @@ func (r *Runtime) loop() {
 		if r.stopping() {
 			return
 		}
+		// Every turn takes the frames that wait before the requests and the tick, whichever woke the loop, as runtime.py does. A select picks
+		// at random among the channels that are ready, so without this a tick could come first: it moves the core's clock to now, and a
+		// heartbeat that waited behind it would then be handled as if it had just arrived, giving a lease that runs from now while the commit it
+		// announces is old. On a follower whose disk is slow that is a Fresh answer behind the commit (SC-13b, INV-6).
+		r.takeFrames(framesTaken)
 		r.takeRequests(first)
 		if now := r.clock(); now >= nextTick {
 			r.lastNow = max(r.lastNow, now)
@@ -767,6 +765,22 @@ func (r *Runtime) takeAdmin(waiting *[]node.AdminRequest) {
 
 // handleFrame hands the core a frame with the time it arrived, but never earlier than the last event the core saw: its clock does not
 // go back.
+// takeFrames handles the frames that wait, up to FramesPerTurn in the turn counting the taken ones already handled.
+func (r *Runtime) takeFrames(taken int) {
+	for ; taken < FramesPerTurn; taken++ {
+		if r.faults != nil && r.faults.Paused() {
+			return // a node paused since the loop woke: the frames wait in the inbox, as in a stopped process
+		}
+		select {
+		case a := <-r.inbox:
+			r.handleFrame(a)
+			continue
+		default:
+		}
+		return
+	}
+}
+
 func (r *Runtime) handleFrame(a arrival) {
 	r.lastNow = max(a.at, r.lastNow)
 	r.do(r.core.Handle(node.Frame{NowMs: r.lastNow, Data: a.frame}))

@@ -75,8 +75,14 @@ answer matches the regime the node reported, no ID with two effects), and its ow
 nodes Fresh again after recovery.
 
 The same scenario files run against Go processes through `--node-command`, unchanged (`scenario_cli --level 3 --node-command
-native/bin/p18-node`). On 2026-12-22, on macOS:
-- All 33 that run at level 3 pass; SC-07c and SC-07d run only on the simulator.
+native/bin/p18-node`). The run of 2026-12-23, on macOS, is in [results](../testing/results.md):
+- All 34 that run at level 3 pass; SC-07c and SC-07d run only on the simulator. SC-16 is the pair of P2 seen from the administrator: the
+  leader and the node the administrator uses fail together, and a write sent right after through the failover client (A13) is accepted
+  once by the new leader.
+- SC-13b, a slow disk on a follower, found a bug of the Go runtime on its first runs: the follower answered Fresh behind the commit
+  (INV-6) in 3 of 5 runs. The Go loop could handle a tick before frames that were already waiting, so a heartbeat that waited was taken
+  as just arrived and renewed the lease with an old commit. The loop now takes the waiting frames first, as the Python runtime does, and
+  SC-13b passes 10 of 10.
 - SC-12a and SC-12b passed only after a change to the scenarios (#144). Before it they failed the same way with the Python node, so the
   cause was in the scenarios, not in the node:
   - SC-12a, the DNS flood, asked the node to refuse at least one query. A node now answers the whole flood of one generator (about

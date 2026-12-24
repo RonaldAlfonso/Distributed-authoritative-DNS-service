@@ -7,12 +7,12 @@
 | Needs | Docker (the `docker` command and a running daemon) and Python 3.10 or newer on the machine that starts the group |
 | Related | [architecture](architecture/architecture.md) section 2.5 (how a node runs), [DS-03](design/data-persistence-security.md) 7 and 8 (the administrative interface), [test plan](testing/test-plan.md) |
 
-The service is a group of 3, 5, 7 or 9 nodes. Each node is one operating-system process in one container. The nodes talk to each other over TCP, each keeps its files in a directory, and each answers DNS over UDP and TCP and takes administrative requests over HTTP.
+The service is a group of 3, 5, 7 or 9 nodes. Each node is one operating-system process in one container: by default the Go node of `native/` (`p18-node`), the service handed in on 2027-01-01; with `--python`, the Python node of `src/` that it was translated from. The nodes talk to each other over TCP, each keeps its files in a directory, and each answers DNS over UDP and TCP and takes administrative requests over HTTP.
 
 **Two rules hold for everything in this document.**
 
 1. **Docker, without Compose.** Every container is started with one plain `docker run`, on one user-defined network made with `docker network create`. There is no Compose file and no orchestrator. `python -m p18.adapters.deploy` only builds those `docker` command lines (they are in `docker ps` and `docker inspect`). **Docker is used to run the processes and to give them a network, and for nothing else:** a node is told the fixed address of each peer (`--ip` on the network of the group, which is made with a range of our own: the one `--subnet` asks for, or the first free /24 of 172.16.0.0/12 that Docker accepts, since Docker takes `--ip` only on a network with a user-configured subnet), so no name is resolved by Docker's name service; there is no restart policy, so a node that dies stays dead until the operator, or a test, starts it; and the image has no health check. Who is a member, who is the leader, when a node is suspected and what happens then are decided by our code.
-2. **No third-party code.** The node, its DNS front end, its transport, its administrative endpoint and the launcher use the Python standard library and this repository, and nothing else. The image is the `python:3.10-slim` runtime plus `src/`; nothing is installed with `pip`. A test (`tests/test_deploy.py`, `NoThirdPartyTest`) reads every module the service loads and fails if one imports anything outside the standard library and `p18`. Ray is not part of the service: it is used only by the test harness at level 3 (`adapters/ray_node.py`, `cluster.py`).
+2. **No third-party code.** The Go node uses the Go standard library and this repository, and nothing else: `native/go.mod` has no `require`, and the CI checks it. The launcher and the administrator's client use the Python standard library only, and so does the Python node (its image is the `python:3.10-slim` runtime plus `src/`; nothing is installed with `pip`; `tests/test_deploy.py`, `NoThirdPartyTest`, fails if a module it loads imports anything outside the standard library and `p18`). Ray is not part of the service: it is used only by the test harness at level 3 (`adapters/ray_node.py`, `cluster.py`).
 
 ## 1. Start a group
 
@@ -23,7 +23,7 @@ From the root of the repository:
 
 The group has **5 nodes** unless `--nodes` says 3, 7 or 9. Five is the size for the course's rule of two failures at once: with any two nodes down, three are a majority and the group goes on writing, and every node left answers fresh. With 3 nodes, two failures stop writes and the queries expire after the stale window.
 
-`up` does, in this order: checks that Docker answers; makes `./p18-deploy/keys/` (the key of the group and one administrator) and `./p18-deploy/data/<node>/`; builds the image `p18-node:latest` (every time, which is quick when nothing changed, so the image is never older than the source; `--no-build` uses an existing one); creates the network `p18-net` (with the range `--subnet` asks for, or the first free /24 of 172.16.0.0/12 that Docker accepts) and gives each node a fixed address in it; starts `p18-n1`, `p18-n2`, ... at those addresses; writes `./p18-deploy/deployment.json`. If a node cannot start, the ones already started and the network are removed and nothing is left behind.
+`up` does, in this order: checks that Docker answers; makes `./p18-deploy/keys/` (the key of the group and one administrator) and `./p18-deploy/data/<node>/`; builds the image `p18-node-go:latest` (`p18-node:latest` with `--python`; every time, which is quick when nothing changed, so the image is never older than the source; `--no-build` uses an existing one); creates the network `p18-net` (with the range `--subnet` asks for, or the first free /24 of 172.16.0.0/12 that Docker accepts) and gives each node a fixed address in it; starts `p18-n1`, `p18-n2`, ... at those addresses; writes `./p18-deploy/deployment.json`. If a node cannot start, the ones already started and the network are removed and nothing is left behind.
 
     python3 -m p18.adapters.deploy status
 
@@ -36,11 +36,9 @@ shows each node. It asks each node for its signed status, so it also proves that
 
 The nodes need a few seconds to elect a leader (an election timeout is 1 to 2 seconds).
 
-### The Go node
+### The Go node and the Python node
 
-    python3 -m p18.adapters.deploy up --go
-
-does the same with the node of `native/` (the service of 2027-01-01). The image `p18-node-go:latest` is built from `native/Dockerfile` in two stages: the official Go toolchain, pinned by digest, compiles one static binary from the standard library only, and the image that runs holds that binary and nothing else (about 6 MB). The containers get the same `docker run`, the same network, ports, keys and flags as the Python node, and `kill`, `start`, `stop`, `restart` and `logs` work the same. `status` and `demo` ask the administrative endpoint of the Go node as they ask the Python one. `tests/test_deploy.py`, `GoDockerDeploymentTest`, starts five Go containers, runs `demo`, kills two at once (the leader among them) and checks that the other three elect another leader, still answer DNS and take a new write, and that the two come back on their files with that write; CI runs it.
+`up` runs the node of `native/` (the service of 2027-01-01; `--go` says it explicitly). The image `p18-node-go:latest` is built from `native/Dockerfile` in two stages: the official Go toolchain, pinned by digest, compiles one static binary from the standard library only, and the image that runs holds that binary and nothing else (about 6 MB). `up --python` runs the Python node instead, from the `Dockerfile` at the root: the containers get the same `docker run`, the same network, ports, keys and flags, and `kill`, `start`, `stop`, `restart` and `logs` work the same. `status` and `demo` ask the administrative endpoint of the Go node as they ask the Python one. `tests/test_deploy.py`, `GoDockerDeploymentTest`, starts five Go containers, runs `demo`, kills two at once (the leader among them) and checks that the other three elect another leader, still answer DNS and take a new write, and that the two come back on their files with that write; CI runs it.
 
 ### What `up` made
 

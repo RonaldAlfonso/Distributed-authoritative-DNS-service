@@ -2,22 +2,41 @@
 
 P18 (Distributed Systems 2026): distributed authoritative DNS service.
 
+- Phase 2, the service without Ray: the Go node in [native/](native) and the [architecture report](docs/report/README.md); the
+  [work plan](docs/phase2-plan.md)
+- Phase 1 (Ray prototype and its documents): [docs/phase1.md](docs/phase1.md)
 - Plan: [docs/project-plan.md](docs/project-plan.md)
 - Contribution rules: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Phase 1 (Ray prototype and its documents): [docs/phase1.md](docs/phase1.md)
 
 ## Run the service
 
-The service is a group of nodes in Docker containers (plain `docker run`, no Compose) and uses the Python standard library only.
+The service is a group of five nodes, each one process of the Go program in [native/](native) (`p18-node`), in its own Docker container,
+started with plain `docker run`: no Compose file and no orchestrator. The node uses the Go standard library only; nothing in it comes from Ray
+or from a library that hides a distributed operation. The launcher and the administrator's client are Python, standard library only. You need
+Docker and Python 3.10 or later; Go is not needed, because the image compiles the node in its first stage.
 
     export PYTHONPATH=src
-    python3 -m p18.adapters.deploy up                # keys, image, five containers
-    python3 -m p18.adapters.deploy status
+    python3 -m p18.adapters.deploy up                # keys, the image of the Go node, five containers
+    python3 -m p18.adapters.deploy status            # role, regime and term of each node
     python3 -m p18.adapters.deploy demo              # a zone through the leader, then every node answers
     dig @127.0.0.1 -p 5302 www.example.test +norecurse
+
+Two failures at once (`status` says which node leads; with five nodes any two may fail, the leader among them, and the other three keep a majority):
+
+    python3 -m p18.adapters.deploy kill n1           # docker kill: a crash
+    python3 -m p18.adapters.deploy kill n2
+    python3 -m p18.adapters.deploy status            # the other three have elected a leader
+    dig @127.0.0.1 -p 5303 www.example.test +norecurse
+    python3 -m p18.adapters.deploy start n1          # back on its own files, it catches up
+    python3 -m p18.adapters.deploy start n2
     python3 -m p18.adapters.deploy down
 
 All of it, with administration, drills and limits, is in [docs/operations.md](docs/operations.md).
+
+**The Python node.** `src/p18` holds the same node in Python: the version of Phase 1 and of the move away from Ray, from which the Go node
+was translated, and against which it was checked on recorded inputs (`tests/golden/`). `deploy up --python` runs it. The scenario harness
+judges either one: `python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node docs/testing/scenarios/*.json` runs
+every scenario on Go processes (build the binary first with `cd native && go build -o bin/p18-node ./cmd/p18-node`).
 
 ## Run the Ray prototype (Phase 1)
 

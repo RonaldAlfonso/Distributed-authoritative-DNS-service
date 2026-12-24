@@ -30,11 +30,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
-from p18.core import raft, scenario_ops
+from p18.core import admin, raft, scenario_ops
+from p18.core import node as nodemod
 from p18.core.scenario import DYNAMIC_NODES, Scenario
 from p18.core.scenario_judge import CheckResult, History, Report, judge
 
-from . import flood
+from . import admin_client, flood
+from .livecluster import HOST
 from .filefaults import damage
 from .observe import question_wire, read_answer
 from .storage_fs import FsFileStore
@@ -292,8 +294,8 @@ class _LiveRun:
         with self.lock:
             self.faults_log.append(entry)
         try:
-            if command == "flood":
-                self.do_flood(action, entry)
+            if command in ("flood", "client_write"):
+                getattr(self, "do_" + command)(action, entry)
             else:
                 getattr(self, "do_" + command)(action)
         except Exception as failure:  # a fault that could not be applied is a failed scenario, not a crashed runner
@@ -316,6 +318,33 @@ class _LiveRun:
         futures = [self.pool.submit(self.admin, target, op, op_id) for _ in range(action.get("tries", 1))]
         for f in futures:
             f.result()
+
+    def do_client_write(self, action: dict, entry: dict) -> None:
+        """An administrator's write through the failover client (A13), as the command line makes it: the node of the action is the one the
+        administrator uses, asked first, and the others come after it. The client follows not_leader, moves on from a node that does not
+        answer, and sends the same ID every time. The final answer is the reply of the write; the fault log keeps what each node said."""
+        with self.lock:
+            self.write_counter += 1
+            counter = self.write_counter
+        op, op_id = scenario_ops.write_op(action, counter)
+        self.register(op_id)
+        first = self.node(action["node"])
+        key_id, secret = self.cluster._credentials
+        order = [first] + [i for i in self.ids if i != first]
+        nodes = [admin_client.Node(i, HOST, self.cluster.admin_port(i)) for i in order]
+        client = admin_client.FailoverClient(nodes, key_id, secret, timeout=2.0, deadline=action.get("deadline_ms", 20_000) / 1000.0)
+        answer, error = client.submit(op_id, admin.operation_to_text(op))
+        entry["attempts"] = ["%s: %s" % (node.id, what) for node, what in client.attempts]
+        if answer is None:
+            entry["error"] = error
+            return
+        body = answer.body if isinstance(answer.body, dict) else {}
+        fields = {k: body[k] for k in ("status", "code", "version", "index", "detail", "leader", "duplicate") if k in body}
+        fields.setdefault("status", "unknown")
+        fields.setdefault("code", "unknown")
+        decided = client.attempts[-1][0].id if client.attempts else first
+        with self.lock:
+            self.writes.setdefault(op_id, []).append((self.rel(), decided, nodemod.AdminOutcome(**fields)))
 
     def do_partition(self, action: dict) -> None:
         self.cut([[self.node(n) for n in group] for group in action["groups"]])

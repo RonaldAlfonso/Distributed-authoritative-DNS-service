@@ -27,6 +27,8 @@ AFTER_WORDS = ("heal", "restart", "resume", "end")  # a time a check can count f
 COMMANDS = {
     "create_zone": ({"zone"}, {"ttl"}),
     "write": ({"zone", "name", "value"}, {"id", "type", "node", "if_version", "ttl", "tries"}),  # type: A (default), CNAME, TXT
+    # level 3 only: an administrator's write with the failover client (A13), which asks node first and then the others, until deadline_ms
+    "client_write": ({"node", "zone", "name", "value"}, {"id", "type", "ttl", "deadline_ms"}),
     "partition": ({"groups"}, set()),
     "isolate": ({"node"}, set()),
     "heal": (set(), set()),
@@ -336,6 +338,11 @@ def parse_scenario(obj) -> tuple[Scenario | None, str | None]:
             return None, "faults[%d]: a slow disk takes real time and runs only on Ray: set levels to [3]" % i
         if action["do"] == "crash_at" and action["point"] in SIM_POINTS and 3 in levels:
             return None, "faults[%d]: %s is a point of the node simulator only: set levels to [2]" % (i, action["point"])
+        if action["do"] == "client_write":
+            if 2 in levels:
+                return None, "faults[%d]: client_write uses the failover client over HTTP, which only level 3 has: set levels to [3]" % i
+            if "deadline_ms" in action and not _int(action["deadline_ms"], 1000, 60_000):
+                return None, "faults[%d]: deadline_ms is from 1000 to 60000" % i
         if action["do"] == "flood":
             if 2 in levels:
                 return None, "faults[%d]: a flood runs only on Ray: set levels to [3]" % i
