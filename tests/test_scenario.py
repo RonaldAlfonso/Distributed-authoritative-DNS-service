@@ -239,6 +239,9 @@ class ParseTest(unittest.TestCase):
             "watch that is not names": (bad(load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "watch": [1]}), "watch"),
             "soa_only as text": (bad(load={"writes_per_s": 1, "queries_per_s": 1, "names": ["a."], "soa_only": "yes"}), "soa_only"),
             "a flood check without a count": (bad(levels=[3], expect=[{"check": "flood", "node": "n0", "kind": "dns"}]), "refused_at_least"),
+            "silent_at_most of an admin flood": (bad(levels=[3], expect=[{"check": "flood", "node": "n0", "kind": "admin", "silent_at_most": 0}]),
+                                                 "dns flood"),
+            "silent_at_most below zero": (bad(levels=[3], expect=[{"check": "flood", "node": "n0", "kind": "dns", "silent_at_most": -1}]), "counts"),
         }
         for label, (obj, fragment) in cases.items():
             with self.subTest(label):

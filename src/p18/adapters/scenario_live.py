@@ -448,7 +448,10 @@ class _LiveRun:
             probe = lambda k: flood.dns_probe(port, query)
         else:
             port = self.cluster.admin_port(node)
-            process = flood.start_admin_flood(port, seconds, action["rate"], self.zone)
+            # A cluster whose endpoint takes signed requests gets a signed flood: an administrator who sends too much. An unsigned one would be
+            # refused at the door and, after 20 failures, would get the address it shares with the probes refused for a minute (DS-03 8.6).
+            credentials = getattr(self.cluster, "_credentials", None) if getattr(self.cluster, "signed_admin", False) else None
+            process = flood.start_admin_flood(port, seconds, action["rate"], self.zone, credentials)
             make_probe = getattr(self.cluster, "admin_probe", None)  # a cluster whose endpoint takes signed requests probes as the administrator it has the keys of
             probe = (lambda k: make_probe(node, "probe-%d-%d" % (int(self.t0_wall_ms), k), self.zone)) if make_probe else (lambda k: flood.admin_probe(port, "probe-%d-%d" % (int(self.t0_wall_ms), k), self.zone))
         k, end = 0, time.monotonic() + seconds + action.get("probe_after_ms", 0) / 1000.0  # the probes go on after the flood to see the node recover
@@ -462,8 +465,12 @@ class _LiveRun:
         output = flood.finish(process, 15.0)
         after = self.cluster.stats(node)
         if kind == "dns":
+            delta = lambda key: after["dns"].get(key, 0) - before["dns"].get(key, 0)
             entry["sent"] = int(output) if output.isdigit() else 0
-            entry["refused_by_node"] = after["dns"].get("udp_queue_full", 0) - before["dns"].get("udp_queue_full", 0)
+            entry["refused_by_node"] = delta("udp_queue_full")
+            # What the node read, and what it sent back (an answer or a REFUSED) or failed to send: the rest it left with no answer.
+            entry["read_by_node"] = delta("udp_received")
+            entry["answered_by_node"] = delta("udp_sent") + delta("send_errors")
         else:
             counts = json.loads(output) if output.startswith("{") else {}
             entry["sent"] = sum(counts.values())
@@ -471,7 +478,7 @@ class _LiveRun:
             # Explicit refusals: its own queue said rate_limited, or the HTTP answer was 429 or 503 (not ready, no leader). A 421 is the node
             # naming another leader: it lost the leadership under the flood, which is counted apart.
             entry["refused_by_node"] = after.get("admin_rate_limited", 0) - before.get("admin_rate_limited", 0) + counts.get("429", 0) + counts.get("503", 0)
-            if getattr(self.cluster, "signed_admin", False):  # a flood with no signature is refused at the door: 401, which is an explicit refusal
+            if getattr(self.cluster, "signed_admin", False):  # a request of the flood refused at the door (401) is an explicit refusal too
                 entry["refused_by_node"] += counts.get("401", 0)
 
     def do_corrupt(self, action: dict) -> None:
