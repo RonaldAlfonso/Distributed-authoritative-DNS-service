@@ -1,56 +1,56 @@
-"""The messages that the console gives to a person, each with a stable key.
+"""Los mensajes que la consola le da a una persona, cada uno con una clave estable.
 
-The server always gives the English text, and with it the key and the parameters, so that the page can show the same message in another language from
-its own catalog (``static/i18n.js``, entries ``err.<key>``). A test checks that every key here has its translation there. The parameters that name a
-field of a form (``field``) are codes (``ttl``, ``clients``...), not words, for the same reason.
+El servidor responde el texto, la clave y los parámetros, para que la página y los tests puedan reconocer el caso sin leer el texto. Los parámetros
+que nombran un campo de un formulario (``field``) son códigos (``ttl``, ``nodes``...), y FIELDS dice cómo se escriben.
 """
 from __future__ import annotations
 
-FIELDS = {"ttl": "the TTL", "clients": "the number of clients", "seconds": "the seconds", "qps": "the rate", "nodes": "the number of nodes",
-          "wait": "the wait", "data": "the data", "expected": "the expected data", "address": "the address"}
+FIELDS = {"ttl": "el TTL", "nodes": "el número de nodos", "wait": "la espera", "data": "los datos", "address": "la dirección", "clients": "los clientes",
+          "seconds": "los segundos"}
 
 MESSAGES = {
-    # what a form can get wrong
-    "zone_empty": "the zone needs a name",
-    "zone_bad": "%(name)r is not a zone name: labels of letters, digits, - and _, separated by dots",
-    "rname_empty": "the record needs a name (@ for the zone itself)",
-    "rname_bad": "%(name)r is not a record name",
-    "int_nan": "%(what)s must be a whole number",
-    "int_range": "%(what)s must be from %(low)d to %(high)d",
-    "values_none": "%(what)s needs at least one value",
-    "values_many": "%(what)s: at most %(max)d values",
-    "values_bad": "%(what)s: a value is longer than 255 characters or has characters that are not printable ASCII",
-    "op_id_bad": "an operation ID is 1 to 64 characters from A-Z a-z 0-9 - _",
-    "op_kind": "the operation is one of %(options)s",
-    "ns_at": "the name server of a new zone is a name such as ns1",
-    "rtype": "the type is one of %(options)s",
-    "nodes_size": "the group has %(options)s nodes",
-    "clients_no_nodes": "there is no node to ask: start the group first",
-    "clients_no_name": "ask for at least one name",
-    "clients_names_max": "at most %(max)d names",
-    "expect_one_name": "to check the data, ask for exactly one name",
-    "one_address": "write one address",
-    # what cannot be done now
-    "group_state": "the group is %(state)s",
-    "group_not_running": "the group is not running",
-    "no_leader": "no node is the leader yet: start the group and wait for a leader",
-    "no_node": "there is no node %(node)r",
-    "no_nodes_named": "there is no node %(nodes)s",
-    "nodes_list": "the nodes are a list of node names",
-    "dig_missing": "dig is not installed on this machine: use the clients instead",
-    "job_not_running": "that job is not running",
-    "no_action": "there is no action %(action)r",
-    # who asks
-    "host": "this address is not the console's",
-    "token": "the token is missing or wrong: open the address that the console printed",
-    "origin": "the request comes from another origin",
-    "too_big": "the request is too big",
-    "need_json": "send JSON",
-    "not_json": "that is not JSON",
-    "not_object": "send a JSON object",
-    "not_found": "not found",
-    "job_none": "there is no such job",
-    "bad_request": "bad request",
+    # lo que un formulario puede tener mal
+    "zone_empty": "la zona necesita un nombre",
+    "zone_bad": "%(name)r no es un nombre de zona: etiquetas de letras, dígitos, - y _, separadas por puntos",
+    "rname_empty": "el registro necesita un nombre (@ para la zona misma)",
+    "rname_bad": "%(name)r no es un nombre de registro",
+    "int_nan": "%(what)s tiene que ser un número entero",
+    "int_range": "%(what)s va de %(low)d a %(high)d",
+    "values_none": "%(what)s necesita al menos un valor",
+    "values_many": "%(what)s: como mucho %(max)d valores",
+    "values_bad": "%(what)s: un valor tiene más de 255 caracteres o caracteres que no son ASCII imprimibles",
+    "op_id_bad": "un identificador de operación tiene de 1 a 64 caracteres de A-Z a-z 0-9 - _",
+    "op_kind": "la operación es una de %(options)s",
+    "rtype": "el tipo es uno de %(options)s",
+    "nodes_size": "el grupo tiene %(options)s nodos",
+    "one_address": "escribe una sola dirección",
+    "via_bad": "la escritura va por «todos» (el cliente busca al líder) o por un nodo del grupo",
+    # lo que no se puede hacer ahora
+    "no_group": "no hay un grupo desplegado: levántalo primero (tarjeta «Levantar el grupo»)",
+    "group_exists": "ya hay un grupo desplegado en %(dir)s: apágalo primero, o sigue usándolo",
+    "no_leader": "ningún nodo es líder ahora: espera la elección, o mira el mapa",
+    "no_follower": "no hay ningún seguidor activo ahora",
+    "no_node": "no hay un nodo %(node)r en el grupo",
+    "dig_missing": "dig no está instalado en esta máquina",
+    "job_not_running": "ese trabajo no está corriendo",
+    "no_action": "no hay una acción %(action)r",
+    "busy": "ya hay un trabajo corriendo que cambia el grupo: espera a que termine",
+    "docker_missing": "no encuentro el comando docker, o Docker no está corriendo",
+    "nothing_down": "no hay ningún nodo caído para levantar",
+    "nothing_isolated": "no hay ningún nodo aislado",
+    "nothing_paused": "no hay ningún nodo congelado",
+    "two_needed": "para dos fallas a la vez hacen falta un líder y un seguidor activos",
+    # quién pregunta
+    "host": "esta dirección no es la de la consola",
+    "token": "falta el token o no es el correcto: abre la dirección que imprimió la consola",
+    "origin": "el pedido viene de otro origen",
+    "too_big": "el pedido es demasiado grande",
+    "need_json": "manda JSON",
+    "not_json": "eso no es JSON",
+    "not_object": "manda un objeto JSON",
+    "not_found": "no existe",
+    "job_none": "no existe ese trabajo",
+    "bad_request": "pedido incorrecto",
 }
 
 
@@ -62,7 +62,7 @@ def render(key: str, params: dict | None = None) -> str:
 
 
 class Problem(Exception):
-    """Something to tell the person, with the key that the page translates."""
+    """Algo que hay que decirle a la persona, con su clave."""
 
     def __init__(self, key: str, **params):
         if key not in MESSAGES:
@@ -76,8 +76,8 @@ class Problem(Exception):
 
 
 class Invalid(Problem, ValueError):
-    """A parameter that cannot be used."""
+    """Un parámetro que no se puede usar."""
 
 
 class Conflict(Problem):
-    """The action cannot be done now: the message says what to do first."""
+    """La acción no se puede hacer ahora: el mensaje dice qué hacer antes."""
