@@ -197,9 +197,9 @@ class AdminHttp:
             self._refusal_written += 1
         if left_out:
             self._audit.write(audit.Entry(time_ms=int(now * 1000), node=self._audit.node, remote="-", method="-", path="-", status=0, outcome="refused",
-                                          code="not_recorded_%d" % left_out))
+                                          code="not_recorded_%d" % left_out), durable=False)
         self._audit.write(audit.Entry(time_ms=int(now * 1000), node=self._audit.node, remote=host, method="-", path="-", status=status, outcome="refused",
-                                      code="http_%d" % status))
+                                      code="http_%d" % status), durable=False)
 
     # --- one request -------------------------------------------------------------------------
 
@@ -301,7 +301,9 @@ class AdminHttp:
             method=request.command, path=request.path, status=status, outcome=outcome, code=code,
             key=info.get("key"), principal=info.get("principal"), op_id=op_id, kind=kind, zone=zone,
             version=body.get("version") if written else None, index=body.get("index") if written else None),
-            durable=outcome != "read")  # a read changed nothing: its record is made durable by the next flush, not by an fsync of its own (audit_log)
+            # Only a write that the node took (accepted, rejected, or unknown when it failed to answer) waits for an fsync of its record. A read or a refusal
+            # changed nothing: its record is made durable by the next flush, at most FLUSH_AFTER_S later (audit_log).
+            durable=outcome in ("accepted", "rejected", "unknown"))
 
     def _zone_body(self, zone, regime: str) -> bytes:
         """The encoded body of ``GET /v1/zones/{zone}``: from the cache if this very zone was encoded in this regime, else built (once, whoever asks at

@@ -26,6 +26,14 @@ record of a read is flushed lazily (``adapters.audit_log``), so a power cut can 
 
 ``read_tail`` is given the end of the file or all of it, and in both cases the buffer must start at a line boundary.
 
+**Segments.** The writer starts a new file when the current one would pass its size (``adapters.audit_log``): ``audit.log``
+holds the records from seq 1, and ``audit.log.<seq>`` the records from that seq on. The chain goes on from one file to the
+next, as if they were one file: the first record of a file has the seq after the last record of the file before it, and
+its prev is the hash of that record. The oldest files are removed when there are more than the writer keeps.
+``check_segments`` walks the files in order: a file removed or put back between two others shows as a seq that does not
+fit, and a change to a file as in one file. What the files cannot show is how many records the oldest removed files held,
+apart from the seq the first file left starts at.
+
 Pure functions: the endpoint (A4) gathers the fields, and the file goes through the ``FileStore`` port.
 """
 from __future__ import annotations
@@ -95,18 +103,37 @@ class Tail:
     size: int  # the bytes of whole lines: anything after them is a torn line to cut off
 
 
-def read_tail(data: bytes) -> Tail:
-    """Where to go on writing after the records in ``data``. It reads only the last whole line, so a node starts
-    whatever the rest of the file holds; ``check_chain`` is the tool that judges the file."""
+FILE = "audit.log"  # the first file; the next ones are FILE.<seq of their first record>
+
+
+def segment_name(first: int) -> str:
+    """The name of the file whose first record has seq ``first``."""
+    return FILE if first == 1 else "%s.%d" % (FILE, first)
+
+
+def segment_first(name: str) -> int | None:
+    """The seq of the first record of the file ``name``, or None if the name is not one of the audit files."""
+    if name == FILE:
+        return 1
+    digits = name[len(FILE) + 1:] if name.startswith(FILE + ".") else ""
+    if not digits.isascii() or not digits.isdigit() or digits.startswith("0") or not 2 <= int(digits) < 2 ** 64:  # a seq fits 64 bits, as in Go
+        return None
+    return int(digits)
+
+
+def read_tail(data: bytes, first: int = 1) -> Tail:
+    """Where to go on writing after the records in ``data``, a file whose first record has seq ``first``. It reads only
+    the last whole line, so a node starts whatever the rest of the file holds; ``check_chain`` is the tool that judges
+    the file. A file with no whole line gives seq ``first`` and no prev: the writer takes the prev from the file before."""
     size = data.rfind(b"\n") + 1
     if size == 0:
-        return Tail(1, None, 0)
+        return Tail(first, None, 0)
     start = data.rfind(b"\n", 0, size - 1) + 1
     last = data[start:size]
     value, error = canonical.decode_json(last.rstrip(b"\n"))
     seq = value.get("seq") if error is None and isinstance(value, dict) else None
     if not _is_count(seq):
-        seq = data.count(b"\n", 0, size)  # a damaged last line: number the next one by its place
+        seq = first - 1 + data.count(b"\n", 0, size)  # a damaged last line: number the next one by its place
     return Tail(seq + 1, line_hash(last), size)
 
 
@@ -134,7 +161,46 @@ def check_chain(data: bytes) -> Report:
     return Report(len(whole), None, "", torn)
 
 
-def _line_problem(line: bytes, number: int, prev: str | None) -> str | None:
+@dataclass(frozen=True)
+class SegmentsReport:
+    """What ``check_segments`` found."""
+
+    records: int  # whole records read before the chain broke, or all of them, in every file
+    start: int  # the seq of the first record of the oldest file: the records before it were removed with their files
+    broken_file: str | None = None  # where the chain first breaks: the file, and the 1-based line in it
+    broken_line: int | None = None
+    reason: str = ""
+    torn: bool = False  # the last line of the newest file has no line feed: a write that a crash interrupted
+
+
+def check_segments(segments) -> SegmentsReport:
+    """Walk the files of one node, ``(first seq, bytes)`` each, as one chain [DS-03 8.5]."""
+    ordered = sorted(segments)
+    if not ordered:
+        return SegmentsReport(0, 0)
+    start = ordered[0][0]
+    expected, prev, records = start, None, 0
+    for place, (first, data) in enumerate(ordered):
+        name, newest = segment_name(first), place == len(ordered) - 1
+        lines = data.split(b"\n")
+        torn = lines[-1] != b""
+        whole = lines[:-1]
+        if first != expected:
+            return SegmentsReport(records, start, name, 1, "the file starts at seq %d where %d was due: a file was removed or put"
+                                  " back between two others" % (first, expected), torn and newest)
+        for number, line in enumerate(whole, start=1):
+            unwitnessed = place == 0 and number == 1 and first > 1  # the file before it was removed: its hash is not here
+            before = "the last line of %s" % segment_name(ordered[place - 1][0]) if number == 1 and place > 0 else "line %d" % (number - 1)
+            problem = _line_problem(line, expected, prev, check_prev=not unwitnessed, before=before)
+            if problem is not None:
+                return SegmentsReport(records, start, name, number, problem, torn and newest)
+            prev, expected, records = line_hash(line), expected + 1, records + 1
+        if torn and not newest:
+            return SegmentsReport(records, start, name, len(whole) + 1, "a torn line in a file that is not the newest", False)
+    return SegmentsReport(records, start, torn=torn)
+
+
+def _line_problem(line: bytes, number: int, prev: str | None, check_prev: bool = True, before: str | None = None) -> str | None:
     value, error = canonical.decode_json(line)
     if error is not None:
         return "not a record in canonical JSON: %s" % error
@@ -149,11 +215,11 @@ def _line_problem(line: bytes, number: int, prev: str | None) -> str | None:
         if number == 1:
             return "the first record has seq %r, not 1: records were removed from the start" % (value["seq"],)
         return "seq %r where %d was due: a record was removed or inserted before this one" % (value["seq"], number)
-    if value["prev"] != prev:
+    if check_prev and value["prev"] != prev:
         if number == 1:
             return "the first record has a prev: records were removed from the start"
-        return "prev is not the hash of line %d: that line was changed, or a line was removed or inserted" % (
-            number - 1)
+        return "prev is not the hash of %s: that line was changed, or a line was removed or inserted" % (
+            before or "line %d" % (number - 1))
     return None
 
 

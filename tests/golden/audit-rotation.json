@@ -1,0 +1,1937 @@
+{
+ "checks": [
+  {
+   "id": "whole",
+   "report": {
+    "broken_file": null,
+    "broken_line": null,
+    "reason": "",
+    "records": 20,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "none",
+   "report": {
+    "broken_file": null,
+    "broken_line": null,
+    "reason": "",
+    "records": 0,
+    "start": 0,
+    "torn": false
+   },
+   "segments": []
+  },
+  {
+   "id": "first-file-only",
+   "report": {
+    "broken_file": null,
+    "broken_line": null,
+    "reason": "",
+    "records": 2,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "oldest-removed",
+   "report": {
+    "broken_file": null,
+    "broken_line": null,
+    "reason": "",
+    "records": 16,
+    "start": 5,
+    "torn": false
+   },
+   "segments": [
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "only-the-newest",
+   "report": {
+    "broken_file": null,
+    "broken_line": null,
+    "reason": "",
+    "records": 2,
+    "start": 19,
+    "torn": false
+   },
+   "segments": [
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "middle-removed",
+   "report": {
+    "broken_file": "audit.log.5",
+    "broken_line": 1,
+    "reason": "the file starts at seq 5 where 3 was due: a file was removed or put back between two others",
+    "records": 2,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "two-middle-removed",
+   "report": {
+    "broken_file": "audit.log.7",
+    "broken_line": 1,
+    "reason": "the file starts at seq 7 where 3 was due: a file was removed or put back between two others",
+    "records": 2,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "changed-a-line-inside-a-file",
+   "report": {
+    "broken_file": "audit.log.3",
+    "broken_line": 2,
+    "reason": "prev is not the hash of line 1: that line was changed, or a line was removed or inserted",
+    "records": 3,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":2700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "changed-last-line-of-a-file",
+   "report": {
+    "broken_file": "audit.log.5",
+    "broken_line": 1,
+    "reason": "prev is not the hash of the last line of audit.log.3: that line was changed, or a line was removed or inserted",
+    "records": 4,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":5200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "changed-first-line-of-a-file",
+   "loose": "not a record in canonical JSON: ",
+   "report": {
+    "broken_file": "audit.log.5",
+    "broken_line": 1,
+    "reason": "not a record in canonical JSON: not in canonical form",
+    "records": 4,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\": 200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "foreign-file",
+   "report": {
+    "broken_file": "audit.log.3",
+    "broken_line": 1,
+    "reason": "prev is not the hash of the last line of audit.log: that line was changed, or a line was removed or inserted",
+    "records": 2,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":103,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"e220e7f03778a04ec06099e2a76bcb726ea26aa08bdd2f43305673bca524e7f1\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-103\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000103,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"f0a1c820cc8b961e7d71775a4e6207ce390fe489c5af0f906c08c1dc5026bd31\",\"principal\":\"reader\",\"remote\":\"192.0.2.104\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000104,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "torn-newest",
+   "report": {
+    "broken_file": null,
+    "broken_line": null,
+    "reason": "",
+    "records": 20,
+    "start": 1,
+    "torn": true
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n{\"seq\":"
+    ]
+   ]
+  },
+  {
+   "id": "torn-middle",
+   "report": {
+    "broken_file": "audit.log.3",
+    "broken_line": 3,
+    "reason": "a torn line in a file that is not the newest",
+    "records": 4,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n{\"seq\":"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "records-cut-from-the-start-of-the-oldest",
+   "report": {
+    "broken_file": "audit.log.3",
+    "broken_line": 1,
+    "reason": "seq 4 where 3 was due: a record was removed or inserted before this one",
+    "records": 0,
+    "start": 3,
+    "torn": false
+   },
+   "segments": [
+    [
+     3,
+     "{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "first-file-renamed-as-the-next",
+   "report": {
+    "broken_file": "audit.log.21",
+    "broken_line": 1,
+    "reason": "seq 1 where 21 was due: a record was removed or inserted before this one",
+    "records": 18,
+    "start": 3,
+    "torn": false
+   },
+   "segments": [
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ],
+    [
+     21,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "damaged-line",
+   "loose": "not a record in canonical JSON: ",
+   "report": {
+    "broken_file": "audit.log.3",
+    "broken_line": 1,
+    "reason": "not a record in canonical JSON: not JSON: Expecting ',' delimiter: line 1 column 354 (char 353)",
+    "records": 2,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ]
+   ]
+  },
+  {
+   "id": "empty-newest",
+   "report": {
+    "broken_file": null,
+    "broken_line": null,
+    "reason": "",
+    "records": 20,
+    "start": 1,
+    "torn": false
+   },
+   "segments": [
+    [
+     1,
+     "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n"
+    ],
+    [
+     3,
+     "{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n"
+    ],
+    [
+     5,
+     "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n"
+    ],
+    [
+     7,
+     "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n"
+    ],
+    [
+     9,
+     "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+    ],
+    [
+     11,
+     "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+    ],
+    [
+     13,
+     "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n"
+    ],
+    [
+     15,
+     "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n"
+    ],
+    [
+     17,
+     "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n"
+    ],
+    [
+     19,
+     "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n"
+    ],
+    [
+     21,
+     ""
+    ]
+   ]
+  }
+ ],
+ "entries": [
+  {
+   "code": "applied",
+   "index": 3,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-1",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::1",
+   "status": 200,
+   "time_ms": 1700000000001,
+   "version": 1,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000002,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 3,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-3",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000003,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.4",
+   "status": 200,
+   "time_ms": 1700000000004,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 15,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-5",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::5",
+   "status": 200,
+   "time_ms": 1700000000005,
+   "version": 5,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000006,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 7,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-7",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000007,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.8",
+   "status": 200,
+   "time_ms": 1700000000008,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 27,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-9",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::9",
+   "status": 200,
+   "time_ms": 1700000000009,
+   "version": 9,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000010,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 11,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-11",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000011,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.12",
+   "status": 200,
+   "time_ms": 1700000000012,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 39,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-13",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::d",
+   "status": 200,
+   "time_ms": 1700000000013,
+   "version": 13,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000014,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 15,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-15",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000015,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.16",
+   "status": 200,
+   "time_ms": 1700000000016,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 51,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-17",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::11",
+   "status": 200,
+   "time_ms": 1700000000017,
+   "version": 17,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000018,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 19,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-19",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000019,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.20",
+   "status": 200,
+   "time_ms": 1700000000020,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 63,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-21",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::15",
+   "status": 200,
+   "time_ms": 1700000000021,
+   "version": 21,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000022,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 23,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-23",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000023,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.24",
+   "status": 200,
+   "time_ms": 1700000000024,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 75,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-25",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::19",
+   "status": 200,
+   "time_ms": 1700000000025,
+   "version": 25,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000026,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 27,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-27",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000027,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.28",
+   "status": 200,
+   "time_ms": 1700000000028,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 87,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-29",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::1d",
+   "status": 200,
+   "time_ms": 1700000000029,
+   "version": 29,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000030,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 31,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-31",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000031,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.32",
+   "status": 200,
+   "time_ms": 1700000000032,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 99,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-33",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::21",
+   "status": 200,
+   "time_ms": 1700000000033,
+   "version": 33,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000034,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 35,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-35",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000035,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.36",
+   "status": 200,
+   "time_ms": 1700000000036,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "applied",
+   "index": 111,
+   "key": "k-write",
+   "kind": "put_rrset",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-37",
+   "outcome": "accepted",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "2001:db8::25",
+   "status": 200,
+   "time_ms": 1700000000037,
+   "version": 37,
+   "zone": "example.com."
+  },
+  {
+   "code": "http_401",
+   "index": null,
+   "key": null,
+   "kind": null,
+   "method": "-",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "refused",
+   "path": "-",
+   "principal": null,
+   "remote": "198.51.100.7",
+   "status": 401,
+   "time_ms": 1700000000038,
+   "version": null,
+   "zone": null
+  },
+  {
+   "code": "not_found",
+   "index": 39,
+   "key": "k-write",
+   "kind": "delete_zone",
+   "method": "POST",
+   "node": "n0",
+   "op_id": "op-39",
+   "outcome": "rejected",
+   "path": "/v1/ops",
+   "principal": "writer",
+   "remote": "203.0.113.9",
+   "status": 409,
+   "time_ms": 1700000000039,
+   "version": 0,
+   "zone": "example.org."
+  },
+  {
+   "code": null,
+   "index": null,
+   "key": "k-read",
+   "kind": null,
+   "method": "GET",
+   "node": "n0",
+   "op_id": null,
+   "outcome": "read",
+   "path": "/v1/status",
+   "principal": "reader",
+   "remote": "192.0.2.40",
+   "status": 200,
+   "time_ms": 1700000000040,
+   "version": null,
+   "zone": null
+  }
+ ],
+ "names": [
+  [
+   "audit.log",
+   1
+  ],
+  [
+   "audit.log.2",
+   2
+  ],
+  [
+   "audit.log.10",
+   10
+  ],
+  [
+   "audit.log.18446744073709551615",
+   18446744073709551615
+  ],
+  [
+   "audit.log.18446744073709551616",
+   null
+  ],
+  [
+   "audit.log.1",
+   null
+  ],
+  [
+   "audit.log.0",
+   null
+  ],
+  [
+   "audit.log.007",
+   null
+  ],
+  [
+   "audit.log.",
+   null
+  ],
+  [
+   "audit.log.x",
+   null
+  ],
+  [
+   "audit.log.-3",
+   null
+  ],
+  [
+   "audit.log.+3",
+   null
+  ],
+  [
+   "audit.log.3.tmp",
+   null
+  ],
+  [
+   "audit.logs",
+   null
+  ],
+  [
+   "audit",
+   null
+  ],
+  [
+   "log/0001",
+   null
+  ],
+  [
+   "audit.log. 5",
+   null
+  ],
+  [
+   "audit.log.\u0663",
+   null
+  ]
+ ],
+ "runs": [
+  {
+   "after_crash": {
+    "audit.log": "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n"
+   },
+   "durable": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+   ],
+   "files": {
+    "audit.log": "{\"code\":\"applied\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":null,\"principal\":\"writer\",\"remote\":\"2001:db8::1\",\"request\":{\"id\":\"op-1\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":1,\"status\":200,\"time_ms\":1700000000001,\"version\":1}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"90df8f9bc217bc05a4bc60c60406ff0e4b342164043983ced63445a71a049ea9\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":2,\"status\":401,\"time_ms\":1700000000002,\"version\":null}\n{\"code\":\"not_found\",\"index\":3,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"6357050086ce3ab15091f00ccc1aca9743aa46e044e1c2b96f1113e88171f608\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-3\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":3,\"status\":409,\"time_ms\":1700000000003,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"6ecbae189df35aee74667923d6b54fd3d989fe147fffa6dc44bb6c6f852799ce\",\"principal\":\"reader\",\"remote\":\"192.0.2.4\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":4,\"status\":200,\"time_ms\":1700000000004,\"version\":null}\n{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n"
+   },
+   "id": "one-file",
+   "keep": 8,
+   "max_bytes": 1048576,
+   "reopen": [],
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12
+   ]
+  },
+  {
+   "after_crash": {
+    "audit.log.11": "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n",
+    "audit.log.13": "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n",
+    "audit.log.15": "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n",
+    "audit.log.17": "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n",
+    "audit.log.19": "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n",
+    "audit.log.5": "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n",
+    "audit.log.7": "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n",
+    "audit.log.9": "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+   },
+   "durable": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+   ],
+   "files": {
+    "audit.log.11": "{\"code\":\"not_found\",\"index\":11,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"5bce099eb13359722037debd9c7706c2fb9bc90128cf80843dd4f5ffa1ee4070\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-11\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":11,\"status\":409,\"time_ms\":1700000000011,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"8bb704d545d5e99036627b39ad0f5fee40fab54fe6560130d275d2de5a2717c1\",\"principal\":\"reader\",\"remote\":\"192.0.2.12\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":12,\"status\":200,\"time_ms\":1700000000012,\"version\":null}\n",
+    "audit.log.13": "{\"code\":\"applied\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"4b8b8a1106681422e93dcdbff91feb99831ac2812537a875b77cd3662e99bd19\",\"principal\":\"writer\",\"remote\":\"2001:db8::d\",\"request\":{\"id\":\"op-13\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":13,\"status\":200,\"time_ms\":1700000000013,\"version\":13}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"a447bdff90285ba7a84fe4762342c5302c36dc39850f530dc684440e699cef1f\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":14,\"status\":401,\"time_ms\":1700000000014,\"version\":null}\n",
+    "audit.log.15": "{\"code\":\"not_found\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"7082d32879d88f8267bda336813a2639646705b78d1d64728aa5c68e6084e4eb\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-15\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":15,\"status\":409,\"time_ms\":1700000000015,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c454f175c93d50493e71a025f61cc5e55a28e9ff9eb1007cc5596e3438b9e85c\",\"principal\":\"reader\",\"remote\":\"192.0.2.16\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":16,\"status\":200,\"time_ms\":1700000000016,\"version\":null}\n",
+    "audit.log.17": "{\"code\":\"applied\",\"index\":51,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"95300df7dd8f09b6a132c030ef377786e980cc3f57ef6ae4e13e2b91b4fd43c6\",\"principal\":\"writer\",\"remote\":\"2001:db8::11\",\"request\":{\"id\":\"op-17\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":17,\"status\":200,\"time_ms\":1700000000017,\"version\":17}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"f7f8b8e11044f13f1410a109432bed1a72a7c6367cd5440fb37cee37fee8de74\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":18,\"status\":401,\"time_ms\":1700000000018,\"version\":null}\n",
+    "audit.log.19": "{\"code\":\"not_found\",\"index\":19,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"a847c4bc1426f3a5bc1471dae6e39253fdc42144ca57dda083678e7ebc7a7991\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-19\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":19,\"status\":409,\"time_ms\":1700000000019,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"97ae5236dcc8383302ca315715c8b87fa00f5ad2363ba90388fdccb5e0891084\",\"principal\":\"reader\",\"remote\":\"192.0.2.20\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":20,\"status\":200,\"time_ms\":1700000000020,\"version\":null}\n",
+    "audit.log.5": "{\"code\":\"applied\",\"index\":15,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"250daaee88d81dfda2b3d0c864cda16c3f7311d28751c5ac2439c84bc5ab3e0b\",\"principal\":\"writer\",\"remote\":\"2001:db8::5\",\"request\":{\"id\":\"op-5\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":5,\"status\":200,\"time_ms\":1700000000005,\"version\":5}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n",
+    "audit.log.7": "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n",
+    "audit.log.9": "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"5e998b1a5169ea7dbe32a8768ace58e502a3ae036cd9b025e82b8ed39dbfa566\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":10,\"status\":401,\"time_ms\":1700000000010,\"version\":null}\n"
+   },
+   "id": "cut-every-few",
+   "keep": 8,
+   "max_bytes": 900,
+   "reopen": [],
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20
+   ]
+  },
+  {
+   "after_crash": {
+    "audit.log.35": "{\"code\":\"not_found\",\"index\":35,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"33615ea4f27c72be9af3821ce86c525ade92e56e049c25c2ebf972a085b9279f\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-35\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":35,\"status\":409,\"time_ms\":1700000000035,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"0072bfe0154f1d1f0f9b342037e5834175acc0ffb2fb42e50350c023ed33e3d6\",\"principal\":\"reader\",\"remote\":\"192.0.2.36\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":36,\"status\":200,\"time_ms\":1700000000036,\"version\":null}\n",
+    "audit.log.37": "{\"code\":\"applied\",\"index\":111,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"ac228f585799adb68485c28c5859ea8be10727e1fb616929d00e95d53faa30be\",\"principal\":\"writer\",\"remote\":\"2001:db8::25\",\"request\":{\"id\":\"op-37\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":37,\"status\":200,\"time_ms\":1700000000037,\"version\":37}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"ea2080145fabbbbd43737544bcd243f205a6b7129d8688d2c656dbea619f5ed6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":38,\"status\":401,\"time_ms\":1700000000038,\"version\":null}\n",
+    "audit.log.39": "{\"code\":\"not_found\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"c64f16dba32e7744a89f406ac614a8bb116b2fa4e8801c9ed2b2fdf2b270952f\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-39\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":39,\"status\":409,\"time_ms\":1700000000039,\"version\":0}\n"
+   },
+   "durable": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+   ],
+   "files": {
+    "audit.log.35": "{\"code\":\"not_found\",\"index\":35,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"33615ea4f27c72be9af3821ce86c525ade92e56e049c25c2ebf972a085b9279f\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-35\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":35,\"status\":409,\"time_ms\":1700000000035,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"0072bfe0154f1d1f0f9b342037e5834175acc0ffb2fb42e50350c023ed33e3d6\",\"principal\":\"reader\",\"remote\":\"192.0.2.36\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":36,\"status\":200,\"time_ms\":1700000000036,\"version\":null}\n",
+    "audit.log.37": "{\"code\":\"applied\",\"index\":111,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"ac228f585799adb68485c28c5859ea8be10727e1fb616929d00e95d53faa30be\",\"principal\":\"writer\",\"remote\":\"2001:db8::25\",\"request\":{\"id\":\"op-37\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":37,\"status\":200,\"time_ms\":1700000000037,\"version\":37}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"ea2080145fabbbbd43737544bcd243f205a6b7129d8688d2c656dbea619f5ed6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":38,\"status\":401,\"time_ms\":1700000000038,\"version\":null}\n",
+    "audit.log.39": "{\"code\":\"not_found\",\"index\":39,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"c64f16dba32e7744a89f406ac614a8bb116b2fa4e8801c9ed2b2fdf2b270952f\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-39\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":39,\"status\":409,\"time_ms\":1700000000039,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"10b6ef19d9e64135272438b67e20850251766407ae3aac80d016c097a2f57ee6\",\"principal\":\"reader\",\"remote\":\"192.0.2.40\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":40,\"status\":200,\"time_ms\":1700000000040,\"version\":null}\n"
+   },
+   "id": "cut-and-drop",
+   "keep": 3,
+   "max_bytes": 900,
+   "reopen": [],
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40
+   ]
+  },
+  {
+   "after_crash": {
+    "audit.log.23": "{\"code\":\"not_found\",\"index\":23,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"49158a49e3d50cc0f971389cec78b94927d4cc6b8ac4a2ad0e7aba74ce8cd10d\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-23\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":23,\"status\":409,\"time_ms\":1700000000023,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c0b1d08de9eec5674976fa76dd6396f87aed1e2ed6fce91026627d9a16731b5e\",\"principal\":\"reader\",\"remote\":\"192.0.2.24\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":24,\"status\":200,\"time_ms\":1700000000024,\"version\":null}\n",
+    "audit.log.25": "{\"code\":\"applied\",\"index\":75,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"90ed11175d9e70a1f3231071e58f3066de90d06417fc0a71310869860cd97994\",\"principal\":\"writer\",\"remote\":\"2001:db8::19\",\"request\":{\"id\":\"op-25\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":25,\"status\":200,\"time_ms\":1700000000025,\"version\":25}\n"
+   },
+   "durable": [
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false
+   ],
+   "files": {
+    "audit.log.23": "{\"code\":\"not_found\",\"index\":23,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"49158a49e3d50cc0f971389cec78b94927d4cc6b8ac4a2ad0e7aba74ce8cd10d\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-23\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":23,\"status\":409,\"time_ms\":1700000000023,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c0b1d08de9eec5674976fa76dd6396f87aed1e2ed6fce91026627d9a16731b5e\",\"principal\":\"reader\",\"remote\":\"192.0.2.24\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":24,\"status\":200,\"time_ms\":1700000000024,\"version\":null}\n",
+    "audit.log.25": "{\"code\":\"applied\",\"index\":75,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"90ed11175d9e70a1f3231071e58f3066de90d06417fc0a71310869860cd97994\",\"principal\":\"writer\",\"remote\":\"2001:db8::19\",\"request\":{\"id\":\"op-25\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":25,\"status\":200,\"time_ms\":1700000000025,\"version\":25}\n"
+   },
+   "id": "reads-only",
+   "keep": 2,
+   "max_bytes": 700,
+   "reopen": [],
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25
+   ]
+  },
+  {
+   "after_crash": {
+    "audit.log.25": "{\"code\":\"applied\",\"index\":75,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"90ed11175d9e70a1f3231071e58f3066de90d06417fc0a71310869860cd97994\",\"principal\":\"writer\",\"remote\":\"2001:db8::19\",\"request\":{\"id\":\"op-25\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":25,\"status\":200,\"time_ms\":1700000000025,\"version\":25}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"e8056bbe4c1e223fefe32e885c6f0a4823ac1e7d1b6bb014a61f1033382bf35d\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":26,\"status\":401,\"time_ms\":1700000000026,\"version\":null}\n",
+    "audit.log.27": "{\"code\":\"not_found\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"1c4302058090a467cd895972be845b4fb647073dc29e91b359fb3090be3d7441\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-27\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":27,\"status\":409,\"time_ms\":1700000000027,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c0a10d532579ee741a39b17a7d49549ead092a2b48842526f05888e9e36f4cb3\",\"principal\":\"reader\",\"remote\":\"192.0.2.28\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":28,\"status\":200,\"time_ms\":1700000000028,\"version\":null}\n",
+    "audit.log.29": "{\"code\":\"applied\",\"index\":87,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"87d21993a8e7281bfe41e748ede52addaa48bbdcc1878fd5921ce67faf81f4d8\",\"principal\":\"writer\",\"remote\":\"2001:db8::1d\",\"request\":{\"id\":\"op-29\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":29,\"status\":200,\"time_ms\":1700000000029,\"version\":29}\n"
+   },
+   "durable": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+   ],
+   "files": {
+    "audit.log.25": "{\"code\":\"applied\",\"index\":75,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"90ed11175d9e70a1f3231071e58f3066de90d06417fc0a71310869860cd97994\",\"principal\":\"writer\",\"remote\":\"2001:db8::19\",\"request\":{\"id\":\"op-25\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":25,\"status\":200,\"time_ms\":1700000000025,\"version\":25}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"e8056bbe4c1e223fefe32e885c6f0a4823ac1e7d1b6bb014a61f1033382bf35d\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":26,\"status\":401,\"time_ms\":1700000000026,\"version\":null}\n",
+    "audit.log.27": "{\"code\":\"not_found\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"1c4302058090a467cd895972be845b4fb647073dc29e91b359fb3090be3d7441\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-27\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":27,\"status\":409,\"time_ms\":1700000000027,\"version\":0}\n{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"c0a10d532579ee741a39b17a7d49549ead092a2b48842526f05888e9e36f4cb3\",\"principal\":\"reader\",\"remote\":\"192.0.2.28\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":28,\"status\":200,\"time_ms\":1700000000028,\"version\":null}\n",
+    "audit.log.29": "{\"code\":\"applied\",\"index\":87,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"87d21993a8e7281bfe41e748ede52addaa48bbdcc1878fd5921ce67faf81f4d8\",\"principal\":\"writer\",\"remote\":\"2001:db8::1d\",\"request\":{\"id\":\"op-29\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":29,\"status\":200,\"time_ms\":1700000000029,\"version\":29}\n{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"fc9bfddd9d79e43c4fd60163e039bcb24fc1522671c307e5e0109286cb59f578\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":30,\"status\":401,\"time_ms\":1700000000030,\"version\":null}\n"
+   },
+   "id": "reopened",
+   "keep": 3,
+   "max_bytes": 900,
+   "reopen": [
+    5,
+    11,
+    12,
+    23
+   ],
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30
+   ]
+  },
+  {
+   "after_crash": {
+    "audit.log.6": "{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n",
+    "audit.log.7": "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n",
+    "audit.log.8": "{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n",
+    "audit.log.9": "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n"
+   },
+   "durable": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "files": {
+    "audit.log.6": "{\"code\":\"http_401\",\"index\":null,\"key\":null,\"node\":\"n0\",\"outcome\":\"refused\",\"prev\":\"27269f0e93bf1a6c3c2048cf4e74e6b8254489e08685f04f1d18a0a169a7bbc6\",\"principal\":null,\"remote\":\"198.51.100.7\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"-\",\"path\":\"-\",\"zone\":null},\"seq\":6,\"status\":401,\"time_ms\":1700000000006,\"version\":null}\n",
+    "audit.log.7": "{\"code\":\"not_found\",\"index\":7,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"rejected\",\"prev\":\"f359163eeea69b8363105d39a71769399d462ac083092e2b4d14fab8a7efcace\",\"principal\":\"writer\",\"remote\":\"203.0.113.9\",\"request\":{\"id\":\"op-7\",\"kind\":\"delete_zone\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.org.\"},\"seq\":7,\"status\":409,\"time_ms\":1700000000007,\"version\":0}\n",
+    "audit.log.8": "{\"code\":null,\"index\":null,\"key\":\"k-read\",\"node\":\"n0\",\"outcome\":\"read\",\"prev\":\"5f7fafd45af3a41a894fa697995e0529b05c1100d38c8e4e80a50d432857c640\",\"principal\":\"reader\",\"remote\":\"192.0.2.8\",\"request\":{\"id\":null,\"kind\":null,\"method\":\"GET\",\"path\":\"/v1/status\",\"zone\":null},\"seq\":8,\"status\":200,\"time_ms\":1700000000008,\"version\":null}\n",
+    "audit.log.9": "{\"code\":\"applied\",\"index\":27,\"key\":\"k-write\",\"node\":\"n0\",\"outcome\":\"accepted\",\"prev\":\"42b894b77097745255c35cddde2adece0feac406384ab871131d005fc1af82d2\",\"principal\":\"writer\",\"remote\":\"2001:db8::9\",\"request\":{\"id\":\"op-9\",\"kind\":\"put_rrset\",\"method\":\"POST\",\"path\":\"/v1/ops\",\"zone\":\"example.com.\"},\"seq\":9,\"status\":200,\"time_ms\":1700000000009,\"version\":9}\n"
+   },
+   "id": "each-record-alone",
+   "keep": 4,
+   "max_bytes": 10,
+   "reopen": [
+    4
+   ],
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ]
+  }
+ ]
+}
