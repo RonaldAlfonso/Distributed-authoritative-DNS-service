@@ -16,7 +16,9 @@ package control
 //	{"token": "...", "cmd": "stats"}                               -> {"ok": true, "data": {...}}
 //	{"token": "...", "cmd": "stop"}                                -> {"ok": true, "data": {}}, then the process ends as on SIGTERM
 //
-// A wrong token, a request that is not JSON or too long, or a command that does not exist is {"ok": false, "error": "..."}.
+// A wrong token, a request that is not JSON or too long, or a command that does not exist is {"ok": false, "error": "..."}. At most
+// MaxConnections are served at once: one more is told {"ok": false, "error": "busy"} and closed, so connections that say nothing cannot
+// pile up for IOTimeout each.
 
 import (
 	"bufio"
@@ -34,9 +36,29 @@ import (
 )
 
 const (
-	MaxRequest = 64 * 1024
-	IOTimeout  = 15 * time.Second
+	MaxRequest     = 64 * 1024
+	IOTimeout      = 15 * time.Second
+	MaxConnections = 64
+	MaxWait        = 10 * time.Second // the longest a handler may be asked to wait: the connection itself lasts IOTimeout
 )
+
+// Wait is the "wait" of a request, in seconds, or fallback when it has none. A wait that is not a number from 0 to MaxWait is an error:
+// a handler never waits longer than the connection that asked can last.
+func Wait(request map[string]any, fallback time.Duration) (time.Duration, error) {
+	value, present := request["wait"]
+	if !present {
+		return fallback, nil
+	}
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0, fmt.Errorf("ValueError: wait is a number of seconds")
+	}
+	seconds, err := number.Float64()
+	if err != nil || seconds != seconds || seconds < 0 || seconds > MaxWait.Seconds() {
+		return 0, fmt.Errorf("ValueError: wait is from 0 to %g seconds", MaxWait.Seconds())
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
+}
 
 // Handler answers one command; an error becomes ok: false.
 type Handler func(request map[string]any) (any, error)
@@ -45,6 +67,7 @@ type Server struct {
 	token    []byte
 	handlers map[string]Handler
 	listener net.Listener
+	slots    chan struct{} // one per connection being served
 	wg       sync.WaitGroup
 	once     sync.Once
 }
@@ -55,7 +78,7 @@ func Listen(address, token string, handlers map[string]Handler) (*Server, error)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{token: []byte(token), handlers: handlers, listener: l}, nil
+	return &Server{token: []byte(token), handlers: handlers, listener: l, slots: make(chan struct{}, MaxConnections)}, nil
 }
 
 func (s *Server) Addr() net.Addr { return s.listener.Addr() }
@@ -68,6 +91,14 @@ func (s *Server) Start() {
 			conn, err := s.listener.Accept()
 			if err != nil {
 				return
+			}
+			select {
+			case s.slots <- struct{}{}:
+			default: // full: say so at once, without reading the request
+				conn.SetWriteDeadline(time.Now().Add(time.Second))
+				conn.Write([]byte(`{"error":"busy","ok":false}` + "\n"))
+				conn.Close()
+				continue
 			}
 			s.wg.Add(1)
 			go s.serve(conn)
@@ -82,6 +113,7 @@ func (s *Server) Stop() {
 
 func (s *Server) serve(conn net.Conn) {
 	defer s.wg.Done()
+	defer func() { <-s.slots }()
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(IOTimeout))
 	var data []byte

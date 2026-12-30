@@ -12,8 +12,9 @@ Rules (docs/architecture/architecture.md section 6, requirements R3.1, R3.11, R3
   runtime where workers run in parallel, such as the Go version.
   When the queue is full the reader answers REFUSED at once instead of waiting,
   so a flood never blocks the reader or grows memory.
-- TCP: an acceptor thread and one thread per connection, at most ``max_tcp`` (16)
-  at once and at most ``max_tcp_per_address`` (4) of one address; further
+- TCP: an acceptor thread and one thread per connection, at most ``max_tcp`` (150)
+  at once and at most ``max_tcp_per_address`` (16) of one address (of one /64
+  for IPv6: ``address_key``); further
   connections are closed at once (counted ``tcp_rejected`` and
   ``tcp_refused_per_address``). Each message has a two-octet length. A
   connection that has not sent its first byte within ``tcp_first_byte_s`` (2 s:
@@ -44,6 +45,7 @@ wildcard socket falls back to a plain reply and ``pktinfo`` is False.
 from __future__ import annotations
 
 import errno
+import ipaddress
 import queue
 import socket
 import struct
@@ -62,12 +64,26 @@ _WILDCARDS = ("", "0.0.0.0", "::")
 _IP_PKTINFO = getattr(socket, "IP_PKTINFO", 8 if sys.platform.startswith("linux") else None)
 _V4_PKTINFO = struct.Struct("=I4s4s")  # struct in_pktinfo: ifindex, ipi_spec_dst, ipi_addr
 _POLL_S = 0.2  # how often blocked threads look at the stop flag
-MAX_TCP = 16  # connections served at once, all addresses together
-MAX_TCP_PER_ADDRESS = 4
+MAX_TCP = 150  # connections served at once, all addresses together (the tcp-clients of BIND)
+MAX_TCP_PER_ADDRESS = 16  # of one address, or of one IPv6 /64: what one host, or one NAT, may hold
 TCP_FIRST_BYTE_S = 2.0  # a resolver that opens a connection sends its query at once
 _BACKOFF_S = (0.05, 1.0)  # first and longest wait after an accept or a receive that failed
 _CLOSED = (errno.EBADF, errno.ENOTSOCK, errno.EINVAL)  # what a socket that was closed raises
 _RCODE_SERVFAIL = 2
+
+
+def address_key(host: str) -> str:
+    """What shares a quota of TCP connections: an IPv4 address, or the /64 of an IPv6 address, since one host or one site gets a whole
+    /64 and could otherwise open ``max_tcp_per_address`` connections from each of its addresses."""
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return host
+    if address.version == 6 and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    if address.version == 4:
+        return str(address)
+    return str(ipaddress.ip_network((address, 64), strict=False))
 
 
 def monotonic_ms() -> int:
@@ -328,7 +344,7 @@ class DnsFrontend:
                 continue
             failures = 0
             try:
-                self._admit(conn, peer[0])
+                self._admit(conn, address_key(peer[0]))
             except Exception as failure:  # noqa: BLE001 nothing a connection does may end the acceptor
                 self._report("dns.tcp_acceptor", failure)
                 try:

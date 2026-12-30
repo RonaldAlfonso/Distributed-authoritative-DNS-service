@@ -32,7 +32,7 @@ import time
 from p18.core import node as nodemod, raft
 
 from .admin_http import load_keys
-from .control import ControlServer
+from .control import ControlServer, wait_of
 from .faults import Faults
 from .filefaults import FaultyFileStore, MeteredFileStore
 from .jsonl_sink import JsonlSink
@@ -113,7 +113,7 @@ def read_token(path: str) -> str:
 def control_handlers(runtime, stop) -> dict:
     """What the control channel can ask of a node (see ``control.py``)."""
     def status(request):
-        return runtime.read("status", timeout=float(request.get("wait", 5.0)))
+        return runtime.read("status", timeout=wait_of(request, 5.0))
 
     def observe(request):
         seen = runtime.observe(bytes.fromhex(request["wire"]))

@@ -52,8 +52,8 @@ SHA-256 of the body.
 - It calls `Runtime.Admin` (A8), which puts the request on the admin queue of the loop (at most 256 waiting). The loop goroutine, the only
   owner of the node, hands it to the core (C4).
 - The core sees that this node is a follower and answers `not_leader`, with the leader it knows, `n1`. Nothing is appended.
-- The endpoint writes the audit record and makes it durable before it answers (the record of a refused write, like that of a write, is
-  flushed at once). The record holds the principal, the key, the request and the outcome, and is chained to the record before it by SHA-256.
+- The endpoint writes the audit record before it answers. A refused write changed nothing, so its record, like that of a read, is made
+  durable by the next flush, at most a second later; only a write the node took waits for its fsync. The record holds the principal, the key, the request and the outcome, and is chained to the record before it by SHA-256.
 - It answers 421 and signs the answer (`X-P18-Response-Signature`), so the client can trust the name of the leader.
 
 **3. The client sends the same request to `n1`.** It sends the same ID and the same operation, signed again. The failover client of A13

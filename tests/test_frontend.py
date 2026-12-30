@@ -488,7 +488,14 @@ class TcpLimitsTest(unittest.TestCase):
 
     def test_the_defaults_are_small(self):
         parameters = inspect.signature(DnsFrontend).parameters
-        self.assertEqual((parameters["max_tcp"].default, parameters["max_tcp_per_address"].default, parameters["tcp_first_byte_s"].default), (16, 4, 2.0))
+        self.assertEqual((parameters["max_tcp"].default, parameters["max_tcp_per_address"].default, parameters["tcp_first_byte_s"].default), (150, 16, 2.0))
+
+    def test_the_share_of_an_ipv6_address_is_the_share_of_its_slash_64(self):
+        cases = {"192.0.2.7": "192.0.2.7", "::ffff:192.0.2.7": "192.0.2.7", "2001:db8:1:2:aaaa::1": "2001:db8:1:2::/64",
+                 "2001:db8:1:2:ffff:ffff::99": "2001:db8:1:2::/64", "2001:db8:1:3::1": "2001:db8:1:3::/64", "fe80::1%en0": "fe80::/64",
+                 "not an address": "not an address"}
+        for host, want in cases.items():
+            self.assertEqual(dns_frontend.address_key(host), want, host)
 
     @NEEDS_ALIAS
     def test_an_address_over_its_share_is_closed_at_once_and_the_others_are_not_hurt(self):
