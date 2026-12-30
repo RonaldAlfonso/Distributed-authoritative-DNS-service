@@ -394,7 +394,7 @@ class EndpointDurabilityTest(unittest.TestCase):
         except urllib.error.HTTPError as error:
             return error.code
 
-    def test_a_read_is_not_flushed_and_every_other_outcome_is(self):
+    def test_only_a_write_the_node_took_is_flushed_and_reads_and_refusals_wait(self):
         self.assertEqual(self.send("GET", "/v1/status"), 200)
         self.assertEqual(self.send("GET", "/v1/nothing"), 404)  # a read that was answered, whatever the answer
         self.assertEqual(flushes(self.files), [])
@@ -404,7 +404,7 @@ class EndpointDurabilityTest(unittest.TestCase):
         self.assertEqual(len(flushes(self.files)), 1)  # the write, and with it the two reads before it
         self.assertEqual(self.send("POST", "/v1/ops", b"not json"), 400)  # refused
         self.assertEqual(self.send("PUT", "/v1/ops"), 405)  # refused
-        self.assertEqual(len(flushes(self.files)), 3)
+        self.assertEqual(len(flushes(self.files)), 1)  # a refusal changed nothing: the next flush makes it durable
         self.assertEqual([r["outcome"] for r in records(self.files)], ["read", "read", "accepted", "refused", "refused"])
 
     def test_a_handler_that_fails_is_reported_and_the_audit_record_says_what_failed(self):

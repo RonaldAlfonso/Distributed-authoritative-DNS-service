@@ -25,6 +25,13 @@ package admin
 // request was never answered, so the writer cuts the line off when the node starts (ReadTail). ReadTail is given the end of the file or
 // all of it, and in both cases the buffer must start at a line boundary.
 //
+// Segments. The writer starts a new file when the current one would pass its size (adminhttp/auditlog.go): audit.log holds the records
+// from seq 1, and audit.log.<seq> the records from that seq on. The chain goes on from one file to the next, as if they were one file:
+// the first record of a file has the seq after the last record of the file before it, and its prev is the hash of that record. The
+// oldest files are removed when there are more than the writer keeps. CheckSegments walks the files in order: a file removed or put back
+// between two others shows as a seq that does not fit, and a change to a file as in one file. What the files cannot show is how many
+// records the oldest removed files held, apart from the seq the first file left starts at.
+//
 // Pure functions: the endpoint (A4) gathers the fields, and the file goes through the file store port.
 
 import (
@@ -33,6 +40,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"p18/internal/canonical"
@@ -127,12 +137,40 @@ type AuditTail struct {
 	Size int
 }
 
-// ReadTail is where to go on writing after the records in data. It reads only the last whole line, so a node starts whatever the rest of
-// the file holds; CheckChain is the tool that judges the file.
-func ReadTail(data []byte) AuditTail {
+// AuditFile is the first audit file; the next ones are AuditFile.<seq of their first record>.
+const AuditFile = "audit.log"
+
+// SegmentName is the name of the file whose first record has seq first.
+func SegmentName(first uint64) string {
+	if first == 1 {
+		return AuditFile
+	}
+	return AuditFile + "." + strconv.FormatUint(first, 10)
+}
+
+// SegmentFirst is the seq of the first record of the file name, and false if the name is not one of the audit files.
+func SegmentFirst(name string) (uint64, bool) {
+	if name == AuditFile {
+		return 1, true
+	}
+	digits, ok := strings.CutPrefix(name, AuditFile+".")
+	if !ok || digits == "" || digits[0] == '0' || strings.Trim(digits, "0123456789") != "" {
+		return 0, false
+	}
+	first, err := strconv.ParseUint(digits, 10, 64)
+	return first, err == nil && first >= 2
+}
+
+// ReadTail is where to go on writing after the records in data, a file that starts at seq 1: ReadTailFrom(data, 1).
+func ReadTail(data []byte) AuditTail { return ReadTailFrom(data, 1) }
+
+// ReadTailFrom is where to go on writing after the records in data, a file whose first record has seq first. It reads only the last whole
+// line, so a node starts whatever the rest of the file holds; CheckChain is the tool that judges the file. A file with no whole line gives
+// seq first and no prev: the writer takes the prev from the file before.
+func ReadTailFrom(data []byte, first uint64) AuditTail {
 	size := bytes.LastIndexByte(data, '\n') + 1
 	if size == 0 {
-		return AuditTail{1, "", 0}
+		return AuditTail{first, "", 0}
 	}
 	start := bytes.LastIndexByte(data[:size-1], '\n') + 1
 	last := data[start:size]
@@ -141,7 +179,7 @@ func ReadTail(data []byte) AuditTail {
 	if record, ok := value.(map[string]any); err == nil && ok && isCount(record["seq"]) {
 		seq = record["seq"].(int64)
 	} else {
-		seq = int64(bytes.Count(data[:size], []byte("\n"))) // a damaged last line: number the next one by its place
+		seq = int64(first) - 1 + int64(bytes.Count(data[:size], []byte("\n"))) // a damaged last line: number the next one by its place
 	}
 	return AuditTail{uint64(seq) + 1, LineHash(last), size}
 }
@@ -163,12 +201,67 @@ func CheckChain(data []byte) AuditReport {
 	prev := ""
 	for i, line := range whole {
 		number := i + 1
-		if problem := lineProblem(line, number, prev); problem != "" {
+		if problem := lineProblem(line, uint64(number), prev, true, ""); problem != "" {
 			return AuditReport{number - 1, number, problem, torn}
 		}
 		prev = LineHash(line)
 	}
 	return AuditReport{len(whole), 0, "", torn}
+}
+
+// Segment is one audit file of a node: the seq of its first record, and its bytes.
+type Segment struct {
+	First uint64
+	Data  []byte
+}
+
+// SegmentsReport is what CheckSegments found: the whole records read before the chain broke (or all of them, in every file), the seq of
+// the first record of the oldest file (the records before it were removed with their files), the file and the 1-based line where the
+// chain first breaks ("" and 0 for none) and why, and whether the last line of the newest file has no line feed.
+type SegmentsReport struct {
+	Records    int
+	Start      uint64
+	BrokenFile string
+	BrokenLine int
+	Reason     string
+	Torn       bool
+}
+
+// CheckSegments walks the files of one node as one chain [DS-03 8.5].
+func CheckSegments(segments []Segment) SegmentsReport {
+	ordered := append([]Segment(nil), segments...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].First < ordered[j].First })
+	if len(ordered) == 0 {
+		return SegmentsReport{}
+	}
+	start := ordered[0].First
+	expected, prev, records, torn := start, "", 0, false
+	for place, segment := range ordered {
+		name, newest := SegmentName(segment.First), place == len(ordered)-1
+		lines := bytes.Split(segment.Data, []byte("\n"))
+		torn = len(lines[len(lines)-1]) > 0
+		whole := lines[:len(lines)-1]
+		if segment.First != expected {
+			return SegmentsReport{records, start, name, 1, fmt.Sprintf("the file starts at seq %d where %d was due: a file was removed or put"+
+				" back between two others", segment.First, expected), torn && newest}
+		}
+		for i, line := range whole {
+			number := i + 1
+			unwitnessed := place == 0 && number == 1 && segment.First > 1 // the file before it was removed: its hash is not here
+			before := fmt.Sprintf("line %d", number-1)
+			if number == 1 && place > 0 {
+				before = "the last line of " + SegmentName(ordered[place-1].First)
+			}
+			if problem := lineProblem(line, expected, prev, !unwitnessed, before); problem != "" {
+				return SegmentsReport{records, start, name, number, problem, torn && newest}
+			}
+			prev, expected, records = LineHash(line), expected+1, records+1
+		}
+		if torn && !newest {
+			return SegmentsReport{records, start, name, len(whole) + 1, "a torn line in a file that is not the newest", false}
+		}
+	}
+	return SegmentsReport{Records: records, Start: start, Torn: torn}
 }
 
 func sameKeys(value map[string]any, fields []string) bool {
@@ -183,7 +276,9 @@ func sameKeys(value map[string]any, fields []string) bool {
 	return true
 }
 
-func lineProblem(line []byte, number int, prev string) string {
+// lineProblem is what is wrong with line, the record with seq number after the line whose hash is prev, or "". Without checkPrev its prev
+// is not checked: the line before it is not there. before names the line before it, "" for line number-1.
+func lineProblem(line []byte, number uint64, prev string, checkPrev bool, before string) string {
 	value, err := canonical.Decode(line)
 	if err != nil {
 		return "not a record in canonical JSON: " + err.Error()
@@ -198,7 +293,7 @@ func lineProblem(line []byte, number int, prev string) string {
 	if !outcomeKnown(record["outcome"]) {
 		return "unknown outcome " + canonical.Repr(record["outcome"])
 	}
-	if seq := record["seq"]; !isCount(seq) || seq.(int64) != int64(number) {
+	if seq := record["seq"]; !isCount(seq) || uint64(seq.(int64)) != number {
 		if number == 1 {
 			return fmt.Sprintf("the first record has seq %s, not 1: records were removed from the start", canonical.Repr(seq))
 		}
@@ -208,11 +303,14 @@ func lineProblem(line []byte, number int, prev string) string {
 	if prev != "" {
 		want = prev
 	}
-	if record["prev"] != want {
+	if checkPrev && record["prev"] != want {
 		if number == 1 {
 			return "the first record has a prev: records were removed from the start"
 		}
-		return fmt.Sprintf("prev is not the hash of line %d: that line was changed, or a line was removed or inserted", number-1)
+		if before == "" {
+			before = fmt.Sprintf("line %d", number-1)
+		}
+		return fmt.Sprintf("prev is not the hash of %s: that line was changed, or a line was removed or inserted", before)
 	}
 	return ""
 }
