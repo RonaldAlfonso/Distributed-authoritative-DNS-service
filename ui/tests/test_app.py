@@ -1,15 +1,55 @@
-"""The console: what each button starts, and the HTTP server that guards it."""
+"""La consola: qué pasos arma cada acción, cada tarjeta del recorrido, y el servidor HTTP que cuida quién pregunta."""
 import http.client
 import json
 import threading
 import unittest
+from unittest import mock
 
-from p18ui import app, commands
-from p18ui.app import Conflict, Console, ConsoleServer
-from p18ui.commands import Invalid, Settings
-from p18ui.group import STARTING, STOPPED, UP, Group
+from p18ui import commands, guide
+from p18ui.app import Console, ConsoleServer
+from p18ui.commands import Settings
+from p18ui.messages import MESSAGES, Conflict, Invalid, render
 
-S = Settings(root="/repo", group_dir="/tmp/p18", python="/usr/bin/python3", ray_python="/venv/bin/python")
+S = Settings(root="/repo", group_dir="/tmp/p18", python="/usr/bin/python3", name="p18t")
+
+
+def deployment(count=5):
+    return {"name": "p18t", "network": "p18t-net", "image": "p18-node-go:latest",
+            "nodes": [{"id": "n%d" % i, "container": "p18t-n%d" % i, "ip": "10.77.0.%d" % (10 + i), "dns_port": 5400 + i,
+                       "admin_port": 8900 + i} for i in range(1, count + 1)]}
+
+
+class FakeObserver:
+    """Lo que la consola le pregunta al observador, fijado por el test."""
+
+    def __init__(self, dep=None, leader="n1", follower="n2", states=None):
+        self.dep, self._leader, self._follower = dep, leader, follower
+        self.states = states or {}
+        self.version, self.refreshed = 0, 0
+
+    def deployment(self):
+        return self.dep
+
+    def leader(self):
+        return self._leader
+
+    def follower(self):
+        return self._follower
+
+    def snapshot(self, since=0):
+        if self.dep is None:
+            return {"deployed": False, "nodes": [], "events": [], "ops": [], "seq": 0}
+        return {"deployed": True, "nodes": [{"id": n["id"], "docker": self.states.get(n["id"], "running")} for n in self.dep["nodes"]],
+                "events": [], "ops": [], "seq": 0}
+
+    def refresh(self):
+        self.refreshed += 1
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
 
 
 class FakeJob:
@@ -18,15 +58,18 @@ class FakeJob:
 
 
 class FakeRunner:
-    """Records the jobs instead of running them."""
+    """Guarda los trabajos en vez de correrlos."""
 
     def __init__(self):
-        self.jobs, self.interrupted, self.version = [], [], 0
+        self.jobs, self.interrupted, self.version, self.busy = [], [], 0, []
 
     def submit(self, label, kind, steps, meta=None):
         job = FakeJob(len(self.jobs) + 1, label, kind, steps, meta or {})
         self.jobs.append(job)
         return job
+
+    def running(self):
+        return self.busy
 
     def snapshot(self):
         return [{"id": j.id, "label": j.label, "kind": j.kind} for j in reversed(self.jobs)]
@@ -40,404 +83,316 @@ class FakeRunner:
             return True
         return False
 
-    def shutdown(self, grace=30.0):
+
+class FakeApi:
+    def __init__(self, zones=None):
+        self.zones = zones or {}
+
+    def zone(self, port, name):
+        return self.zones.get(port)
+
+    def status(self, port):
+        return None
+
+    def forget(self):
         pass
 
 
-class FakeApi:
-    def status(self, port): return None
-    def zones(self, port): return None
-    def zone(self, port, name): return None
-    def forget(self): pass
-
-
-def make():
+def make(dep="default", **kwargs):
+    obs = FakeObserver(deployment() if dep == "default" else dep, **kwargs)
     runner = FakeRunner()
-    console = Console(S, runner=runner, group=Group(), api=FakeApi(), observe=False)
-    return console, runner
+    return Console(S, runner=runner, api=FakeApi(), observer=obs, observe=False), runner, obs
 
 
-def bring_up(console, leader="n0"):
-    """A group of three that is up, with the leader that the poll found."""
-    console.group.begin(3)
-    for i in range(3):
-        console.group.feed("n%d    127.0.0.1:%d        127.0.0.1:%d" % (i, 5300 + i, 8800 + i))
-    console.group.feed("The nodes are up. From another terminal")
-    for node in console.group.nodes.values():
-        node["up"] = True
-        node["status"] = {"role": "leader" if node["id"] == leader else "follower", "leader": leader, "regime": "fresh", "term": 1}
+def problem(call, *args):
+    try:
+        call(*args)
+    except (Invalid, Conflict) as error:
+        return type(error).__name__, error.key
+    raise AssertionError("no se rechazó")
 
 
-class ConsoleTest(unittest.TestCase):
-    def test_start_the_group_runs_ray_demo_and_feeds_the_group_from_its_output(self):
-        console, runner = make()
-        self.assertEqual(console.start_group({"nodes": 5}), {"job": 1})
-        job = runner.jobs[0]
-        self.assertEqual((job.kind, job.steps[0].service), ("group", True))
-        self.assertEqual(job.steps[0].command.argv[-5:], ("--nodes", "5", "--no-demo", "--dir", "/tmp/p18")[-5:])
-        self.assertEqual((console.group.state, console.group.expected), (STARTING, 5))
-        job.steps[0].on_line("n0    127.0.0.1:1000        127.0.0.1:2000")
-        self.assertEqual(console.group.ports(), [("n0", 1000, 2000)])
-        job.steps[0].on_line("The nodes are up. blah")
-        self.assertEqual(console.group.state, UP)
+def argv(console, action, params=None):
+    return [st.command.argv for st in console.plan(action, params or {})[2]]
 
-    def test_a_group_that_fails_says_the_line_that_names_the_error_and_not_the_end_of_a_traceback(self):
-        console, runner = make()
-        console.start_group({"nodes": 3})
-        step = runner.jobs[0].steps[0]
-        step.returncode = 1
-        step.lines.extend(["ray.exceptions.GetTimeoutError: Get timed out", '(raylet)   File "state.py", line 971, in get_node'])
-        step.on_end(step)
-        self.assertEqual(console.group.snapshot()["note"], "ray.exceptions.GetTimeoutError: Get timed out")
 
-    def test_the_end_of_the_command_leaves_the_group_stopped_or_failed(self):
-        console, runner = make()
-        console.start_group({"nodes": 3})
-        step = runner.jobs[0].steps[0]
-        step.returncode = 1
-        step.lines.append("ray is not installed")
-        step.on_end(step)
-        self.assertEqual((console.group.state, console.group.snapshot()["note"]), ("failed", "ray is not installed"))
+class PlanTest(unittest.TestCase):
+    def test_up_needs_no_group_and_a_valid_size(self):
+        console, _, _ = make(dep=None)
+        title, kind, steps = console.plan("up", {"nodes": "7"})
+        self.assertEqual((title, kind), ("Levantar 7 nodos", "group"))
+        self.assertIn("--nodes", steps[0].command.argv)
+        self.assertEqual(problem(console.plan, "up", {"nodes": 4}), ("Invalid", "nodes_size"))
+        console, _, _ = make()
+        self.assertEqual(problem(console.plan, "up", {}), ("Conflict", "group_exists"))
 
-    def test_the_group_cannot_start_twice(self):
-        console, _ = make()
-        console.start_group({"nodes": 3})
-        with self.assertRaises(Conflict):
-            console.start_group({"nodes": 3})
+    def test_without_a_group_the_actions_say_so(self):
+        console, _, _ = make(dep=None)
+        for action in ("status", "down", "write", "node", "example_zone"):
+            self.assertEqual(problem(console.plan, action, {}), ("Conflict", "no_group"), action)
 
-    def test_a_bad_size_is_refused_and_leaves_the_group_stopped(self):
-        console, runner = make()
-        with self.assertRaises(Invalid):
-            console.start_group({"nodes": 4})
-        self.assertEqual((console.group.state, runner.jobs), (STOPPED, []))
+    def test_resize_is_down_with_purge_then_up(self):
+        console, _, _ = make()
+        steps = argv(console, "resize", {"nodes": 3})
+        self.assertEqual(steps[0][-2:], ("down", "--purge"))
+        self.assertIn("up", steps[1])
+        console, _, _ = make(dep=None)
+        self.assertEqual(len(argv(console, "resize", {"nodes": 3})), 1)
 
-    def test_stop_interrupts_the_job_of_the_group_as_ctrl_c(self):
-        console, runner = make()
-        with self.assertRaises(Conflict):
-            console.stop_group()
-        console.start_group({"nodes": 3})
-        console.group.state = UP
-        console.stop_group()
-        self.assertEqual(runner.interrupted, [1])
-        self.assertEqual(console.group.state, "stopping")
+    def test_down_purges_only_when_asked(self):
+        console, _, _ = make()
+        self.assertEqual(argv(console, "down", {"purge": "no"})[0][-1], "down")
+        self.assertEqual(argv(console, "down", {"purge": "sí"})[0][-1], "--purge")
 
-    def test_a_write_goes_to_the_leader_by_default_and_the_command_is_the_one_of_the_readme(self):
-        console, runner = make()
-        bring_up(console, leader="n1")
-        console.submit({"kind": "put_rrset", "zone": "example.test", "name": "www", "type": "A", "ttl": 60, "rdata": "192.0.2.99"})
-        job = runner.jobs[0]
-        argv = job.steps[0].command.argv
-        self.assertIn("127.0.0.1:8801", argv)  # the administration port of n1
-        self.assertEqual(argv[argv.index("submit") + 2], json.dumps({"kind": "put_rrset", "zone": "example.test.", "name": "www", "type": "A", "ttl": 60,
-                                                                    "rdata": ["192.0.2.99"]}, separators=(",", ":")))
-        self.assertTrue(job.steps[0].parse_json)
-        self.assertEqual((job.kind, job.meta["node"]), ("admin", "n1"))
+    def test_a_write_by_all_nodes_or_by_one(self):
+        console, _, _ = make()
+        (everyone,) = argv(console, "write", {"name": "www", "address": "192.0.2.9"})
+        self.assertEqual(everyone.count("--node"), 5)
+        (one,) = argv(console, "write", {"via": "n3"})
+        self.assertEqual(one.count("--node"), 1)
+        self.assertIn("n3=127.0.0.1:8903", one)
+        (follower,) = argv(console, "write", {"via": "un seguidor"})
+        self.assertIn("n2=127.0.0.1:8902", follower)
+        self.assertEqual(problem(console.plan, "write", {"address": "192.0.2.1, 192.0.2.2"}), ("Invalid", "one_address"))
+        self.assertEqual(problem(console.plan, "write", {"via": "n8"}), ("Invalid", "no_node"))
 
-    def test_a_write_can_be_sent_to_a_follower_to_see_what_it_says(self):
-        console, runner = make()
-        bring_up(console, leader="n0")
-        console.submit({"kind": "delete_zone", "zone": "example.test", "node": "n2"})
-        self.assertIn("127.0.0.1:8802", runner.jobs[0].steps[0].command.argv)
+    def test_a_write_step_accepts_a_refusal_as_an_answer(self):
+        console, _, _ = make()
+        (step,) = console.plan("write", {})[2]
+        self.assertEqual(step.ok_codes, (0, 1))  # admin_client sale con 1 cuando el nodo rechaza: es una respuesta, no una falla de la consola
 
-    def test_a_write_needs_a_leader_and_a_node_that_exists(self):
-        console, _ = make()
-        with self.assertRaises(Conflict):
-            console.submit({"kind": "delete_zone", "zone": "example.test"})
-        bring_up(console)
-        with self.assertRaises(Invalid):
-            console.submit({"kind": "delete_zone", "zone": "example.test", "node": "n9"})
-        with self.assertRaises(Invalid):
-            console.submit({"kind": "delete_zone", "zone": "bad zone"})
+    def test_each_write_has_its_own_id_and_a_preview_has_none(self):
+        console, _, _ = make()
+        first, second = argv(console, "write", {})[0], argv(console, "write", {})[0]
+        self.assertNotEqual(first[-2], second[-2])
+        self.assertEqual(console.plan("write", {}, preview=True)[2][0].command.argv[-2], "ui-ID")
 
-    def test_the_operation_ids_are_made_one_for_each_step_and_are_valid(self):
-        console, runner = make()
-        bring_up(console)
-        console.example_zone()
-        ids = [s.command.argv[s.command.argv.index("submit") + 1] for s in runner.jobs[0].steps]
-        self.assertEqual(len(set(ids)), 3)
-        for op_id in ids:
-            commands.operation_id(op_id)
+    def test_the_example_zone_is_three_writes(self):
+        console, _, _ = make()
+        steps = argv(console, "example_zone")
+        self.assertEqual([json.loads(a[-1])["kind"] for a in steps], ["create_zone", "put_rrset", "put_rrset"])
 
-    def test_the_example_zone_is_the_three_writes_of_the_readme(self):
-        console, runner = make()
-        bring_up(console)
-        console.example_zone()
-        ops = [json.loads(s.command.argv[-1]) for s in runner.jobs[0].steps]
-        self.assertEqual([o["kind"] for o in ops], ["create_zone", "put_rrset", "put_rrset"])
-        self.assertEqual([o.get("name") for o in ops], [None, "ns1", "www"])
-        self.assertEqual(ops[2]["rdata"], ["192.0.2.10"])
+    def test_leader_and_follower_are_resolved_now(self):
+        console, _, _ = make(leader="n4", follower="n5")
+        self.assertEqual(argv(console, "node", {"op": "kill", "node": "líder"})[0][-2:], ("kill", "n4"))
+        self.assertEqual(argv(console, "node", {"op": "pause", "node": "un seguidor"})[0], ("docker", "pause", "p18t-n5"))
+        console, _, _ = make(leader=None, follower=None)
+        self.assertEqual(problem(console.plan, "node", {"op": "kill", "node": "líder"}), ("Conflict", "no_leader"))
+        self.assertEqual(problem(console.plan, "node", {"op": "kill", "node": "un seguidor"}), ("Conflict", "no_follower"))
+        self.assertEqual(problem(console.plan, "kill_two", {}), ("Conflict", "two_needed"))
 
-    def test_write_and_verify_writes_waits_and_asks_every_node_for_the_new_data(self):
-        console, runner = make()
-        bring_up(console)
-        console.write_and_verify({"address": "192.0.2.99"})
-        steps = runner.jobs[0].steps
-        self.assertEqual(len(steps), 3)
-        self.assertEqual(steps[1].command.argv, ("sleep", "1"))
-        check = steps[2].command.argv
-        self.assertEqual([a for a in check if a.startswith("127.0.0.1:")], ["127.0.0.1:5300", "127.0.0.1:5301", "127.0.0.1:5302"])
-        self.assertEqual(check[check.index("--expect") + 1], "192.0.2.99")
-        self.assertEqual(check[check.index("--name") + 1], "www.example.test.")
-        with self.assertRaises(Invalid):
-            console.write_and_verify({"address": "1.1.1.1, 2.2.2.2"})
+    def test_an_unknown_node_action(self):
+        console, _, _ = make()
+        self.assertEqual(problem(console.plan, "node", {"op": "rm", "node": "n1"}), ("Invalid", "no_action"))
+        self.assertEqual(problem(console.plan, "format_disk", {}), ("Invalid", "no_action"))
 
-    def test_the_clients_ask_the_nodes_of_the_group_and_no_other_port(self):
-        console, runner = make()
-        bring_up(console)
-        console.run_clients({"name": "www.example.test.", "clients": 4, "seconds": 5})
-        argv = runner.jobs[0].steps[0].command.argv
-        self.assertEqual([a for a in argv if a.startswith("127.0.0.1:")], ["127.0.0.1:5300", "127.0.0.1:5301", "127.0.0.1:5302"])
-        console.run_clients({"name": "www.example.test.", "nodes": ["n2"]})
-        self.assertEqual([a for a in runner.jobs[1].steps[0].command.argv if a.startswith("127.0.0.1:")], ["127.0.0.1:5302"])
-        for bad in (["127.0.0.1:22"], ["n9"], "n1", [5300]):  # a port is not a node, and what is not a node is not asked
-            with self.assertRaises(Invalid, msg=str(bad)):
-                console.run_clients({"name": "www.example.test.", "nodes": bad})
-        self.assertEqual(len(runner.jobs), 2)
+    def test_isolate_and_heal_use_the_network_and_the_fixed_address(self):
+        console, _, _ = make(states={"n3": "isolated"})
+        self.assertEqual(argv(console, "node", {"op": "isolate", "node": "n3"})[0], ("docker", "network", "disconnect", "p18t-net", "p18t-n3"))
+        self.assertEqual(argv(console, "heal_all")[0], ("docker", "network", "connect", "--ip", "10.77.0.13", "p18t-net", "p18t-n3"))
 
-    def test_the_clients_need_a_group(self):
-        console, _ = make()
-        with self.assertRaises(Invalid):
-            console.run_clients({"name": "www.example.test."})
+    def test_the_group_actions_take_the_nodes_in_that_state(self):
+        console, _, _ = make(states={"n2": "exited", "n4": "missing", "n5": "paused"})
+        self.assertEqual([a[-1] for a in argv(console, "start_down")], ["n2", "n4"])
+        self.assertEqual(argv(console, "unpause_all"), [("docker", "unpause", "p18t-n5")])
+        console, _, _ = make()
+        self.assertEqual(problem(console.plan, "start_down", {}), ("Conflict", "nothing_down"))
+        self.assertEqual(problem(console.plan, "heal_all", {}), ("Conflict", "nothing_isolated"))
+        self.assertEqual(problem(console.plan, "unpause_all", {}), ("Conflict", "nothing_paused"))
 
-    def test_dig_asks_a_node_of_the_group(self):
-        console, runner = make()
-        bring_up(console)
-        if not commands.dig_available():
-            with self.assertRaises(Conflict):
-                console.dig({"node": "n1", "name": "www.example.test.", "type": "A"})
-            return
-        console.dig({"node": "n1", "name": "www.example.test.", "type": "A"})
-        self.assertIn("5301", runner.jobs[0].steps[0].command.argv)
-        with self.assertRaises(Invalid):
-            console.dig({"node": "n7", "name": "www.example.test.", "type": "A"})
+    def test_stop_and_start_waits_in_between(self):
+        console, _, _ = make()
+        steps = argv(console, "stop_start", {"node": "n2"})
+        self.assertEqual([s[-2:] for s in steps], [("stop", "n2"), ("sleep", "2"), ("start", "n2")])
+
+    def test_dig_asks_every_running_node(self):
+        console, _, _ = make(states={"n2": "exited", "n3": "isolated"})
+        with mock.patch.object(commands, "dig_available", return_value=True):
+            ports = [a[3] for a in argv(console, "dig_all", {"name": "www.example.test"})]
+        self.assertEqual(ports, ["5401", "5404", "5405"])
+        with mock.patch.object(commands, "dig_available", return_value=False):
+            self.assertEqual(problem(console.plan, "dig_all", {}), ("Conflict", "dig_missing"))
+
+    def test_the_zone_is_read_from_the_leader_first(self):
+        console, _, _ = make(leader="n3")
+        console.api = FakeApi({8902: {"version": 1}, 8903: {"version": 2}})
+        self.assertEqual(console.zone("example.test"), {"node": "n3", "zone": {"version": 2}})
+
+
+class RunTest(unittest.TestCase):
+    def test_a_fault_reads_docker_again_after_each_step(self):
+        console, runner, obs = make(states={"n2": "exited", "n3": "exited"})
+        console.run("start_down", {})
+        for step in runner.jobs[0].steps:
+            step.on_end(step)
+        self.assertEqual(obs.refreshed, 2)
+
+    def test_a_write_does_not(self):
+        console, runner, _ = make()
+        console.run("write", {})
+        self.assertIsNone(getattr(runner.jobs[0].steps[0], "on_end", None))
+
+    def test_one_group_change_at_a_time(self):
+        console, runner, _ = make()
+        runner.busy = [FakeJob(9, "up", "group", [], {})]
+        self.assertEqual(problem(console.run, "resize", {"nodes": 3}), ("Conflict", "busy"))
+        console.run("node", {"op": "kill", "node": "n2"})  # una falla sí puede ir mientras tanto
+        self.assertEqual(runner.jobs[-1].kind, "fault")
 
     def test_cancel(self):
-        console, runner = make()
-        console.start_group({"nodes": 3})
-        self.assertEqual(console.cancel(1), {"job": 1})
-        with self.assertRaises(Conflict):
-            console.cancel(99)
-
-    def test_the_state_has_what_the_page_needs_and_no_secret(self):
-        console, _ = make()
-        state = console.state()
-        self.assertEqual(set(state), {"version", "now", "settings", "group", "jobs"})
-        self.assertEqual(state["settings"]["node_counts"], [3, 5, 7, 9])
-        self.assertEqual(state["settings"]["group_dir"], "/tmp/p18")
-        text = json.dumps(state)
-        self.assertNotIn("secret", text)
-        self.assertNotIn("root.json", text)
+        console, runner, _ = make()
+        job = console.run("status", {})["job"]
+        self.assertEqual(console.cancel(job), {"job": job})
+        self.assertEqual(problem(console.cancel, 99), ("Conflict", "job_not_running"))
 
 
-class PreviewTest(unittest.TestCase):
-    def test_the_preview_is_the_command_that_would_run(self):
-        console, _ = make()
-        self.assertIn("--nodes 3 --no-demo --dir /tmp/p18", console.preview("start", {"nodes": 3})["commands"][0])
-        bring_up(console, leader="n2")
-        out = console.preview("submit", {"kind": "delete_rrset", "zone": "example.test", "name": "www", "type": "A"})
-        self.assertIn("127.0.0.1:8802", out["commands"][0])
-        self.assertFalse(out["placeholder"])
-        self.assertEqual(len(console.preview("example_zone", {})["commands"]), 3)
-        self.assertEqual(len(console.preview("write_and_verify", {"address": "1.2.3.4"})["commands"]), 3)
-        self.assertIn("p18.adapters.clients", console.preview("clients", {"name": "www.example.test."})["commands"][0])
+class GuideTest(unittest.TestCase):
+    """Cada tarjeta del recorrido nombra una acción que existe, y cada opción de sus campos arma un plan válido."""
 
-    def test_the_preview_of_every_write_names_the_port_of_the_leader_that_the_run_will_use(self):
-        console, runner = make()
-        bring_up(console, leader="n2")  # admin ports: n0 8800, n1 8801, n2 8802
-        for action, form in (("example_zone", {}), ("write_and_verify", {"address": "1.2.3.4"}), ("submit", {"kind": "delete_zone", "zone": "z.test"})):
-            shown = console.preview(action, form)["commands"][0]
-            self.assertIn("127.0.0.1:8802", shown, action)
-        console.example_zone()
-        console.write_and_verify({"address": "1.2.3.4"})
-        for job in runner.jobs:  # and what runs is what was shown
-            self.assertIn("127.0.0.1:8802", job.steps[0].command.display)
-        shown = console.preview("submit", {"kind": "delete_zone", "zone": "z.test", "node": "n0"})["commands"][0]
-        self.assertIn("127.0.0.1:8800", shown)
+    def cards(self):
+        for chapter in guide.CHAPTERS:
+            for card in chapter["cards"]:
+                yield card
 
-    def test_without_a_group_the_preview_uses_example_ports_and_says_so(self):
-        console, _ = make()
-        out = console.preview("clients", {"name": "www.example.test.", "clients": 2})
-        self.assertTrue(out["placeholder"])
-        self.assertIn("p18.adapters.clients", out["commands"][0])
+    def test_cards_have_what_the_page_shows(self):
+        ids = [card["id"] for card in self.cards()]
+        self.assertEqual(len(ids), len(set(ids)))
+        for card in self.cards():
+            self.assertTrue(card["title"] and card["body"] and card["watch"], card["id"])
+            for field in card["fields"]:
+                name, label, kind, default, options = field
+                if options:
+                    self.assertIn(default, options, card["id"])
 
-    def test_a_form_that_cannot_run_gives_the_reason_and_not_a_command(self):
-        console, _ = make()
-        out = console.preview("submit", {"kind": "put_rrset", "zone": "x", "name": "w", "type": "A", "ttl": 0, "rdata": "1.1.1.1"})
-        self.assertIn("error", out)
-        self.assertNotIn("commands", out)
-        with self.assertRaises(Invalid):
-            console.preview("rm -rf", {})
+    def test_every_card_and_option_plans(self):
+        # un grupo de 9 con un nodo en cada estado, para que ninguna tarjeta quede sin nodos
+        states = {"n6": "exited", "n7": "isolated", "n8": "paused"}
+        for card in self.cards():
+            choices = [[]]
+            for name, _, _, default, options in card["fields"]:
+                choices = [c + [(name, value)] for c in choices for value in (options or [default])]
+            for choice in choices:
+                params = dict(card["params"], **dict(choice))
+                dep = None if card["action"] == "up" else deployment(9)
+                console, _, _ = make(dep=dep, states=states)
+                with mock.patch.object(commands, "dig_available", return_value=True):
+                    title, kind, steps = console.plan(card["action"], params, preview=True)
+                self.assertTrue(steps, (card["id"], params))
 
 
-class HttpTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls._log = app.Handler.log_message
-        app.Handler.log_message = lambda *args: None  # the refusals that the tests provoke are not worth a line each
-        cls.console, cls.runner = make()
-        cls.server = ConsoleServer(("127.0.0.1", 0), cls.console, token="tok-123")
-        cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
+class MessagesTest(unittest.TestCase):
+    def test_every_message_renders(self):
+        sample = {"name": "x", "field": "ttl", "low": 1, "high": 2, "max": 3, "options": "a", "dir": "/d", "node": "n1", "action": "a"}
+        for key in MESSAGES:
+            self.assertTrue(render(key, sample))
 
-    @classmethod
-    def tearDownClass(cls):
-        app.Handler.log_message = cls._log
-        cls.server.shutdown()
-        cls.server.server_close()
+    def test_an_unknown_key_is_a_bug(self):
+        with self.assertRaises(KeyError):
+            Invalid("no_such_key")
 
-    def call(self, method, path, body=None, token="tok-123", host=None, headers=None, raw=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        h = {"Host": host or "127.0.0.1:%d" % self.port}
+
+class ServerTest(unittest.TestCase):
+    def setUp(self):
+        quiet = mock.patch("p18ui.app.Handler.log_message")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.console, self.runner, _ = make()
+        self.server = ConsoleServer(("127.0.0.1", 0), self.console, token="secret")
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+
+    def call(self, method, path, body=None, token="secret", host=None, origin=None, raw=None, ctype="application/json"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Host": host or "127.0.0.1:%d" % self.port}
         if token is not None:
-            h["X-Console-Token"] = token
-        h.update(headers or {})
-        data = raw
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            h.setdefault("Content-Type", "application/json")
-        conn.request(method, path, body=data, headers=h)
-        resp = conn.getresponse()
-        payload = resp.read()
+            headers["X-Console-Token"] = token
+        if origin is not None:
+            headers["Origin"] = origin
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        if data is not None:
+            headers["Content-Type"] = ctype
+        conn.request(method, path, body=data, headers=headers)
+        response = conn.getresponse()
+        payload = response.read()
         conn.close()
-        return resp.status, resp.getheaders(), payload
+        try:
+            return response.status, json.loads(payload)
+        except ValueError:
+            return response.status, payload
 
-    def api(self, method, path, body=None, **kw):
-        status, _, payload = self.call(method, path, body, **kw)
-        return status, json.loads(payload)
-
-    def test_the_page_and_its_files_are_served_with_a_content_security_policy(self):
-        for path, kind in (("/", "text/html"), ("/app.js", "text/javascript"), ("/i18n.js", "text/javascript"), ("/style.css", "text/css")):
-            status, headers, body = self.call("GET", path, token=None)
-            h = {k.lower(): v for k, v in headers}
-            self.assertEqual(status, 200, path)
-            self.assertTrue(h["content-type"].startswith(kind), path)
-            self.assertIn("default-src 'self'", h["content-security-policy"])
-            self.assertEqual(h["cache-control"], "no-store")
-            self.assertGreater(len(body), 100)
-
-    def test_the_icon_that_the_browser_asks_for_is_an_empty_answer_and_not_an_error(self):
-        self.assertEqual(self.call("GET", "/favicon.ico", token=None)[0], 204)
-        self.assertEqual(self.call("GET", "/favicon.ico", token=None, host="evil.example")[0], 403)
-
-    def test_no_other_file_is_served(self):
-        for path in ("/../server.py", "/..%2fserver.py", "/p18ui/app.py", "/static/app.js", "/etc/passwd", "/index.html/../../x"):
-            status, _, _ = self.call("GET", path, token=None)
-            self.assertIn(status, (403, 404), path)
+    def test_the_page_is_served_with_its_policy(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIn("default-src 'self'", response.getheader("Content-Security-Policy"))
+        self.assertIn(b"Consola P18", response.read())
+        conn.close()
 
     def test_the_api_needs_the_token(self):
-        for token in (None, "", "wrong", "tok-12"):
-            status, body = self.api("GET", "/api/state", token=token)
-            self.assertEqual(status, 403, token)
-            self.assertIn("token", body["error"])
-        status, body = self.api("GET", "/api/state")
+        self.assertEqual(self.call("GET", "/api/state", token=None)[1]["key"], "token")
+        self.assertEqual(self.call("GET", "/api/state", token="wrong")[0], 403)
+        status, body = self.call("GET", "/api/state")
         self.assertEqual(status, 200)
-        self.assertIn("group", body)
+        self.assertTrue(body["group"]["deployed"])
 
-    def test_a_request_that_reached_the_console_by_another_name_is_refused(self):
-        for host in ("evil.example", "evil.example:%d" % self.port, "127.0.0.1", "127.0.0.1:1"):
-            self.assertEqual(self.api("GET", "/api/state", host=host)[0], 403, host)
-            self.assertEqual(self.call("GET", "/", token=None, host=host)[0], 403, host)
-        self.assertEqual(self.api("GET", "/api/state", host="localhost:%d" % self.port)[0], 200)
+    def test_another_host_name_is_refused(self):
+        status, body = self.call("GET", "/api/state", host="evil.example:%d" % self.port)
+        self.assertEqual((status, body["key"]), (403, "host"))
+        self.assertEqual(self.call("GET", "/", host="evil.example")[0], 403)
 
-    def test_a_request_from_another_origin_is_refused_even_with_the_token(self):
-        status, body = self.api("POST", "/api/group/stop", {}, headers={"Origin": "http://evil.example"})
-        self.assertEqual(status, 403)
-        self.assertIn("origin", body["error"])
-        ok = self.api("GET", "/api/state", headers={"Origin": "http://127.0.0.1:%d" % self.port})
-        self.assertEqual(ok[0], 200)
+    def test_another_origin_is_refused(self):
+        status, body = self.call("POST", "/api/run", {"action": "status"}, origin="http://evil.example")
+        self.assertEqual((status, body["key"]), (403, "origin"))
+        self.assertEqual(self.runner.jobs, [])
+        self.assertEqual(self.call("POST", "/api/run", {"action": "status"}, origin="http://127.0.0.1:%d" % self.port)[0], 200)
 
-    def test_no_cors_header_is_ever_sent(self):
-        _, headers, _ = self.call("GET", "/api/state")
-        self.assertFalse([k for k, _ in headers if k.lower().startswith("access-control")])
-
-    def test_a_post_that_is_not_json_or_is_too_big_is_refused(self):
-        self.assertEqual(self.call("POST", "/api/group/start", raw=b"{not json", headers={"Content-Type": "application/json"})[0], 400)
-        self.assertEqual(self.call("POST", "/api/group/start", raw=b"[1]", headers={"Content-Type": "application/json"})[0], 400)
-        self.assertEqual(self.call("POST", "/api/group/start", raw=b"x=1", headers={"Content-Type": "text/plain"})[0], 415)
-        self.assertEqual(self.call("POST", "/api/group/start", raw=b"{" + b" " * 70000 + b"}", headers={"Content-Type": "application/json"})[0], 413)
-
-    def test_an_invalid_form_is_a_400_with_the_reason_and_starts_nothing(self):
-        before = len(self.runner.jobs)
-        status, body = self.api("POST", "/api/group/start", {"nodes": 4})
-        self.assertEqual(status, 400)
-        self.assertIn("nodes", body["error"])
-        self.assertEqual(len(self.runner.jobs), before)
-
-    def test_what_cannot_be_done_now_is_a_409(self):
-        status, body = self.api("POST", "/api/group/stop", {})
-        self.assertEqual(status, 409)
-        self.assertIn("not running", body["error"])
-        self.assertEqual(self.api("POST", "/api/admin/submit", {"kind": "delete_zone", "zone": "z.test"})[0], 409)
-
-    def test_unknown_routes_and_jobs(self):
-        self.assertEqual(self.api("POST", "/api/nothing", {})[0], 404)
-        self.assertEqual(self.api("GET", "/api/nothing")[0], 404)
-        self.assertEqual(self.api("GET", "/api/jobs/abc")[0], 404)
-        self.assertEqual(self.api("GET", "/api/jobs/999")[0], 404)
-        self.assertEqual(self.api("POST", "/api/jobs/999/cancel", {})[0], 409)
-        self.assertEqual(self.api("POST", "/api/jobs/x/cancel", {})[0], 400)
-
-    def test_a_preview_over_http(self):
-        status, body = self.api("POST", "/api/preview", {"action": "start", "form": {"nodes": 5}})
-        self.assertEqual(status, 200)
-        self.assertIn("--nodes 5", body["commands"][0])
-        status, body = self.api("POST", "/api/preview", {"action": "bogus", "form": {}})
-        self.assertEqual(status, 400)
-
-    def test_the_connection_can_be_used_again(self):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        for _ in range(3):
-            conn.request("GET", "/api/state", headers={"Host": "127.0.0.1:%d" % self.port, "X-Console-Token": "tok-123"})
-            resp = conn.getresponse()
-            resp.read()
-            self.assertEqual(resp.status, 200)
+    def test_a_refused_body_is_never_read_as_a_second_request(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        smuggled = b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Console-Token: secret\r\n\r\n" % self.port
+        conn.request("POST", "/api/run", body=smuggled, headers={"Host": "127.0.0.1:%d" % self.port, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        response.read()
+        self.assertEqual(response.status, 403)
+        self.assertEqual(response.getheader("Connection"), "close")
         conn.close()
 
-    def test_a_published_port_is_accepted_in_the_host_and_in_the_address_that_is_printed(self):
-        console, _ = make()
-        server = ConsoleServer(("127.0.0.1", 0), console, token="t", public_port=9123)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
-        self.assertEqual(server.url, "http://127.0.0.1:9123/?t=t")
-        own = server.server_address[1]
-        for host, expected in (("127.0.0.1:9123", 200), ("localhost:9123", 200), ("127.0.0.1:%d" % own, 200), ("127.0.0.1:9124", 403), ("192.168.1.5:9123", 403)):
-            conn = http.client.HTTPConnection("127.0.0.1", own, timeout=10)
-            conn.request("GET", "/api/state", headers={"Host": host, "X-Console-Token": "t"})
-            resp = conn.getresponse()
-            resp.read()
-            conn.close()
-            self.assertEqual(resp.status, expected, host)
+    def test_no_cors_headers(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/api/state", headers={"X-Console-Token": "secret", "Host": "127.0.0.1:%d" % self.port})
+        response = conn.getresponse()
+        response.read()
+        self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+        conn.close()
 
-    def test_a_server_that_listens_on_every_interface_still_refuses_a_host_that_is_not_the_loopback(self):
-        console, _ = make()
-        server = ConsoleServer(("0.0.0.0", 0), console, token="t")
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
-        port = server.server_address[1]
-        for host, expected in (("127.0.0.1:%d" % port, 200), ("10.0.0.7:%d" % port, 403), ("evil.example:%d" % port, 403)):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            conn.request("GET", "/api/state", headers={"Host": host, "X-Console-Token": "t"})
-            resp = conn.getresponse()
-            resp.read()
-            conn.close()
-            self.assertEqual(resp.status, expected, host)
+    def test_run_preview_and_errors(self):
+        status, body = self.call("POST", "/api/preview", {"action": "node", "params": {"op": "kill", "node": "n2"}})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["title"], "Matar n2")
+        self.assertIn("kill n2", body["steps"][0]["command"])
+        self.assertEqual(self.runner.jobs, [])
+        status, body = self.call("POST", "/api/run", {"action": "node", "params": {"op": "kill", "node": "n2"}})
+        self.assertEqual((status, body), (200, {"job": 1}))
+        status, body = self.call("POST", "/api/run", {"action": "up", "params": {}})
+        self.assertEqual((status, body["key"]), (409, "group_exists"))
+        status, body = self.call("POST", "/api/run", {"action": "write", "params": {"via": "n42"}})
+        self.assertEqual((status, body["key"]), (400, "no_node"))
 
-    def test_the_errors_of_the_server_carry_their_key_and_parameters_for_the_page_to_translate(self):
-        status, body = self.api("POST", "/api/group/start", {"nodes": 4})
-        self.assertEqual((status, body["key"]), (400, "nodes_size"))
-        self.assertEqual(body["params"], {"options": "3, 5, 7, 9"})
-        self.assertIn("the group has 3, 5, 7, 9 nodes", body["error"])
-        status, body = self.api("POST", "/api/admin/submit", {"kind": "put_rrset", "zone": "z.test", "name": "w", "type": "A", "ttl": "x", "rdata": "1.1.1.1"})
-        self.assertEqual((status, body["key"], body["params"]), (409, "no_leader", {}))  # no group: this is told first
-        self.assertEqual(self.api("GET", "/api/state", token="bad")[1]["key"], "token")
-        self.assertEqual(self.api("GET", "/api/jobs/999")[1]["key"], "job_none")
-        self.assertEqual(self.api("POST", "/api/preview", {"action": "start", "form": {"nodes": "x"}})[1]["key"], "int_nan")
+    def test_bad_bodies(self):
+        self.assertEqual(self.call("POST", "/api/run", raw=b"{nope")[1]["key"], "not_json")
+        self.assertEqual(self.call("POST", "/api/run", raw=b"[1]")[1]["key"], "not_object")
+        self.assertEqual(self.call("POST", "/api/run", raw=b"{}", ctype="text/plain")[1]["key"], "need_json")
+        self.assertEqual(self.call("POST", "/api/run", raw=b"x" * 70000)[0], 413)
 
-    def test_the_address_that_the_server_prints_carries_the_token(self):
-        self.assertEqual(self.server.url, "http://127.0.0.1:%d/?t=tok-123" % self.port)
+    def test_the_guide_jobs_and_cancel(self):
+        self.assertEqual(len(self.call("GET", "/api/guide")[1]["chapters"]), len(guide.CHAPTERS))
+        self.call("POST", "/api/run", {"action": "status"})
+        self.assertEqual(self.call("GET", "/api/jobs/1")[1], {"id": 1})
+        self.assertEqual(self.call("GET", "/api/jobs/7")[0], 404)
+        self.assertEqual(self.call("POST", "/api/jobs/1/cancel", {})[1], {"job": 1})
+        self.assertEqual(self.call("GET", "/api/nothing")[0], 404)
 
 
 if __name__ == "__main__":

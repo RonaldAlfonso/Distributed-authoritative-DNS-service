@@ -24,11 +24,13 @@ QUEUED, RUNNING, OK, FAILED, SKIPPED, CANCELLED = "queued", "running", "ok", "fa
 
 
 class Step:
-    def __init__(self, command, label: str = "", service: bool = False, on_line=None, on_end=None, parse_json: bool = False, i18n=None):
+    def __init__(self, command, label: str = "", service: bool = False, on_line=None, on_end=None, parse_json: bool = False, i18n=None,
+                 ok_codes: tuple = (0,)):
         self.command = command
         self.label = label
         self.i18n = i18n  # {"k": key, "p": params}: the page writes the label in its language; ``label`` is the English one
         self.service = service  # a command that is meant to keep running (the group)
+        self.ok_codes = ok_codes  # the exit statuses that are a result and not a failure (admin_client: 1 is a verified answer that is not 2xx)
         self.on_line, self.on_end, self.parse_json = on_line, on_end, parse_json
         self.state = QUEUED
         self.returncode = None
@@ -165,7 +167,7 @@ class JobRunner:
             except ValueError:
                 step.result = None
         interrupted = job.cancel_requested and step.service
-        step.state = OK if proc.returncode == 0 or interrupted else FAILED
+        step.state = OK if proc.returncode in step.ok_codes or interrupted else FAILED
         self._touch()
         self._ended(step)
 

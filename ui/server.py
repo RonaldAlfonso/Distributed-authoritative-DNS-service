@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Start the console:
+"""Arranca la consola del servicio P18:
 
-    python3 ui/server.py                      # then open the address that it prints
-    python3 ui/server.py --ray-python ~/.venvs/p18-ray/bin/python --dir /tmp/p18
+    python3 ui/server.py                       # después abre la dirección que imprime
+    python3 ui/server.py --dir ~/p18-consola   # otra carpeta para el grupo
 
-The nodes are started with ``--ray-python`` (the interpreter that has Ray); every other command uses ``--python``. The console listens on the
-loopback address by default, and its address carries a token that is made at each start. In a container, see ``ui/README.md``.
+La consola levanta y maneja el grupo de nodos Go en Docker con deploy, y muestra lo que pasa. Escucha solo en la dirección de loopback, y su
+dirección lleva un token que se crea en cada arranque.
 """
 from __future__ import annotations
 
@@ -26,31 +26,29 @@ from p18ui.commands import Settings  # noqa: E402
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="The console of the P18 DNS service.")
-    parser.add_argument("--bind", default="127.0.0.1", help="address to listen on (default 127.0.0.1; a container needs 0.0.0.0 and publishes the port on the loopback of the host)")
-    parser.add_argument("--port", type=int, default=8080, help="port of the console (default 8080; 0 picks a free one)")
-    parser.add_argument("--public-port", type=int, default=None, help="the port that the browser uses, if the container publishes another (default: --port)")
-    parser.add_argument("--dir", default="/tmp/p18", help="where the group keeps its keys and files (default /tmp/p18)")
-    parser.add_argument("--python", default=sys.executable, help="the interpreter for the commands that do not need Ray (default: this one)")
-    parser.add_argument("--ray-python", default=None, help="the interpreter that has Ray, for the nodes (default: --python)")
-    parser.add_argument("--no-open", action="store_true", help="do not open the page in the browser")
+    parser = argparse.ArgumentParser(description="La consola del servicio DNS P18: el grupo de nodos Go en Docker, paso a paso.")
+    parser.add_argument("--bind", default="127.0.0.1", help="dirección donde escucha (por defecto 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8080, help="puerto de la consola (por defecto 8080; 0 elige uno libre)")
+    parser.add_argument("--dir", default=os.path.join(os.path.expanduser("~"), "p18-consola"),
+                        help="carpeta del grupo: claves, datos de cada nodo y deployment.json (por defecto ~/p18-consola)")
+    parser.add_argument("--name", default="p18c", help="nombre del grupo: prefijo de los contenedores y de la red (por defecto p18c)")
+    parser.add_argument("--dns-port", type=int, default=5401, help="puerto DNS del primer nodo en el host (por defecto 5401)")
+    parser.add_argument("--admin-port", type=int, default=8901, help="puerto de administración del primer nodo en el host (por defecto 8901)")
+    parser.add_argument("--python", default=sys.executable, help="intérprete para los comandos del proyecto (por defecto este)")
+    parser.add_argument("--no-open", action="store_true", help="no abrir la página en el navegador")
     args = parser.parse_args(argv)
-    settings = Settings(root=ROOT, group_dir=os.path.abspath(args.dir), python=args.python, ray_python=args.ray_python or args.python)
+    settings = Settings(root=ROOT, group_dir=os.path.abspath(args.dir), python=args.python, name=args.name, dns_port=args.dns_port,
+                        admin_port=args.admin_port)
     try:
         console = Console(settings)
-        server = ConsoleServer((args.bind, args.port), console, public_port=args.public_port)
+        server = ConsoleServer((args.bind, args.port), console)
     except OSError as error:
-        print("cannot listen on %s:%d: %s" % (args.bind, args.port, error), file=sys.stderr)
+        print("no puedo escuchar en %s:%d: %s" % (args.bind, args.port, error), file=sys.stderr)
         return 2
-    if args.bind not in ("127.0.0.1", "localhost", "::1"):
-        print("warning: listening on %s. Only the token and the check of the Host protect it: publish the port on the loopback only "
-              "(docker run -p 127.0.0.1:%d:%d)." % (args.bind, server.public_port, args.port), file=sys.stderr, flush=True)
-    # A process that was started in the background by a shell may have SIGINT ignored, and the commands that it starts would inherit that: the Ctrl-C
-    # that the console sends to stop the nodes would do nothing. A handler of our own puts the default back, for the console and for what it starts.
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-    print("console: %s" % server.url, flush=True)
-    print("Ctrl-C stops it, and the group of nodes if it is running.", flush=True)
+    print("consola: %s" % server.url, flush=True)
+    print("grupo en: %s (Ctrl-C detiene la consola; el grupo queda corriendo hasta «Apagar el grupo»)" % settings.group_dir, flush=True)
     if not args.no_open:
         try:
             webbrowser.open(server.url)
@@ -59,7 +57,7 @@ def main(argv=None) -> int:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nstopping ...", flush=True)
+        print("\ndeteniendo la consola ...", flush=True)
     finally:
         server.server_close()
         console.shutdown()

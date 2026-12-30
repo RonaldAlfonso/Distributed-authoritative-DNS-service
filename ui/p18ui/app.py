@@ -1,9 +1,12 @@
-"""The console: what every button does, and the HTTP server that the page talks to.
+"""La consola: qué hace cada acción, y el servidor HTTP con el que habla la página.
 
-The server listens on the loopback only and it starts commands, so it is careful about who asks. Every call to ``/api`` carries the token that was
-made when the console started (it is in the address that the console prints), the ``Host`` must be the loopback address of this server (a page that
-reached it through another name, as in a DNS rebinding, is refused) and a call with an ``Origin`` must come from this very server. It sends no CORS
-headers, so no other page can read an answer.
+El servidor escucha solo en la dirección de loopback y corre comandos, así que cuida quién pregunta. Cada llamada a ``/api`` lleva el token que se
+creó al arrancar la consola (está en la dirección que imprime), el ``Host`` tiene que ser la dirección de loopback de este servidor (una página que
+llegó por otro nombre, como en un DNS rebinding, se rechaza) y una llamada con ``Origin`` tiene que venir de este mismo servidor. No manda cabeceras
+CORS, así que ninguna otra página puede leer una respuesta.
+
+Una acción es una lista de pasos (comandos fijos de ``commands``). ``plan`` la arma; ``run`` la corre como un trabajo; ``preview`` devuelve los
+comandos sin correrlos, para que la tarjeta los muestre antes.
 """
 from __future__ import annotations
 
@@ -14,232 +17,246 @@ import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from . import commands
+from . import commands, guide
 from .commands import Settings
-from .group import FAILED, STARTING, STOPPED, UP, Group, Observer, failure_reason
 from .jobs import JobRunner, Step
-from .messages import MESSAGES, Conflict, Invalid, Problem, render  # noqa: F401  (Conflict and Invalid are re-exported)
+from .messages import Conflict, Invalid, render
 from .nodeapi import NodeApi
+from .observer import Observer
 
 STATIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
-         "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
-         "/style.css": ("style.css", "text/css; charset=utf-8")}
+         "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
 MAX_BODY = 65536
 EXAMPLE_ZONE = "example.test."
-PREVIEW_ID = "ui-ID"  # in a preview: the real ID is made when the command runs
-
-
-def L(key: str, **params) -> dict:
-    """A label that the page can write in its language: the key of its catalog and the parameters."""
-    return {"k": key, "p": params}
+GROUP_ACTIONS = ("build", "up", "down", "resize")  # cambian el grupo entero: una a la vez
 
 
 class Console:
-    def __init__(self, settings: Settings, runner: JobRunner | None = None, group: Group | None = None, api: NodeApi | None = None,
+    def __init__(self, settings: Settings, runner: JobRunner | None = None, api: NodeApi | None = None, observer: Observer | None = None,
                  observe: bool = True):
         self.settings = settings
         self.runner = runner or JobRunner(settings.root)
         self.api = api or NodeApi(settings.credentials, settings.host)
-        self.group = group or Group(self.api.status, self.api.zones, self.api.zone)
-        self._group_job = None
+        self.observer = observer or Observer(settings, self.api)
         self._counter = 0
         self._lock = threading.Lock()
-        self._observer = Observer(self.group) if observe else None
-        if self._observer:
-            self._observer.start()
+        if observe:
+            self.observer.start()
 
-    # --- the page reads ------------------------------------------------------------------------------------------------------------------------
+    # --- lo que lee la página ------------------------------------------------------------------------------------------------------------------
 
-    def state(self) -> dict:
+    def state(self, since: int = 0) -> dict:
         s = self.settings
-        return {"version": self.runner.version, "now": time.time(),
-                "settings": {"host": s.host, "group_dir": s.group_dir, "dig": commands.dig_available(), "node_counts": list(commands.NODE_COUNTS),
-                             "record_types": list(commands.RECORD_TYPES), "query_types": list(commands.QUERY_TYPES),
-                             "operations": list(commands.OPERATIONS),
-                             "limits": {"clients": commands.MAX_CLIENTS, "seconds": commands.MAX_SECONDS, "qps": commands.MAX_QPS}},
-                "group": self.group.snapshot(), "jobs": self.runner.snapshot()}
+        return {"version": self.runner.version + self.observer.version, "now": time.time(),
+                "settings": {"dir": s.group_dir, "name": s.name, "dns_port": s.dns_port, "admin_port": s.admin_port, "dig": commands.dig_available(),
+                             "node_counts": list(commands.NODE_COUNTS)},
+                "group": self.observer.snapshot(since), "jobs": self.runner.snapshot()}
+
+    def guide(self) -> dict:
+        return {"chapters": guide.CHAPTERS}
 
     def job(self, job_id: int):
         return self.runner.detail(job_id)
 
-    # --- the buttons ---------------------------------------------------------------------------------------------------------------------------
+    def zone(self, name: str):
+        """El contenido de una zona, leído del líder (o de cualquier nodo que responda)."""
+        zone = commands.zone_name(name)
+        deployment = self._deployment()
+        leader = self.observer.leader()
+        order = sorted(deployment["nodes"], key=lambda n: n["id"] != leader)
+        for node in order:
+            body = self.api.zone(node["admin_port"], zone)
+            if body is not None:
+                return {"node": node["id"], "zone": body}
+        return {"node": None, "zone": None}
 
-    def start_group(self, form: dict) -> dict:
-        with self._lock:
-            if self.group.state not in (STOPPED, FAILED):
-                raise Conflict("group_state", state=self.group.state)
-            count = commands.integer(form.get("nodes", 3), "nodes", 1, 99)
-            command = commands.start_group(self.settings, count)
-            self.api.forget()
-            self.group.begin(count)
-            step = Step(command, "start the nodes", service=True, on_line=self.group.feed, i18n=L("step.start"),
-                        on_end=lambda s: self.group.ended(s.returncode == 0, False, failure_reason(s.lines)))
-            job = self.runner.submit("Start the group (%d nodes)" % count, "group", [step], {"nodes": count, "i18n": L("job.start", n=count)})
-            self._group_job = job.id
-        return {"job": job.id}
+    # --- las acciones --------------------------------------------------------------------------------------------------------------------------
 
-    def stop_group(self) -> dict:
-        with self._lock:
-            if self.group.state not in (STARTING, UP) or self._group_job is None:
-                raise Conflict("group_not_running")
-            self.group.stopping()
-            self.runner.interrupt(self._group_job)
-        return {"job": self._group_job}
+    def _deployment(self) -> dict:
+        found = self.observer.deployment()
+        if found is None:
+            raise Conflict("no_group")
+        return found
+
+    def _node(self, deployment: dict, ref) -> dict:
+        """La entrada de un nodo: por su nombre, o «líder» / «un seguidor» resueltos con lo que el observador ve ahora."""
+        ref = str(ref or "").strip()
+        if ref in ("líder", "leader"):
+            ref = self.observer.leader()
+            if ref is None:
+                raise Conflict("no_leader")
+        elif ref in ("un seguidor", "follower"):
+            ref = self.observer.follower()
+            if ref is None:
+                raise Conflict("no_follower")
+        nid = commands.node_id(ref)
+        for node in deployment["nodes"]:
+            if node["id"] == nid:
+                return node
+        raise Invalid("no_node", node=nid)
+
+    def _in_state(self, deployment: dict, states: tuple) -> list:
+        snapshot = {n["id"]: n["docker"] for n in self.observer.snapshot()["nodes"]}
+        return [n for n in deployment["nodes"] if snapshot.get(n["id"]) in states]
 
     def _new_id(self, what: str) -> str:
         with self._lock:
             self._counter += 1
             return "ui-%s-%s-%d" % (what, format(int(time.time()), "x"), self._counter)
 
-    def _target(self, node) -> tuple:
-        """``(node id, admin port)`` for a write: the leader, or the node that was chosen (to see what a follower says)."""
-        if node in (None, "", "leader"):
-            leader = self.group.leader()
-            if leader is None:
-                raise Conflict("no_leader")
-            node = leader
-        for node_id, _, admin in self.group.ports():
-            if node_id == node:
-                return node_id, admin
-        raise Invalid("no_node", node=node)
+    def _write_step(self, deployment: dict, via, operation: dict, preview: bool) -> Step:
+        if via in (None, "", "todos"):
+            nodes = [(n["id"], n["admin_port"]) for n in deployment["nodes"]]
+            where = "el cliente busca al líder"
+        else:
+            node = self._node(deployment, via)
+            nodes, where = [(node["id"], node["admin_port"])], "solo " + node["id"]
+        op_id = "ui-ID" if preview else self._new_id(operation["kind"].split("_")[0])
+        label = "%s %s (%s)" % (operation["kind"], operation.get("name", operation["zone"]), where)
+        return Step(commands.submit(self.settings, nodes, op_id, operation), label, parse_json=True, ok_codes=(0, 1))
 
-    def _submit_step(self, node_id: str, admin: int, operation: dict, op_id: str | None = None) -> Step:
-        op_id = op_id or self._new_id(operation["kind"].split("_")[0])
-        return Step(commands.submit(self.settings, admin, op_id, operation), "%s on %s" % (operation["kind"], node_id), parse_json=True,
-                    i18n=L("step.submit", kind=operation["kind"], node=node_id))
+    def plan(self, action: str, params: dict, preview: bool = False) -> tuple:
+        """``(título, tipo, pasos)`` de una acción, con los parámetros ya revisados."""
+        s = self.settings
+        params = params or {}
+        if action == "build":
+            return "Construir la imagen del nodo Go", "group", [Step(commands.build(s), "docker build de native/Dockerfile")]
+        if action == "up":
+            if self.observer.deployment() is not None:
+                raise Conflict("group_exists", dir=s.group_dir)
+            count = commands.node_count(params.get("nodes", 5))
+            return "Levantar %d nodos" % count, "group", [Step(commands.up(s, count), "claves, red y un docker run por nodo")]
+        if action == "status":
+            self._deployment()
+            return "Estado de cada nodo", "read", [Step(commands.status(s), "el estado firmado de cada nodo")]
+        if action == "down":
+            self._deployment()
+            purge = str(params.get("purge", "no")) in ("sí", "si", "yes", "true", "True")
+            return "Apagar el grupo" + (" y borrar los datos" if purge else ""), "group", [Step(commands.down(s, purge), "docker rm y la red")]
+        if action == "resize":
+            count = commands.node_count(params.get("nodes", 3))
+            steps = []
+            if self.observer.deployment() is not None:
+                steps.append(Step(commands.down(s, True), "apagar el grupo y borrar sus datos"))
+            steps.append(Step(commands.up(s, count), "levantar %d nodos" % count))
+            return "Cambiar el grupo a %d nodos" % count, "group", steps
+        deployment = self._deployment()
+        if action == "example_zone":
+            forms = [{"kind": "create_zone", "zone": EXAMPLE_ZONE, "ttl": 300},
+                     {"kind": "put_rrset", "zone": EXAMPLE_ZONE, "name": "ns1", "type": "A", "ttl": 300, "rdata": ["192.0.2.1"]},
+                     {"kind": "put_rrset", "zone": EXAMPLE_ZONE, "name": "www", "type": "A", "ttl": 60, "rdata": ["192.0.2.10"]}]
+            steps = [self._write_step(deployment, "todos", commands.build_operation(f), preview) for f in forms]
+            return "Crear %s con ns1 y www" % EXAMPLE_ZONE, "admin", steps
+        if action == "write":
+            zone = commands.zone_name(params.get("zone") or EXAMPLE_ZONE)
+            name = commands.record_name(params.get("name") or "www")
+            address = commands.values(params.get("address") or "192.0.2.20", "address")
+            if len(address) != 1:
+                raise Invalid("one_address")
+            operation = commands.build_operation({"kind": "put_rrset", "zone": zone, "name": name, "type": params.get("type") or "A", "ttl": 60,
+                                                  "rdata": address})
+            step = self._write_step(deployment, params.get("via"), operation, preview)
+            return "Escribir %s = %s" % (name, address[0]), "admin", [step]
+        if action == "operation":
+            operation = commands.build_operation(params)
+            return "Operación %s" % operation["kind"], "admin", [self._write_step(deployment, params.get("via"), operation, preview)]
+        if action == "op_state":
+            nodes = [(n["id"], n["admin_port"]) for n in deployment["nodes"]]
+            op_id = commands.operation_id(params.get("id"))
+            return "Qué pasó con %s" % op_id, "read", [Step(commands.op_state(s, nodes, op_id), "GET /v1/ops/%s" % op_id, parse_json=True, ok_codes=(0, 1))]
+        if action in ("dig", "dig_all"):
+            if not commands.dig_available():
+                raise Conflict("dig_missing")
+            name, qtype = params.get("name") or "www.example.test", params.get("type") or "A"
+            nodes = [self._node(deployment, params.get("node"))] if action == "dig" else self._in_state(deployment, ("running",))
+            steps = [Step(commands.dig(s, n["dns_port"], name, qtype), "dig a %s" % n["id"]) for n in nodes]
+            return "Preguntar %s %s" % (name, qtype), "read", steps
+        if action == "clients":
+            nodes = self._in_state(deployment, ("running",))
+            command = commands.clients(s, [n["dns_port"] for n in nodes], params.get("name") or "www.example.test", params.get("clients", 4),
+                                       params.get("seconds", 5))
+            return "Clientes DNS simulados", "read", [Step(command, "clientes en paralelo contra los nodos activos", parse_json=True)]
+        if action == "node":
+            op = params.get("op")
+            node = self._node(deployment, params.get("node"))
+            if op in commands.NODE_ACTIONS:
+                command = commands.node_action(s, op, node["id"])
+            elif op in commands.DOCKER_ACTIONS:
+                command = commands.docker_action(s, op, node, deployment["network"])
+            else:
+                raise Invalid("no_action", action=str(op))
+            names = {"kill": "Matar", "start": "Levantar", "stop": "Detener", "restart": "Reiniciar", "pause": "Congelar", "unpause": "Descongelar",
+                     "isolate": "Aislar", "heal": "Reconectar"}
+            return "%s %s" % (names[op], node["id"]), "fault", [Step(command, "%s %s" % (op, node["id"]))]
+        if action == "kill_two":
+            leader, follower = self.observer.leader(), self.observer.follower()
+            if leader is None or follower is None:
+                raise Conflict("two_needed")
+            steps = [Step(commands.node_action(s, "kill", n), "kill %s" % n) for n in (leader, follower)]
+            return "Dos fallas a la vez: %s (líder) y %s" % (leader, follower), "fault", steps
+        if action == "start_down":
+            down = self._in_state(deployment, ("exited", "dead", "created", "missing"))
+            if not down:
+                raise Conflict("nothing_down")
+            return "Levantar " + ", ".join(n["id"] for n in down), "fault", [Step(commands.node_action(s, "start", n["id"]), "start %s" % n["id"]) for n in down]
+        if action == "heal_all":
+            isolated = self._in_state(deployment, ("isolated",))
+            if not isolated:
+                raise Conflict("nothing_isolated")
+            steps = [Step(commands.docker_action(s, "heal", n, deployment["network"]), "reconectar %s" % n["id"]) for n in isolated]
+            return "Reconectar " + ", ".join(n["id"] for n in isolated), "fault", steps
+        if action == "unpause_all":
+            paused = self._in_state(deployment, ("paused",))
+            if not paused:
+                raise Conflict("nothing_paused")
+            steps = [Step(commands.docker_action(s, "unpause", n, deployment["network"]), "descongelar %s" % n["id"]) for n in paused]
+            return "Descongelar " + ", ".join(n["id"] for n in paused), "fault", steps
+        if action == "stop_start":
+            node = self._node(deployment, params.get("node"))
+            steps = [Step(commands.node_action(s, "stop", node["id"]), "stop %s (SIGTERM)" % node["id"]), Step(commands.sleep(2), "esperar"),
+                     Step(commands.node_action(s, "start", node["id"]), "start %s" % node["id"])]
+            return "Detener y volver a levantar %s" % node["id"], "fault", steps
+        raise Invalid("no_action", action=str(action))
 
-    def submit(self, form: dict) -> dict:
-        node_id, admin = self._target(form.get("node"))
-        operation = commands.build_operation(form)
-        op_id = commands.operation_id(form["id"]) if form.get("id") else None
-        step = self._submit_step(node_id, admin, operation, op_id)
-        what = operation["kind"] + " " + operation["zone"] + (" " + operation["name"] + " " + operation["type"] if "name" in operation else "")
-        job = self.runner.submit("%s → %s" % (what, node_id), "admin", [step], {"node": node_id, "op": operation["kind"], "i18n": L("job.submit", what=what, node=node_id)})
+    def preview(self, action: str, params: dict) -> dict:
+        title, _, steps = self.plan(action, params, preview=True)
+        return {"title": title, "steps": [{"label": st.label, "command": st.command.display} for st in steps]}
+
+    def run(self, action: str, params: dict) -> dict:
+        with self._lock:
+            if action in GROUP_ACTIONS and any(j.kind == "group" for j in self.runner.running()):
+                raise Conflict("busy")
+        title, kind, steps = self.plan(action, params)
+        if kind in ("fault", "group"):  # cambia contenedores: el observador relee todo al terminar cada paso
+            for step in steps:
+                step.on_end = lambda _step: self.observer.refresh()
+        job = self.runner.submit(title, kind, steps, {"action": action})
         return {"job": job.id}
-
-    def example_zone(self) -> dict:
-        node_id, admin = self._target("leader")
-        zone = EXAMPLE_ZONE
-        forms = [{"kind": "create_zone", "zone": zone, "ns": "ns1", "ttl": 300},
-                 {"kind": "put_rrset", "zone": zone, "name": "ns1", "type": "A", "ttl": 300, "rdata": ["192.0.2.1"]},
-                 {"kind": "put_rrset", "zone": zone, "name": "www", "type": "A", "ttl": 60, "rdata": ["192.0.2.10"]}]
-        steps = [self._submit_step(node_id, admin, commands.build_operation(f)) for f in forms]
-        job = self.runner.submit("Create %s with ns1 and www" % zone, "admin", steps,
-                                 {"node": node_id, "op": "create_zone", "i18n": L("job.example", zone=zone)})
-        return {"job": job.id}
-
-    def write_and_verify(self, form: dict) -> dict:
-        node_id, admin = self._target("leader")
-        zone = commands.zone_name(form.get("zone") or EXAMPLE_ZONE)
-        name = commands.record_name(form.get("name") or "www")
-        address = commands.values(form.get("address"), "address")
-        if len(address) != 1:
-            raise Invalid("one_address")
-        operation = commands.build_operation({"kind": "put_rrset", "zone": zone, "name": name, "type": "A", "ttl": 60, "rdata": address})
-        fqdn = zone if name == "@" else (name if name.endswith(".") else name + "." + zone)
-        ports = [dns for _, dns, _ in self.group.ports()]
-        check = Step(commands.clients(self.settings, ports, {"name": fqdn, "clients": 4, "seconds": 3, "expect": address}),
-                     "ask every node for %s" % fqdn, parse_json=True, i18n=L("step.ask", fqdn=fqdn))
-        steps = [self._submit_step(node_id, admin, operation), Step(commands.sleep(1), "let the followers apply it", i18n=L("step.wait")), check]
-        job = self.runner.submit("Write %s = %s, then check every node" % (fqdn, address[0]), "verify", steps,
-                                 {"node": node_id, "op": "put_rrset", "i18n": L("job.verify", fqdn=fqdn, address=address[0])})
-        return {"job": job.id}
-
-    def run_clients(self, form: dict) -> dict:
-        chosen = form.get("nodes")
-        if chosen is not None and (not isinstance(chosen, list) or not all(isinstance(c, str) for c in chosen)):
-            raise Invalid("nodes_list")
-        ports = self.group.ports(set(chosen) if chosen else None)
-        if chosen and len(ports) != len(set(chosen)):
-            raise Invalid("no_nodes_named", nodes=", ".join(sorted(set(chosen) - {i for i, _, _ in ports})))
-        command = commands.clients(self.settings, [dns for _, dns, _ in ports], form)
-        count = commands.integer(form.get("clients", 8), "clients", 1, commands.MAX_CLIENTS)
-        step = Step(command, "%d simulated clients" % count, parse_json=True, i18n=L("step.clients", n=count))
-        job = self.runner.submit("Run %d clients on %d nodes" % (count, len(ports)), "clients", [step],
-                                 {"nodes": [i for i, _, _ in ports], "i18n": L("job.clients", n=count, nodes=len(ports))})
-        return {"job": job.id}
-
-    def dig(self, form: dict) -> dict:
-        if not commands.dig_available():
-            raise Conflict("dig_missing")
-        node_id = form.get("node")
-        for found, dns, _ in self.group.ports():
-            if found == node_id:
-                step = Step(commands.dig(self.settings, dns, form.get("name"), form.get("type")), "dig on %s" % node_id, i18n=L("step.dig", node=node_id))
-                job = self.runner.submit("dig %s on %s" % (form.get("name"), node_id), "read", [step],
-                                         {"node": node_id, "i18n": L("job.dig", name=str(form.get("name")), node=node_id)})
-                return {"job": job.id}
-        raise Invalid("no_node", node=node_id)
 
     def cancel(self, job_id: int) -> dict:
         if not self.runner.interrupt(job_id):
             raise Conflict("job_not_running")
         return {"job": job_id}
 
-    def preview(self, action: str, form: dict) -> dict:
-        """The commands that an action would run, for the button to show. With no group yet the ports are examples."""
-        known = self.group.ports()
-        placeholder = not known
-        saved = self.group
-        try:
-            if action == "start":
-                return {"commands": [commands.start_group(self.settings, commands.integer(form.get("nodes", 3), "nodes", 1, 99)).display]}
-            ports = known or [("n0", 40001, 40101), ("n1", 40002, 40102), ("n2", 40003, 40103)]
-            lead = next((p for p in ports if p[0] == saved.leader()), ports[0])  # what runs goes to the leader: so does what is shown
-            admin = lead[2]
-            if action == "submit":
-                chosen = next((p for p in ports if p[0] == form.get("node")), None)
-                admin = (chosen or lead)[2]
-                return {"commands": [commands.submit(self.settings, admin, form.get("id") or PREVIEW_ID, commands.build_operation(form)).display],
-                        "placeholder": placeholder}
-            if action == "example_zone":
-                zone = EXAMPLE_ZONE
-                ops = [{"kind": "create_zone", "zone": zone, "ns": "ns1", "ttl": 300},
-                       {"kind": "put_rrset", "zone": zone, "name": "ns1", "type": "A", "ttl": 300, "rdata": ["192.0.2.1"]},
-                       {"kind": "put_rrset", "zone": zone, "name": "www", "type": "A", "ttl": 60, "rdata": ["192.0.2.10"]}]
-                return {"commands": [commands.submit(self.settings, admin, PREVIEW_ID, commands.build_operation(o)).display for o in ops],
-                        "placeholder": placeholder}
-            if action == "write_and_verify":
-                zone = commands.zone_name(form.get("zone") or EXAMPLE_ZONE)
-                name = commands.record_name(form.get("name") or "www")
-                address = commands.values(form.get("address"), "address")
-                op = commands.build_operation({"kind": "put_rrset", "zone": zone, "name": name, "type": "A", "ttl": 60, "rdata": address})
-                fqdn = zone if name == "@" else (name if name.endswith(".") else name + "." + zone)
-                return {"commands": [commands.submit(self.settings, admin, PREVIEW_ID, op).display, commands.sleep(1).display,
-                                     commands.clients(self.settings, [d for _, d, _ in ports], {"name": fqdn, "clients": 4, "seconds": 3, "expect": address}).display],
-                        "placeholder": placeholder}
-            if action == "clients":
-                chosen = form.get("nodes")
-                use = [p for p in ports if not chosen or p[0] in chosen]
-                return {"commands": [commands.clients(self.settings, [d for _, d, _ in use], form).display], "placeholder": placeholder}
-            if action == "dig":
-                node = next((p for p in ports if p[0] == form.get("node")), ports[0])
-                return {"commands": [commands.dig(self.settings, node[1], form.get("name"), form.get("type")).display], "placeholder": placeholder}
-        except Invalid as error:
-            return error.payload
-        raise Invalid("no_action", action=action)
-
     def shutdown(self) -> None:
-        if self._observer:
-            self._observer.stop()
-        self.runner.shutdown()
+        self.observer.stop()
+        for job in self.runner.running():
+            self.runner.interrupt(job.id, 5)
 
 
 # --- HTTP -------------------------------------------------------------------------------------------------------------------------------------
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "p18-console"
+    server_version = "p18-consola"
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):  # the page polls: only the errors are worth a line
-        if args and str(args[1]).startswith(("4", "5")):
+    def log_message(self, fmt, *args):  # la página consulta seguido: solo los errores merecen una línea
+        if len(args) > 1 and str(args[1]).startswith(("4", "5")):
             super().log_message(fmt, *args)
-
-    # --- answers -------------------------------------------------------------------------------------------------------------------------------
 
     def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
         self.send_response(status)
@@ -247,37 +264,38 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for name, value in (extra or {}).items():
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
     def _json(self, status: int, payload) -> None:
-        self._send(status, json.dumps(payload).encode("utf-8"), "application/json")
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     def _error(self, status: int, key: str, **params) -> None:
-        """An answer that says what is wrong: the English text, the key and the parameters, so the page can say it in its language."""
         self._json(status, {"error": render(key, params), "key": key, "params": params})
 
-    # --- who asks ------------------------------------------------------------------------------------------------------------------------------
-
     def _host_ok(self) -> bool:
-        """The ``Host`` is the loopback address, with the port of the server or the one that it was published on (in a container)."""
         ports = {self.server.server_address[1], self.server.public_port}
         return self.headers.get("Host", "") in {"%s:%d" % (name, port) for name in ("127.0.0.1", "localhost") for port in ports}
 
+    def _refuse(self, key: str) -> bool:
+        """403. El cuerpo de un pedido rechazado no se lee: la conexión se cierra para que nunca se tome como otro pedido."""
+        self.close_connection = True
+        self._error(403, key)
+        return False
+
     def _api_ok(self) -> bool:
         if not self._host_ok():
-            self._error(403, "host")
-            return False
+            return self._refuse("host")
         given = self.headers.get("X-Console-Token", "")
         if not hmac.compare_digest(given.encode("utf-8"), self.server.token.encode("utf-8")):
-            self._error(403, "token")
-            return False
+            return self._refuse("token")
         origin = self.headers.get("Origin")
         if origin is not None and origin != "http://" + self.headers.get("Host", ""):
-            self._error(403, "origin")
-            return False
+            return self._refuse("origin")
         return True
 
     def _body(self):
@@ -286,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = -1
         if not 0 <= length <= MAX_BODY:
-            self.close_connection = True  # the body is not read, so the connection cannot be used again
+            self.close_connection = True
             self._error(413, "too_big")
             return None
         if length == 0:
@@ -305,20 +323,19 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return body
 
-    # --- routes --------------------------------------------------------------------------------------------------------------------------------
-
     def do_GET(self):
-        path = urlsplit(self.path).path
-        if path == "/favicon.ico":  # the browser asks for it by itself: there is none, and it is not an error
+        url = urlsplit(self.path)
+        path = url.path
+        if path == "/favicon.ico":
             if not self._host_ok():
-                return self._error(403, "host")
+                return self._refuse("host")
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         if path in FILES:
             if not self._host_ok():
-                return self._error(403, "host")
+                return self._refuse("host")
             name, kind = FILES[path]
             with open(os.path.join(STATIC, name), "rb") as handle:
                 headers = {"Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
@@ -327,14 +344,22 @@ class Handler(BaseHTTPRequestHandler):
         if not self._api_ok():
             return
         console = self.server.console
-        if path == "/api/state":
-            return self._json(200, console.state())
-        if path.startswith("/api/jobs/"):
-            try:
+        query = parse_qs(url.query)
+        try:
+            if path == "/api/state":
+                since = int((query.get("since") or ["0"])[0])
+                return self._json(200, console.state(since))
+            if path == "/api/guide":
+                return self._json(200, console.guide())
+            if path == "/api/zone":
+                return self._json(200, console.zone((query.get("name") or [EXAMPLE_ZONE])[0]))
+            if path.startswith("/api/jobs/"):
                 found = console.job(int(path.rsplit("/", 1)[1]))
-            except ValueError:
-                found = None
-            return self._json(200, found) if found else self._error(404, "job_none")
+                return self._json(200, found) if found else self._error(404, "job_none")
+        except (Invalid, Conflict) as error:
+            return self._json(400 if isinstance(error, Invalid) else 409, error.payload)
+        except ValueError:
+            return self._error(400, "bad_request")
         self._error(404, "not_found")
 
     def do_POST(self):
@@ -345,17 +370,11 @@ class Handler(BaseHTTPRequestHandler):
         if form is None:
             return
         console = self.server.console
-        routes = {"/api/group/start": console.start_group, "/api/admin/submit": console.submit, "/api/admin/write-and-verify": console.write_and_verify,
-                  "/api/clients/run": console.run_clients, "/api/dig": console.dig}
         try:
-            if path in routes:
-                result = routes[path](form)
-            elif path == "/api/group/stop":
-                result = console.stop_group()
-            elif path == "/api/admin/example-zone":
-                result = console.example_zone()
+            if path == "/api/run":
+                result = console.run(str(form.get("action")), form.get("params") or {})
             elif path == "/api/preview":
-                result = console.preview(str(form.get("action")), form.get("form") or {})
+                result = console.preview(str(form.get("action")), form.get("params") or {})
             elif path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 result = console.cancel(int(path.split("/")[3]))
             else:
@@ -364,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, error.payload)
         except Conflict as error:
             return self._json(409, error.payload)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             return self._error(400, "bad_request")
         self._json(200, result)
 
@@ -374,7 +393,6 @@ class ConsoleServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, console: Console, token: str | None = None, public_port: int | None = None):
-        """``public_port``: the port that the browser uses, when it is not the one that the server listens on (a container that publishes 9000 for 8080)."""
         super().__init__(address, Handler)
         self.console = console
         self.token = token or secrets.token_urlsafe(24)
