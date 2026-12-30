@@ -33,6 +33,22 @@ from p18.core.names import parse_name
 from p18.core.resolver import resolve
 from p18.core.view import View
 
+
+def _has_address(address):
+    """On Linux the whole of 127.0.0.0/8 is the loopback; macOS has only 127.0.0.1 unless an alias is added."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.bind((address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+NEEDS_ALIAS = unittest.skipUnless(_has_address("127.0.0.2") and _has_address("127.5.5.5"),
+                                  "127.0.0.2 is not a loopback address of this machine (on macOS: sudo ifconfig lo0 alias 127.0.0.2)")
+
 ZONE = (
     "$ORIGIN example.com.\n$TTL 300\n@ SOA ns1 admin 1 3600 600 86400 120\n@ NS ns1\nns1 A 192.0.2.53\nwww A 192.0.2.1\n"
     + "".join("many A 10.0.%d.%d\n" % (i // 256, i % 256) for i in range(40))
@@ -474,6 +490,7 @@ class TcpLimitsTest(unittest.TestCase):
         parameters = inspect.signature(DnsFrontend).parameters
         self.assertEqual((parameters["max_tcp"].default, parameters["max_tcp_per_address"].default, parameters["tcp_first_byte_s"].default), (16, 4, 2.0))
 
+    @NEEDS_ALIAS
     def test_an_address_over_its_share_is_closed_at_once_and_the_others_are_not_hurt(self):
         frontend = self.make(max_tcp=8, max_tcp_per_address=2)
         mine = [self.connect(frontend), self.connect(frontend)]
@@ -496,6 +513,7 @@ class TcpLimitsTest(unittest.TestCase):
         tcp_send(again, query("www.example.com."))
         self.assertIsNotNone(tcp_read(again))
 
+    @NEEDS_ALIAS
     def test_idle_connections_of_one_address_do_not_close_tcp_for_the_others(self):
         frontend = self.make(max_tcp=4, max_tcp_per_address=2, tcp_first_byte_s=5.0)
         for _ in range(2):

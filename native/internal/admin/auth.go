@@ -229,6 +229,29 @@ func Authenticate(keys *Keys, request Signed, nowS float64, maxBody int) Verdict
 	if len(request.Body) > maxBody {
 		return Verdict{Code: TooLarge, Reason: fmt.Sprintf("the body has %d bytes, more than %d", len(request.Body), maxBody)}
 	}
+	if verdict, refused := HeadVerdict(keys, request); refused {
+		return verdict
+	}
+	claimed := *request.KeyID
+	keyID, timeText, signature := *request.KeyID, *request.Time, *request.Signature
+	key, _ := keys.Lookup(keyID)
+	expected := hmacHex(key.Secret, StringToSign(request.Method, request.Target, timeText, keyID, request.Body))
+	if !hmac.Equal([]byte(expected), []byte(signature)) {
+		return Verdict{Code: Unauthenticated, Reason: "wrong signature", KeyID: claimed}
+	}
+	sent, _ := strconv.ParseInt(timeText, 10, 64) // at most 12 digits: checked by HeadVerdict
+	skew := int64(nowS) - sent                    // both in whole seconds, as the header is
+	if skew > TimeWindowS || skew < -TimeWindowS {
+		return Verdict{Code: BadTime, Reason: fmt.Sprintf("the time is %d s off, more than %d", skew, TimeWindowS), KeyID: claimed,
+			Identity: key.Identity, Signature: signature}
+	}
+	return Verdict{KeyID: claimed, Identity: key.Identity, Signature: signature}
+}
+
+// HeadVerdict runs the checks of Authenticate that need only the head of the request: the three headers are there, they are well formed,
+// and the key is known. When one fails, refused is true and the verdict is the one Authenticate gives, whatever the body; the endpoint
+// then answers without reading the body, so a client that cannot sign cannot hold a worker by sending its body slowly.
+func HeadVerdict(keys *Keys, request Signed) (verdict Verdict, refused bool) {
 	claimed := ""
 	if request.KeyID != nil && ValidID(*request.KeyID) {
 		claimed = *request.KeyID
@@ -238,7 +261,7 @@ func Authenticate(keys *Keys, request Signed, nowS float64, maxBody int) Verdict
 		value *string
 	}{{HeaderKey, request.KeyID}, {HeaderTime, request.Time}, {HeaderSignature, request.Signature}} {
 		if header.value == nil {
-			return Verdict{Code: Unauthenticated, Reason: "no " + header.name + " header", KeyID: claimed}
+			return Verdict{Code: Unauthenticated, Reason: "no " + header.name + " header", KeyID: claimed}, true
 		}
 	}
 	keyID, timeText, signature := *request.KeyID, *request.Time, *request.Signature
@@ -247,23 +270,12 @@ func Authenticate(keys *Keys, request Signed, nowS float64, maxBody int) Verdict
 		problem = "the signature is not 64 lowercase hexadecimal digits"
 	}
 	if problem != "" {
-		return Verdict{Code: Unauthenticated, Reason: problem, KeyID: claimed}
+		return Verdict{Code: Unauthenticated, Reason: problem, KeyID: claimed}, true
 	}
-	key, found := keys.Lookup(keyID)
-	if !found {
-		return Verdict{Code: Unauthenticated, Reason: "unknown key ID", KeyID: claimed}
+	if _, found := keys.Lookup(keyID); !found {
+		return Verdict{Code: Unauthenticated, Reason: "unknown key ID", KeyID: claimed}, true
 	}
-	expected := hmacHex(key.Secret, StringToSign(request.Method, request.Target, timeText, keyID, request.Body))
-	if !hmac.Equal([]byte(expected), []byte(signature)) {
-		return Verdict{Code: Unauthenticated, Reason: "wrong signature", KeyID: claimed}
-	}
-	sent, _ := strconv.ParseInt(timeText, 10, 64) // at most 12 digits: checked above
-	skew := int64(nowS) - sent                    // both in whole seconds, as the header is
-	if skew > TimeWindowS || skew < -TimeWindowS {
-		return Verdict{Code: BadTime, Reason: fmt.Sprintf("the time is %d s off, more than %d", skew, TimeWindowS), KeyID: claimed,
-			Identity: key.Identity, Signature: signature}
-	}
-	return Verdict{KeyID: claimed, Identity: key.Identity, Signature: signature}
+	return Verdict{}, false
 }
 
 // --- limits on failed requests (DS-03 8.6) ------------------------------------------------------------------------------------------

@@ -92,6 +92,7 @@ func askFrom(t *testing.T, s *Server, destination string, queries int) []netip.A
 }
 
 func TestDNS34ANodeBoundToOneAddressRepliesFromIt(t *testing.T) {
+	requireLoopbackAlias(t)
 	s := start(t, "127.0.0.2", fixedView, Options{})
 	if got, want := askFrom(t, s, "127.0.0.2", 1), netip.MustParseAddrPort("127.0.0.2:"+strconv.Itoa(int(s.Addr().Port()))); got[0] != want {
 		t.Fatalf("answer from %v, want %v", got[0], want)
@@ -176,6 +177,7 @@ func TestDNS34AnIPv6NodeBoundToEveryAddressAnswers(t *testing.T) {
 // An IPv6 socket bound to every address takes IPv4 too (it is not IPV6_V6ONLY). The kernel gives the packet information of an IPv4
 // datagram as an IPv4-mapped address in IPV6_PKTINFO, and takes it back as the source of the reply: not in the Python tests.
 func TestDNS34AnIPv6NodeBoundToEveryAddressRepliesToIPv4FromTheQueriedAddress(t *testing.T) {
+	requireLoopbackAlias(t)
 	s := startIPv6(t)
 	for _, destination := range []string{"127.0.0.1", "127.0.0.2"} {
 		if got := askFrom(t, s, destination, 1)[0]; got.Addr().String() != destination || got.Port() != s.Addr().Port() {

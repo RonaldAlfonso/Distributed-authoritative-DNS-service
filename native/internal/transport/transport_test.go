@@ -275,3 +275,45 @@ func TestAWriteThatFailsIsSentOnceMoreOnANewConnection(t *testing.T) {
 		t.Fatal("the frame was lost with the broken connection", s.Stats())
 	}
 }
+
+func TestASendDoesNotWaitToCheckTheConnection(t *testing.T) {
+	// The check that the peer did not close the connection asks the socket and does not wait. A check with a read deadline cost every
+	// frame the length of the deadline (1 ms), which capped a peer at under a thousand frames a second and added to every round of
+	// replication.
+	s, _, b := pair(t)
+	s.Send("n2", []byte("warm"))
+	const count = 500
+	started := time.Now()
+	for i := 0; i < count; i++ {
+		s.Send("n2", []byte("frame"))
+	}
+	if took := time.Since(started); took > 250*time.Millisecond {
+		t.Fatalf("%d sends took %v", count, took)
+	}
+	if !waitFor(func() bool { return b.count() == count+1 }, 3*time.Second) {
+		t.Fatal(b.count())
+	}
+}
+
+func TestAConnectionThatSendsNothingIsClosedAndThePeerReconnects(t *testing.T) {
+	// A connection that never sends a frame must not hold one of the MaxConnections places forever; a real peer whose idle connection was
+	// closed sends its next frame on a new one, and nothing is lost.
+	saved := idleTimeout
+	idleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { idleTimeout = saved })
+	s, p, b := pair(t)
+	silent := raw(t, p.Addr().String())
+	silent.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := silent.Read(make([]byte, 1)); err == nil || !waitFor(func() bool { return p.Stats()["closed_idle"] == 1 }, time.Second) {
+		t.Fatal("the silent connection was kept", err, p.Stats())
+	}
+	s.Send("n2", []byte("one"))
+	if !waitFor(func() bool { return b.count() == 1 }, time.Second) {
+		t.Fatal("first frame")
+	}
+	time.Sleep(400 * time.Millisecond) // the sender's connection is idle too, and the server closes it
+	s.Send("n2", []byte("two"))
+	if !waitFor(func() bool { return b.count() == 2 }, time.Second) || s.Stats()["dropped"] != 0 {
+		t.Fatal("the frame after an idle close was lost", s.Stats())
+	}
+}

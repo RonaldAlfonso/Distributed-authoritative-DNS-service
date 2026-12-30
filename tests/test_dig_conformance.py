@@ -86,7 +86,9 @@ class DigConformanceTest(unittest.TestCase):
         done = subprocess.run(["dig", "@%s" % host, "-p", str(port), "+noedns", "+tries=1", "+time=3", "+noall", "+answer", "+stats", "big.example.test", "TXT"],
                               capture_output=True, text=True, timeout=15)
         self.assertEqual(len(re.findall(r"IN\s+TXT", done.stdout)), 1)
-        self.assertIn("(TCP)", done.stdout)
+        # The answer came over TCP: dig 9.11 and later say "(TCP)" in the server line; older ones (9.10 on macOS) print no transport.
+        if re.search(r"DiG 9\.(1[1-9]|[2-9]\d)", subprocess.run(["dig", "-v"], capture_output=True, text=True).stderr or ""):
+            self.assertIn("(TCP)", done.stdout)
 
 
 if __name__ == "__main__":
