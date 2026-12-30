@@ -65,7 +65,7 @@ A node is one Go process, `p18-node`, built from the standard library only into 
                      │  1 queue (64) + 1 goroutine   atomic pointer   the waiting   1 goroutine encodes,      │
                      │  per peer → TCP sender         to the view     HTTP handler  result back to the loop   │
                      │                                    │                                                  │
- DNS clients ──────► │  DNS server: UDP reader + 1 worker per CPU + TCP acceptor (≤ 16 connections) ─ reads ┘  │
+ DNS clients ──────► │  DNS server: UDP reader + 1 worker per CPU + TCP acceptor (≤150 connections) ─ reads ┘  │
  (port 5353)         │                                                                                       │
                      │  disk: store → fsstore (fsync by the descriptor that wrote) under /data/store         │
                      │  events: JSON lines to /data/events.jsonl and to standard output (docker logs)        │
@@ -95,7 +95,7 @@ gives at the moment of the query.
 
 | From → to | Protocol | Authentication | Bounded by |
 |-----------|----------|----------------|------------|
-| DNS client → any node | DNS over UDP and TCP (RFC 1035, minimal EDNS) | none (public data) | a queue of 1 024 datagrams, answered REFUSED at once when full; 16 TCP connections, 4 per address, 2 s for the first byte, 10 s idle or for one message |
+| DNS client → any node | DNS over UDP and TCP (RFC 1035, minimal EDNS) | none (public data) | a queue of 1 024 datagrams, answered REFUSED at once when full; 150 TCP connections, 16 per address (per /64 for IPv6), 2 s for the first byte, 10 s idle or for one message |
 | Administrator → leader (any node for reads) | HTTP/1.0 and JSON | HMAC-SHA256 over method, path, time, key ID and body hash, within ±300 s; grants per zone; the answer is signed too | 8 workers and 32 connections queued, 256 connections waiting for their head, 32 per address (beyond any of them, 429 at once); 5 s for the head; a head of 16 KiB, a body of 256 KiB; 256 requests queued for the loop, 100 writes a second; a block of a minute after 20 failures a minute from one address |
 | Node → node | Our frames (`P18N` header, canonical JSON body, HMAC-SHA256 MAC) on TCP, each preceded by its length | the cluster key: a frame with a wrong MAC is dropped before it reaches the core | 1 MiB a frame; 64 connections; 64 frames queued per peer; 1024 frames in the inbox |
 | Node → its disk | files through the `FileStore` port | the files are the node's; their records carry a CRC-32 and the snapshots a SHA-256 | segments of 8 MiB, the two newest snapshots |

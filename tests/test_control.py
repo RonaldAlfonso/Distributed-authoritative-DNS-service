@@ -10,7 +10,7 @@ import threading
 import unittest
 
 from p18.adapters import server
-from p18.adapters.control import MAX_REQUEST, ControlClient, ControlServer
+from p18.adapters.control import MAX_CONNECTIONS, MAX_REQUEST, ControlClient, ControlServer, wait_of
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 TOKEN = "t" * 24
@@ -73,6 +73,28 @@ class SocketTest(unittest.TestCase):
         self.server.start()
         self.addCleanup(self.server.stop)
         self.port = self.server.address[1]
+
+    def test_connections_beyond_the_limit_are_told_busy_and_the_channel_still_answers(self):
+        import time
+        silent = [socket.create_connection(("127.0.0.1", self.port)) for _ in range(MAX_CONNECTIONS)]
+        try:
+            time.sleep(0.4)  # every one of them is being served
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2.0) as extra:
+                self.assertEqual(extra.makefile("rb").readline().strip(), b'{"error":"busy","ok":false}')
+            silent.pop().close()
+            client = ControlClient("127.0.0.1", self.port, TOKEN)
+            deadline = time.monotonic() + 3.0
+            while True:
+                try:
+                    self.assertEqual(client.call("echo", 1, value="back"), {"got": "back"})
+                    break
+                except (OSError, RuntimeError):
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            for sock in silent:
+                sock.close()
 
     def test_a_client_with_the_token_gets_the_data(self):
         client = ControlClient("127.0.0.1", self.port, TOKEN)
@@ -162,6 +184,14 @@ class ArgumentsTest(unittest.TestCase):
         command = deploy.run_command(state, state["nodes"][0], "/d", 1, 1)
         for forbidden in ("--faults", "--control", "--control-token-file"):
             self.assertNotIn(forbidden, command)
+
+
+class WaitTest(unittest.TestCase):
+    def test_a_wait_outside_its_range_is_an_error(self):
+        self.assertEqual((wait_of({}, 5.0), wait_of({"wait": 0.4}, 5.0), wait_of({"wait": 10}, 5.0)), (5.0, 0.4, 10.0))
+        for bad in (-1, 11, 1e9, float("nan"), "5", True, None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                wait_of({"wait": bad}, 5.0)
 
 
 if __name__ == "__main__":

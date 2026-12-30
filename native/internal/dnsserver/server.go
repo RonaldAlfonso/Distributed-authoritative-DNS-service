@@ -9,7 +9,7 @@ package dnsserver
 //     the workers run in parallel (in Python they contended for the interpreter lock, so it ran one), so the default is one worker per
 //     CPU. When the queue is full the reader answers REFUSED at once instead of waiting, so a flood never blocks the reader or grows
 //     memory.
-//   - TCP: an acceptor and one goroutine per connection, at most MaxTCP (16) at once and at most MaxTCPPerAddress (4) of one address;
+//   - TCP: an acceptor and one goroutine per connection, at most MaxTCP (150) at once and at most MaxTCPPerAddress (16) of one address (of one /64 for IPv6);
 //     further connections are closed at once (counted tcp_rejected and tcp_refused_per_address). Each message has a two-octet length.
 //     A connection that has not sent its first byte within TCPFirstByte (2 s: a resolver sends at once), that stays idle, or that takes
 //     longer than TCPIdle to deliver one message, is closed. A slow TCP client never delays UDP service.
@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,8 +48,8 @@ import (
 const (
 	UDPBuffer        = 4096 // a query is far smaller; EDNS clients rarely announce more
 	QueueSize        = 1024
-	MaxTCP           = 16 // connections served at once, all addresses together
-	MaxTCPPerAddress = 4
+	MaxTCP           = 150             // connections served at once, all addresses together (the tcp-clients of BIND)
+	MaxTCPPerAddress = 16              // of one address, or of one IPv6 /64: what one host, or one NAT, may hold
 	TCPFirstByte     = 2 * time.Second // a resolver that opens a connection sends its query at once
 	TCPIdle          = 10 * time.Second
 
@@ -112,9 +113,12 @@ type Server struct {
 	stopped sync.Once
 	wg      sync.WaitGroup
 
+	// The counters of every query are atomic, so the workers do not wait for one another to count; the rest are in counts, under mu.
+	hot     [len(hotKeys)]atomic.Int64
+	byRcode [16]atomic.Int64 // the answers by the low four bits of RCODE
+
 	mu         sync.Mutex
 	counts     map[string]int64
-	rcodes     map[int]int64
 	perAddress map[string]int // open TCP connections by address
 	open       int            // open TCP connections, all addresses
 	conns      map[net.Conn]struct{}
@@ -150,7 +154,7 @@ func New(host string, port int, viewSource func() *node.View, opts Options) *Ser
 	return &Server{
 		host: host, port: port, viewSource: viewSource, opts: opts,
 		queue: make(chan datagram, opts.QueueSize), stop: make(chan struct{}),
-		counts: map[string]int64{}, rcodes: map[int]int64{}, perAddress: map[string]int{}, conns: map[net.Conn]struct{}{},
+		counts: map[string]int64{}, perAddress: map[string]int{}, conns: map[net.Conn]struct{}{},
 	}
 }
 
@@ -256,9 +260,16 @@ func (s *Server) Stats() map[string]any {
 	for key, value := range s.counts {
 		out[key] = value
 	}
+	for i, key := range hotKeys { // only what was counted, as before: a counter that never moved is not shown
+		if value := s.hot[i].Load(); value != 0 {
+			out[key] = value
+		}
+	}
 	rcodes := map[string]any{}
-	for code, value := range s.rcodes {
-		rcodes[strconv.Itoa(code)] = value
+	for code := range s.byRcode {
+		if value := s.byRcode[code].Load(); value != 0 {
+			rcodes[strconv.Itoa(code)] = value
+		}
 	}
 	out["rcodes"] = rcodes
 	return out
@@ -300,7 +311,25 @@ func (s *Server) stopping() bool {
 	}
 }
 
+// hotKeys are the counters on the path of every query.
+var hotKeys = [...]string{"udp_received", "udp_sent", "tcp_queries", "aa_answers"}
+
+const aaAnswers = 3 // the place of "aa_answers" in hotKeys
+
+func hotIndex(key string) int {
+	for i, name := range hotKeys {
+		if name == key {
+			return i
+		}
+	}
+	return -1
+}
+
 func (s *Server) count(key string) {
+	if i := hotIndex(key); i >= 0 {
+		s.hot[i].Add(1)
+		return
+	}
 	s.mu.Lock()
 	s.counts[key]++
 	s.mu.Unlock()
@@ -309,12 +338,10 @@ func (s *Server) count(key string) {
 // countReply counts an answer by its RCODE, and as answered with authority when it has AA (R10.1: the share of those over the sum of
 // the rcodes).
 func (s *Server) countReply(reply []byte) {
-	s.mu.Lock()
-	s.rcodes[int(reply[3]&0xF)]++
+	s.byRcode[reply[3]&0xF].Add(1)
 	if len(reply) > 2 && reply[2]&0x04 != 0 {
-		s.counts["aa_answers"]++
+		s.hot[aaAnswers].Add(1)
 	}
-	s.mu.Unlock()
 }
 
 // report tells OnError of a failure. It never panics: the hook is somebody else's code, and this runs inside a handler of a failure.
@@ -481,10 +508,28 @@ func peerHost(conn net.Conn) string {
 	return conn.RemoteAddr().String()
 }
 
+// addressKey is what shares a quota of TCP connections: an IPv4 address, or the /64 of an IPv6 address, since one host or one site gets a
+// whole /64 and could otherwise open MaxTCPPerAddress connections from each of its addresses.
+func addressKey(host string) string {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, err := addr.WithZone("").Prefix(64)
+	if err != nil {
+		return host
+	}
+	return prefix.String()
+}
+
 // admit gives the connection a goroutine, or closes it at once if the node has no room for it: too many connections of its address, or
 // too many in all.
 func (s *Server) admit(conn net.Conn) {
-	host := peerHost(conn)
+	host := addressKey(peerHost(conn))
 	s.mu.Lock()
 	switch {
 	case s.stopping():

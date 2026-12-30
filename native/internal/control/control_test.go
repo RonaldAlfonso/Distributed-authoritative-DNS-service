@@ -3,6 +3,8 @@ package control
 // The tests of tests/test_control.py.
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -122,4 +124,60 @@ func TestTheTokenFileMustBePrivateAndASensibleLength(t *testing.T) {
 			t.Fatalf("%s was taken", path)
 		}
 	}
+}
+
+func TestAWaitOutsideItsRangeIsAnError(t *testing.T) {
+	if got, err := Wait(map[string]any{}, 5*time.Second); err != nil || got != 5*time.Second {
+		t.Fatal(got, err)
+	}
+	if got, err := Wait(map[string]any{"wait": json.Number("0.4")}, 5*time.Second); err != nil || got != 400*time.Millisecond {
+		t.Fatal(got, err)
+	}
+	for _, bad := range []any{json.Number("-1"), json.Number("11"), json.Number("1e9"), json.Number("NaN"), "5", true} {
+		if _, err := Wait(map[string]any{"wait": bad}, 5*time.Second); err == nil || !strings.HasPrefix(err.Error(), "ValueError: ") {
+			t.Fatalf("%v: %v", bad, err)
+		}
+	}
+}
+
+func TestConnectionsBeyondTheLimitAreToldBusyAndTheChannelStillAnswers(t *testing.T) {
+	s := serve(t)
+	var silent []net.Conn
+	for i := 0; i < MaxConnections; i++ {
+		conn, err := net.Dial("tcp", s.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		silent = append(silent, conn)
+	}
+	time.Sleep(100 * time.Millisecond) // every one of them is being served
+	extra, err := net.Dial("tcp", s.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, _ := bufio.NewReader(extra).ReadString('\n')
+	extra.Close()
+	if strings.TrimSpace(line) != `{"error":"busy","ok":false}` {
+		t.Fatalf("%q", line)
+	}
+	silent[0].Close()
+	if !eventually(func() bool {
+		data, err := Call(s.Addr().String(), token, "echo", time.Second, map[string]any{"value": "back"})
+		return err == nil && data == "back"
+	}) {
+		t.Fatal("no place again after a connection closed")
+	}
+	for _, conn := range silent[1:] {
+		conn.Close()
+	}
+}
+
+func eventually(condition func() bool) bool {
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if condition() {
+			return true
+		}
+	}
+	return false
 }

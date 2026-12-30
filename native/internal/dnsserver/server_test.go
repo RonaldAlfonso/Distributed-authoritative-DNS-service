@@ -582,7 +582,7 @@ func TestAWildcardOnlyAsksForPacketInformation(t *testing.T) {
 func TestDefaults(t *testing.T) {
 	s := New("127.0.0.1", 0, fixedView, Options{})
 	got := []any{s.opts.QueueSize, s.opts.MaxTCP, s.opts.MaxTCPPerAddress, s.opts.TCPFirstByte, s.opts.TCPIdle, s.opts.UDPWorkers > 0}
-	want := []any{1024, 16, 4, 2 * time.Second, 10 * time.Second, true}
+	want := []any{1024, 150, 16, 2 * time.Second, 10 * time.Second, true}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("defaults %v, want %v", got, want)
 	}

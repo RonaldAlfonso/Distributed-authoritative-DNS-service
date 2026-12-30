@@ -25,6 +25,18 @@ import threading
 
 MAX_REQUEST = 64 * 1024
 IO_TIMEOUT_S = 15.0
+MAX_CONNECTIONS = 64  # served at once; one more is told {"ok": false, "error": "busy"} and closed
+MAX_WAIT_S = 10.0  # the longest a handler may be asked to wait: the connection itself lasts IO_TIMEOUT_S
+
+
+def wait_of(request: dict, fallback: float) -> float:
+    """The ``wait`` of a request in seconds, or ``fallback``. Not a number from 0 to MAX_WAIT_S is a ValueError."""
+    if "wait" not in request:
+        return fallback
+    value = request["wait"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= MAX_WAIT_S:  # NaN fails the range too
+        raise ValueError("wait is from 0 to %g seconds" % MAX_WAIT_S)
+    return float(value)
 
 
 class ControlServer:
@@ -37,6 +49,7 @@ class ControlServer:
         self._listener.listen(16)
         self._listener.settimeout(0.2)
         self._stop = threading.Event()
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._thread = threading.Thread(target=self._accept, name="p18-control", daemon=True)
 
     @property
@@ -63,6 +76,14 @@ class ControlServer:
                 continue
             except OSError:
                 return
+            if not self._slots.acquire(blocking=False):  # full: say so at once, without reading the request
+                try:
+                    sock.settimeout(1.0)
+                    sock.sendall(b'{"error":"busy","ok":false}\n')
+                except OSError:
+                    pass
+                sock.close()
+                continue
             threading.Thread(target=self._serve, args=(sock,), name="p18-control-conn", daemon=True).start()
 
     def _serve(self, sock) -> None:
@@ -82,6 +103,7 @@ class ControlServer:
                 sock.close()
             except OSError:
                 pass
+            self._slots.release()
 
     def answer(self, data: bytes) -> dict:
         """The answer to one request line (bytes). Pure of the socket, so it can be tried alone."""

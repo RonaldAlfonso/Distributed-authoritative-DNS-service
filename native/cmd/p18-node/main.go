@@ -230,13 +230,11 @@ func build(n config.Node) (*process, error) {
 func handlers(rt *runtime.Runtime, stop chan struct{}) map[string]control.Handler {
 	return map[string]control.Handler{
 		"status": func(request map[string]any) (any, error) {
-			wait := 5.0
-			if w, ok := request["wait"].(json.Number); ok {
-				if f, err := w.Float64(); err == nil {
-					wait = f
-				}
+			wait, err := control.Wait(request, 5*time.Second)
+			if err != nil {
+				return nil, err
 			}
-			data, err := rt.Read("status", dns.Name{}, "", time.Duration(wait*float64(time.Second)))
+			data, err := rt.Read("status", dns.Name{}, "", wait)
 			if err != nil {
 				return nil, fmt.Errorf("NoAnswer: %s", err)
 			}
