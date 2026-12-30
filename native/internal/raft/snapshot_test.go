@@ -367,6 +367,15 @@ func TestAChunkOfASnapshotItNeverBeganAsksForTheStart(t *testing.T) {
 	equal(t, []any{reply.NextOffset, reply.OK}, []any{uint64(0), true})
 }
 
+func TestChunksBeyondTheTotalTheLeaderAnnouncedAreRefusedAndTheBufferIsDropped(t *testing.T) {
+	// The buffer of a snapshot being received never grows past the size the leader announced: chunks that never say Done cannot make it
+	// grow without limit.
+	_, node, _ := pair(t, true, nil)
+	receive(t, node, 0, "L", InstallSnapshot{1, "L", 10, 1, 20, sha(snapData), 0, snapData[:16], false})
+	reply := receive(t, node, 0, "L", InstallSnapshot{1, "L", 10, 1, 20, sha(snapData), 16, snapData[:16], false})[0].Msg.(SnapshotReply)
+	equal(t, []any{reply.OK, reply.NextOffset, node.snapIn == nil}, []any{false, uint64(0), true})
+}
+
 func TestBytesThatDoNotHashToTheDigestAreRefusedAndNothingIsInstalled(t *testing.T) {
 	_, node, _ := pair(t, true, nil)
 	broken := []byte("0123456789abcdefghiX")

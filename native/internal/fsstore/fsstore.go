@@ -265,8 +265,24 @@ func (s *Store) Replace(path string, data []byte) error {
 }
 
 func (s *Store) List(prefix string) ([]string, error) {
+	// Only the folder the prefix names is walked ("snap/" walks snap, "log/1" walks log): the node asks for its snapshots on its loop,
+	// and walking the whole data folder (the log, the audit file, the events) cost every such call the size of the folder.
+	start := s.root
+	if slash := strings.LastIndexByte(prefix, '/'); slash > 0 {
+		folder, err := s.full(prefix[:slash])
+		if err != nil {
+			return nil, err
+		}
+		if _, err := os.Stat(folder); err != nil {
+			if noFile(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		start = folder
+	}
 	var found []string
-	err := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}

@@ -21,6 +21,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_admin_auth_http import KEYS, SECRETS  # noqa: E402
 from test_runtime import FAST  # noqa: E402
 
+
+def _has_address(address):
+    """On Linux the whole of 127.0.0.0/8 is the loopback; macOS has only 127.0.0.1 unless an alias is added."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.bind((address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+NEEDS_ALIAS = unittest.skipUnless(_has_address("127.0.0.2") and _has_address("127.5.5.5"),
+                                  "127.0.0.2 is not a loopback address of this machine (on macOS: sudo ifconfig lo0 alias 127.0.0.2)")
+
 T = 1_700_000_000
 
 
@@ -125,6 +141,7 @@ class RateLimitedNodeTest(unittest.TestCase):
                 data += chunk
         return int(data.split(b" ", 2)[1])
 
+    @NEEDS_ALIAS
     def test_a_head_that_cannot_be_read_counts_as_a_failure_like_a_bad_signature(self):
         """DS-03 8.6: what the server refuses before the handler (a malformed head here) is counted against the address, so a flood of heads that cost
         their sender nothing is blocked like a flood of bad signatures. The 429 that it then gets is not counted again."""
@@ -134,6 +151,7 @@ class RateLimitedNodeTest(unittest.TestCase):
         self.assertEqual((refused.status, refused.body["code"]), (429, "rate_limited"))
         self.assertEqual(self.ask("127.0.0.2").status, 200, "another address is not affected")
 
+    @NEEDS_ALIAS
     def test_a_good_request_from_another_address_still_works(self):
         for _ in range(20):
             self.bad()
@@ -175,6 +193,7 @@ class RateLimitedNodeTest(unittest.TestCase):
             first = sock.recv(4096).split(b"\r\n")[0]
         self.assertIn(b" 429 ", first)
 
+    @NEEDS_ALIAS
     def test_the_refusals_are_audited(self):
         for _ in range(21):
             self.bad()

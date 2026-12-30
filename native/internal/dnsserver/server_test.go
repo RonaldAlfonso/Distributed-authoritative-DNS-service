@@ -814,6 +814,7 @@ func TestAListenerThatIsClosedEndsTheAcceptor(t *testing.T) {
 // --- TCP limits -------------------------------------------------------------------------------------------------------------------------
 
 func TestAnAddressOverItsShareIsClosedAtOnceAndTheOthersAreNotHurt(t *testing.T) {
+	requireLoopbackAlias(t)
 	s := start(t, "127.0.0.1", fixedView, Options{MaxTCP: 8, MaxTCPPerAddress: 2})
 	mine := []net.Conn{connect(t, s, "127.0.0.1"), connect(t, s, "127.0.0.1")}
 	time.Sleep(200 * time.Millisecond) // let the acceptor take both
@@ -843,6 +844,7 @@ func TestAnAddressOverItsShareIsClosedAtOnceAndTheOthersAreNotHurt(t *testing.T)
 }
 
 func TestIdleConnectionsOfOneAddressDoNotCloseTCPForTheOthers(t *testing.T) {
+	requireLoopbackAlias(t)
 	s := start(t, "127.0.0.1", fixedView, Options{MaxTCP: 4, MaxTCPPerAddress: 2, TCPFirstByte: 5 * time.Second})
 	for range 12 {
 		connect(t, s, "127.0.0.1") // two that say nothing, and ten over the share

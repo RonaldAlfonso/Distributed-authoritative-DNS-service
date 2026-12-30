@@ -165,6 +165,8 @@ class FsFileStore:
     def remove(self, path: str) -> None:
         full = self._full(path)
         self._drop(path)  # a descriptor on an unlinked file would take writes that nobody can read
+        if os.path.isdir(full):  # not a file: Linux says IsADirectoryError, macOS PermissionError (EPERM), so ask first
+            return
         try:
             os.remove(full)
         except _NO_FILE:

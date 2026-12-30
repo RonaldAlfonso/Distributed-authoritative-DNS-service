@@ -270,8 +270,7 @@ func unwrapPath(err error) error {
 // turned away. DS-03 8.5 says every request has a record, and 8.6 that a peer that keeps sending what cannot be read is counted against
 // its address.
 //
-// Writing a record costs an fsync on the disk of the Raft log, and these requests cost their sender nothing, so a flood of them must not
-// become a flood of records: RefusalAuditPerSecond are written each second, and the next record says how many were left out.
+// These requests cost their sender nothing, so a flood of them must not become a flood of records: see sampleRefusal.
 func (e *Endpoint) refusedBeforeTheHandler(host string, status int, reason string) error {
 	now := e.wallS()
 	if e.keys != nil && status != 429 { // a 429 is the server's own doing, not a failure of the client
@@ -282,6 +281,23 @@ func (e *Endpoint) refusedBeforeTheHandler(host string, status int, reason strin
 	if e.audit == nil {
 		return nil
 	}
+	write, err := e.sampleRefusal(now)
+	if err != nil || !write {
+		return err
+	}
+	code := fmt.Sprintf("http_%d", status)
+	entry := admin.AuditEntry{TimeMs: int64(now * 1000), Node: e.audit.Node(), Remote: host, Method: "-", Path: "-", Status: status,
+		Outcome: "refused", Code: &code}
+	_, err = e.audit.Write(entry, false)
+	return err
+}
+
+// sampleRefusal says whether the record of a refusal that cost its sender nothing is written: RefusalAuditPerSecond of them each second,
+// for the refusals before the handler and for the requests of an address that is blocked. When a second starts after some were left
+// out, it first writes the record that says how many. Like the record of a read, these records are made durable by the next flush and
+// not by an fsync of their own (auditlog.go): a refused request changed nothing, and a flood of them must not become a flood of fsyncs
+// on the disk of the Raft log.
+func (e *Endpoint) sampleRefusal(now float64) (bool, error) {
 	second := int64(now)
 	e.refusalMu.Lock()
 	leftOut := 0
@@ -291,24 +307,19 @@ func (e *Endpoint) refusedBeforeTheHandler(host string, status int, reason strin
 	if e.refusalWritten >= RefusalAuditPerSecond {
 		e.skipped++
 		e.refusalMu.Unlock()
-		return nil
+		return false, nil
 	}
 	e.refusalWritten++
 	e.refusalMu.Unlock()
-	timeMs := int64(now * 1000)
 	if leftOut > 0 {
 		code := fmt.Sprintf("not_recorded_%d", leftOut)
-		entry := admin.AuditEntry{TimeMs: timeMs, Node: e.audit.Node(), Remote: "-", Method: "-", Path: "-", Status: 0, Outcome: "refused",
-			Code: &code}
-		if _, err := e.audit.Write(entry, true); err != nil {
-			return err
+		entry := admin.AuditEntry{TimeMs: int64(now * 1000), Node: e.audit.Node(), Remote: "-", Method: "-", Path: "-", Status: 0,
+			Outcome: "refused", Code: &code}
+		if _, err := e.audit.Write(entry, false); err != nil {
+			return false, err
 		}
 	}
-	code := fmt.Sprintf("http_%d", status)
-	entry := admin.AuditEntry{TimeMs: timeMs, Node: e.audit.Node(), Remote: host, Method: "-", Path: "-", Status: status, Outcome: "refused",
-		Code: &code}
-	_, err := e.audit.Write(entry, true)
-	return err
+	return true, nil
 }
 
 // --- one request --------------------------------------------------------------------------------------------------------------------
@@ -338,6 +349,7 @@ type auditInfo struct {
 	key, principal       *string
 	opID, kind, zoneText *string
 	failure              string
+	blocked              bool // the address was blocked: the record goes through sampleRefusal
 }
 
 // overloaded is the answer to a connection that finds the queue full: 429 rate_limited, written before anything of the request is read.
@@ -458,12 +470,30 @@ func (e *Endpoint) answer(request *Request, chosen route, info *auditInfo) (repl
 		blocked := e.failures.Blocked(host, now)
 		e.failuresMu.Unlock()
 		if blocked {
+			info.blocked = true
 			return refusal(admin.RateLimited, ""), nil, nil
 		}
 	}
-	body, refused := e.readBody(request)
+	declared, refused := e.bodyLength(request)
 	if refused != nil {
 		return *refused, nil, nil
+	}
+	if e.keys != nil { // what needs only the head is checked before the body is read: see admin.HeadVerdict
+		head := admin.Signed{Method: request.Method, Target: request.Path, KeyID: headerPointer(request.Headers, admin.HeaderKey),
+			Time: headerPointer(request.Headers, admin.HeaderTime), Signature: headerPointer(request.Headers, admin.HeaderSignature)}
+		if verdict, refused := admin.HeadVerdict(e.keys, head); refused {
+			e.failuresMu.Lock()
+			e.failures.Failed(host, now)
+			e.failuresMu.Unlock()
+			if verdict.KeyID != "" {
+				info.key = &verdict.KeyID
+			}
+			return refusal(verdict.Code, ""), nil, nil
+		}
+	}
+	body := []byte{}
+	if declared >= 0 {
+		body = request.Body.Read(int(declared))
 	}
 	if e.keys == nil {
 		info.principal = &e.principal
@@ -498,22 +528,23 @@ func (e *Endpoint) answer(request *Request, chosen route, info *auditInfo) (repl
 	return answer, sign, err
 }
 
-// readBody is the body of a POST, read only once its length is known to be within the limit. A GET has none.
-func (e *Endpoint) readBody(request *Request) ([]byte, *reply) {
+// bodyLength is the length of the body of a POST, checked to be within the limit, from its head: the body is read later, once the head of
+// the request is known to be signed by a known key. A GET has none (-1).
+func (e *Endpoint) bodyLength(request *Request) (int64, *reply) {
 	if request.Method != "POST" {
-		return []byte{}, nil
+		return -1, nil
 	}
 	length, ok := request.Headers.Get("Content-Length")
 	declared, err := strconv.ParseInt(length, 10, 64)
 	if !ok || err != nil || strings.TrimLeft(length, "0123456789") != "" {
 		answer := refusal("malformed", "a Content-Length header is required")
-		return nil, &answer
+		return 0, &answer
 	}
 	if declared > int64(e.maxBody) {
 		answer := refusal(admin.TooLarge, fmt.Sprintf("a request is at most %d bytes", e.maxBody))
-		return nil, &answer
+		return 0, &answer
 	}
-	return request.Body.Read(int(declared)), nil
+	return declared, nil
 }
 
 // auditOutcome is the outcome and the code of an answer, for its audit record (DS-03 8.5). A write the node took keeps the outcome of
@@ -545,6 +576,11 @@ func (e *Endpoint) record(request *Request, answer reply, info *auditInfo) error
 	if e.audit == nil {
 		return nil
 	}
+	if info.blocked {
+		if write, err := e.sampleRefusal(e.wallS()); err != nil || !write {
+			return err
+		}
+	}
 	outcome, code := auditOutcome(request.Method, answer)
 	if code == nil && info.failure != "" {
 		text := "internal_error:" + info.failure
@@ -561,8 +597,10 @@ func (e *Endpoint) record(request *Request, answer reply, info *auditInfo) error
 			entry.Index = &index
 		}
 	}
-	// A read changed nothing: its record is made durable by the next flush, not by an fsync of its own (auditlog.go).
-	_, err := e.audit.Write(entry, outcome != "read")
+	// Only a write that the node took (accepted, rejected, or unknown when it failed to answer) waits for an fsync of its record. A read or a
+	// refusal changed nothing: its record is made durable by the next flush, at most flushAfter later (auditlog.go).
+	durable := outcome == "accepted" || outcome == "rejected" || outcome == "unknown"
+	_, err := e.audit.Write(entry, durable)
 	return err
 }
 

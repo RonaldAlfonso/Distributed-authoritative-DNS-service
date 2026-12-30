@@ -812,6 +812,39 @@ func TestSignedABodyThatIsTooLargeIs413BeforeAnythingIsRead(t *testing.T) {
 	}
 }
 
+func TestSignedAHeadThatCannotBeSignedIsAnsweredWithoutWaitingForTheBody(t *testing.T) {
+	// A client that cannot sign must not hold a worker for the whole timeout by sending its body slowly: what needs only the head (the
+	// three headers, their form, a known key) is checked before the body is read.
+	s := newSignedSetup(t)
+	body := make([]byte, 1000)
+	whole := admin.EncodeRequest("POST", "/v1/ops", "x", newClient(t, "nobody-1", secrets["root-1"]).signed(t, "POST", "/v1/ops", body,
+		s.now.Load()/1000, nil).headers, body)
+	heads := map[string][]byte{
+		"no headers":  []byte("POST /v1/ops HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n"),
+		"unknown key": whole[:len(whole)-len(body)],
+	}
+	for name, head := range heads {
+		t.Run(name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", s.e.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			started := time.Now()
+			if _, err := conn.Write(head); err != nil { // the head only: the 1000 bytes of the body never come
+				t.Fatal(err)
+			}
+			answer := readAll(conn, 5*time.Second)
+			if statusOf(answer) != 401 || time.Since(started) > 2*time.Second {
+				t.Fatalf("%v after %v: %q", statusOf(answer), time.Since(started), answer)
+			}
+		})
+	}
+	if len(s.node.admins) != 0 {
+		t.Fatal(s.node.admins)
+	}
+}
+
 // --- limits on failed requests (SEC-09) ---------------------------------------------------------------------------------------------
 
 // On Linux the whole of 127.0.0.0/8 is the loopback, so a client can send from 127.0.0.2.
@@ -844,6 +877,7 @@ func TestRateLimitAfterTwentyFailuresInAMinuteTheAddressIsRefusedAtOnce(t *testi
 }
 
 func TestRateLimitAHeadThatCannotBeReadCountsAsAFailure(t *testing.T) {
+	requireLoopbackAlias(t)
 	// What the server refuses before the handler is counted against the address, so a flood of heads that cost their sender nothing is
 	// blocked like a flood of bad signatures. The 429 that it then gets is not counted again.
 	s := newSignedSetup(t)
@@ -865,6 +899,7 @@ func TestRateLimitAHeadThatCannotBeReadCountsAsAFailure(t *testing.T) {
 }
 
 func TestRateLimitAGoodRequestFromAnotherAddressStillWorks(t *testing.T) {
+	requireLoopbackAlias(t)
 	s := newSignedSetup(t)
 	for i := 0; i < 20; i++ {
 		s.bad(t, "127.0.0.1")
@@ -937,7 +972,31 @@ func newAuditSetup(t *testing.T, auditor func(*calls) Auditor) *auditSetup {
 	return s
 }
 
-func TestAuditAReadIsNotFlushedAndEveryOtherOutcomeIs(t *testing.T) {
+func TestAuditTheRequestsOfABlockedAddressAreSampled(t *testing.T) {
+	// A refusal costs its sender nothing, so it must not cost the node an fsync on the disk of the Raft log, and the requests of an address
+	// that is blocked are recorded RefusalAuditPerSecond a second, as the refusals before the handler are, with a note of the rest.
+	s := newSignedSetup(t)
+	files := s.files
+	for i := 0; i < 300; i++ {
+		s.bad(t, "127.0.0.1") // 20 are 401, then the address is blocked and the rest are 429
+	}
+	data, _, err := files.Read(AuditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Count(string(data), "\n")
+	if lines != 20+RefusalAuditPerSecond { // the clock of the node does not move: one second
+		t.Fatal("records:", lines)
+	}
+	s.now.Add(1000)
+	s.bad(t, "127.0.0.1")
+	data, _, _ = files.Read(AuditPath)
+	if !strings.Contains(string(data), fmt.Sprintf("not_recorded_%d", 300-20-RefusalAuditPerSecond)) {
+		t.Fatal("no note of what was left out")
+	}
+}
+
+func TestAuditOnlyAWriteTheNodeTookIsFlushedAndReadsAndRefusalsWait(t *testing.T) {
 	s := newAuditSetup(t, nil)
 	if request(t, s.e, "GET", "/v1/status", nil, nil).status != 200 || request(t, s.e, "GET", "/v1/nothing", nil, nil).status != 404 {
 		t.Fatal("reads") // a read that was answered, whatever the answer
@@ -954,7 +1013,7 @@ func TestAuditAReadIsNotFlushedAndEveryOtherOutcomeIs(t *testing.T) {
 	if request(t, s.e, "POST", "/v1/ops", nil, []byte("not json")).status != 400 || request(t, s.e, "PUT", "/v1/ops", nil, nil).status != 405 {
 		t.Fatal("refusals")
 	}
-	if s.files.flushes() != 3 {
+	if s.files.flushes() != 1 { // a refusal changed nothing: its record waits for the next flush, as a read does
 		t.Fatal(s.files.log)
 	}
 	var outcomes []string

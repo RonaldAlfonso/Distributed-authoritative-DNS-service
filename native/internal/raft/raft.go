@@ -881,6 +881,10 @@ func (n *Node) onInstallSnapshot(now float64, src string, m InstallSnapshot) []S
 	if m.Offset != uint64(len(incoming.buffer)) {
 		return []Send{{src, SnapshotReply{n.Term, m.Index, uint64(len(incoming.buffer)), true}}} // not the chunk I wait for
 	}
+	if uint64(len(incoming.buffer))+uint64(len(m.Data)) > incoming.total { // more than the leader said it would send: start again
+		n.snapIn = nil
+		return []Send{{src, SnapshotReply{n.Term, m.Index, 0, false}}}
+	}
 	incoming.buffer = append(incoming.buffer, m.Data...)
 	if !m.Done {
 		return []Send{{src, SnapshotReply{n.Term, m.Index, uint64(len(incoming.buffer)), true}}}

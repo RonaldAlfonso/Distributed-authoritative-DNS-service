@@ -13,12 +13,15 @@ package transport
 //   - A peer that is down, slow or unreachable costs the sender at most ConnectTimeout per try, and a try is made at most once every
 //     Retry; in between the frames for that peer are dropped. The runtime gives each peer a goroutine and a bounded queue of its own, so
 //     one peer that does not answer delays no other peer and never the node loop.
-//   - A connection that the peer closed (it was restarted) is found before the frame is written: an idle connection is readable only when
-//     the peer closed it. The frame then goes on a new connection at once. Without this the first frame after a restart was written to a
+//   - A connection that the peer closed (it was restarted, or it closed a connection that stayed idle for IdleTimeout) is found before the
+//     frame is written: nothing is ever sent back on a connection, so a connection with anything to read was closed by the peer. The frame
+//     then goes on a new connection at once. Without this the first frame after a restart was written to a
 //     dead connection and lost, and an election reply is such a frame: it delayed an election by a whole election timeout. A write that
 //     fails or takes longer than SendTimeout closes the connection and the frame is sent once more on a new one; only when that fails too
 //     is it dropped.
-//   - A length above MaxFrame or of zero, a message that stops half way for ReadTimeout, and a connection above MaxConnections are closed.
+//   - A length above MaxFrame or of zero, a message that stops half way for ReadTimeout, a connection that sends nothing for IdleTimeout,
+//     and a connection above MaxConnections are closed. The idle limit keeps connections that never send a frame from holding the places
+//     of the peers forever; a peer whose connection was closed for it reconnects with its next frame.
 //   - Nothing ends a goroutine and nothing is lost: an accept that fails is counted and tried again after a wait that doubles up to a
 //     second, and every failure a handler caught goes to OnError.
 
@@ -28,6 +31,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"p18/internal/msg"
@@ -39,9 +43,12 @@ const (
 	ConnectTimeout = 500 * time.Millisecond
 	SendTimeout    = 2 * time.Second
 	ReadTimeout    = 10 * time.Second // for the rest of a message once its first byte has come
+	IdleTimeout    = 30 * time.Second // for the first byte of the next message: the leader's heartbeats come far more often
 	Retry          = 250 * time.Millisecond
 	MaxConnections = 64
 )
+
+var idleTimeout = IdleTimeout // a variable so that a test can shorten it
 
 // Sender is the sending side. Peers maps a node ID to the host:port of its PeerServer. It is used by one goroutine per peer.
 type Sender struct {
@@ -129,15 +136,27 @@ func (s *Sender) connect(dst, address string) net.Conn {
 	return conn
 }
 
-// usable says whether an idle connection is still open at the other end. Nothing is ever sent back on it, so if a read returns at once
-// (with data or with the end) the peer closed it or broke the protocol, and either way it is not to be used.
+// usable says whether an idle connection is still open at the other end. Nothing is ever sent back on it, so if there is anything to read
+// (data, or the end) the peer closed it or broke the protocol, and either way it is not to be used. The socket is asked at once, with a
+// peek that does not wait (MSG_PEEK|MSG_DONTWAIT): a read with a short deadline cost every frame the length of the deadline, which capped
+// a peer at under a thousand frames a second and added to every round of replication.
 func usable(conn net.Conn) bool {
-	conn.SetReadDeadline(time.Now().Add(time.Millisecond))
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		return true // not a socket (a test's connection): the write says whether it works
+	}
+	rawConn, err := tcp.SyscallConn()
+	if err != nil {
+		return false
+	}
+	alive := false
 	var one [1]byte
-	_, err := conn.Read(one[:])
-	conn.SetReadDeadline(time.Time{})
-	var ne net.Error
-	return err != nil && errors.As(err, &ne) && ne.Timeout()
+	err = rawConn.Read(func(fd uintptr) bool {
+		_, _, peekErr := syscall.Recvfrom(int(fd), one[:], syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
+		alive = errors.Is(peekErr, syscall.EAGAIN) || errors.Is(peekErr, syscall.EWOULDBLOCK) || errors.Is(peekErr, syscall.EINTR)
+		return true // done: never wait for the socket to become readable
+	})
+	return err == nil && alive
 }
 
 func (s *Sender) close(dst string, remember bool) {
@@ -301,8 +320,12 @@ func (p *PeerServer) serve(conn net.Conn) {
 	}()
 	var header [4]byte
 	for !p.stopping() {
-		conn.SetReadDeadline(time.Time{}) // a quiet peer is normal: heartbeats stop when the sender is cut off
+		conn.SetReadDeadline(time.Now().Add(idleTimeout)) // a quiet peer is normal for a while: heartbeats stop when the sender is cut off
 		if _, err := io.ReadFull(conn, header[:1]); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				p.count("closed_idle")
+			}
 			return
 		}
 		conn.SetReadDeadline(time.Now().Add(ReadTimeout))

@@ -13,6 +13,22 @@ from p18.core.masterfile import load_zone
 from p18.core.resolver import TYPE_ANY
 from p18.core.view import View
 
+
+def _has_address(address):
+    """On Linux the whole of 127.0.0.0/8 is the loopback; macOS has only 127.0.0.1 unless an alias is added."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.bind((address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+NEEDS_ALIAS = unittest.skipUnless(_has_address("127.0.0.2") and _has_address("127.5.5.5"),
+                                  "127.0.0.2 is not a loopback address of this machine (on macOS: sudo ifconfig lo0 alias 127.0.0.2)")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_frontend import VIEW, query, tcp_read, tcp_send, udp_ask
 
@@ -55,6 +71,7 @@ class Dns33HalfOpenTcp(unittest.TestCase):
         self.assertLess(slowest, 0.05, "slowest UDP answer took %.1f ms" % (slowest * 1000))
 
 
+@NEEDS_ALIAS
 class Dns34ReplySource(unittest.TestCase):
     def ask_address(self, bind_host, destination, queries=1, **options):
         frontend = DnsFrontend(bind_host, 0, lambda: VIEW, **options)

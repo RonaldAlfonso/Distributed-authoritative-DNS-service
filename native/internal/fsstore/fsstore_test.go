@@ -370,3 +370,26 @@ func TestTheStoreWritesAndRecoversOnTheRealDisk(t *testing.T) {
 		t.Fatal("the small segment size did not split the log:", segments)
 	}
 }
+
+func TestListWalksOnlyTheFolderOfThePrefixAndFindsTheSameFiles(t *testing.T) {
+	s := onDisk(t)
+	for _, path := range []string{"hardstate", "log/1.seg", "log/9.seg", "logbook", "snap/5.snap", "snap/7.snap.tmp", "deep/a/b/c"} {
+		if err := s.Append(path, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := map[string][]string{
+		"":         {"deep/a/b/c", "hardstate", "log/1.seg", "log/9.seg", "logbook", "snap/5.snap", "snap/7.snap.tmp"},
+		"log":      {"log/1.seg", "log/9.seg", "logbook"},
+		"log/":     {"log/1.seg", "log/9.seg"},
+		"log/9":    {"log/9.seg"},
+		"snap/":    {"snap/5.snap", "snap/7.snap.tmp"},
+		"deep/a/":  {"deep/a/b/c"},
+		"missing/": nil,
+	}
+	for prefix, want := range cases {
+		if got, err := s.List(prefix); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("List(%q) = %v, %v; want %v", prefix, got, err, want)
+		}
+	}
+}

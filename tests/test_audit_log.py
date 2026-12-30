@@ -205,6 +205,7 @@ class LazyFlushTest(unittest.TestCase):
         self.assertEqual(audit.check_chain(files.read(PATH)), audit.Report(2))
 
 
+@unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc to name what was synced")
 class RealFsyncTest(unittest.TestCase):
     """The same, counted in ``fsync`` calls on a real disk."""
 
