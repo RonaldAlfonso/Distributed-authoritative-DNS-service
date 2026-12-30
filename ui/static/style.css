@@ -13,7 +13,9 @@ h1 { margin: 0; font-size: 20px; }
 .chip.warn { border-color: var(--amber); color: var(--amber); }
 .chip.bad { border-color: var(--red); color: var(--red); }
 .conn { color: var(--muted); font-size: 12px; }
-main { display: grid; grid-template-columns: minmax(560px, 1.05fr) minmax(480px, 1fr); gap: 14px; padding: 14px; }
+main { display: grid; grid-template-columns: minmax(560px, 1.05fr) minmax(480px, 1fr); gap: 14px; padding: 14px; align-items: start; }
+/* el mapa queda a la vista mientras se baja por las tarjetas: cada una dice qué mirar en él */
+.left { position: sticky; top: 62px; max-height: calc(100vh - 70px); overflow: auto; }
 .panel { background: var(--panel); border: 1px solid #263452; border-radius: 12px; padding: 12px 14px; margin-bottom: 14px; }
 h3 { margin: 0 0 6px; font-size: 15px; }
 .hint, .note { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
@@ -68,7 +70,9 @@ button:disabled { opacity: .5; cursor: default; }
 .state.ok { color: var(--green); border-color: var(--green); }
 .state.failed, .state.cancelled { color: var(--red); border-color: var(--red); }
 .state.skipped { color: var(--muted); border-color: var(--muted); }
+.state.answered { color: var(--amber); border-color: var(--amber); }
 .error { color: var(--red); font-size: 13px; margin: 6px 0; }
+.blocked { color: var(--amber); font-size: 13px; margin: 6px 0; }
 .lab-nodes { display: grid; gap: 8px; }
 .labnode { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: var(--panel2); border-radius: 8px; padding: 6px 8px; }
 .labnode b { width: 34px; }
@@ -78,4 +82,4 @@ button:disabled { opacity: .5; cursor: default; }
 .job summary { cursor: pointer; display: flex; gap: 8px; align-items: center; }
 table.zone { width: 100%; border-collapse: collapse; font-size: 13px; font-family: Menlo, monospace; }
 table.zone td, table.zone th { border-bottom: 1px solid #263452; padding: 3px 6px; text-align: left; }
-@media (max-width: 1150px) { main { grid-template-columns: 1fr; } }
+@media (max-width: 1150px) { main { grid-template-columns: 1fr; } .left { position: static; max-height: none; overflow: visible; } }

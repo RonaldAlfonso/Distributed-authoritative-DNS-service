@@ -140,7 +140,15 @@ class CommandsTest(unittest.TestCase):
         op = commands.build_operation({"kind": "put_rrset", "zone": "x.test", "name": "www", "type": "TXT", "rdata": "a; rm -rf / $(x)"})
         command = commands.submit(S, [("n1", 8901)], "ui-1", op)
         self.assertIn("'", command.display)  # citado para el shell en lo que se muestra
-        self.assertEqual(json.loads(command.argv[-1])["rdata"], ["a; rm -rf / $(x)"])  # y un solo argumento en lo que se corre
+        self.assertEqual(json.loads(command.argv[-1])["rdata"], ['"a; rm -rf / $(x)"'])  # y un solo argumento en lo que se corre
+
+    def test_a_txt_typed_in_the_form_is_one_string(self):
+        rdata = lambda text: commands.build_operation({"kind": "put_rrset", "zone": "x.test", "name": "t", "type": "TXT", "rdata": text})["rdata"]
+        self.assertEqual(rdata("hola mundo"), ['"hola mundo"'])  # en un archivo de zona serían dos textos
+        self.assertEqual(rdata('"ya" "citado"'), ['"ya" "citado"'])  # quien cita sabe lo que escribe
+        self.assertEqual(rdata('a"b\\c'), ['"a\\"b\\\\c"'])
+        self.assertEqual(commands.build_operation({"kind": "put_rrset", "zone": "x.test", "name": "t", "type": "A", "rdata": "192.0.2.1"})["rdata"],
+                         ["192.0.2.1"])
 
     def test_sleep(self):
         self.assertEqual(commands.sleep(2).argv, ("sleep", "2"))

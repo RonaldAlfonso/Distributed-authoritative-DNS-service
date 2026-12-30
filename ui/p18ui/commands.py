@@ -179,7 +179,10 @@ def build_operation(form: dict) -> dict:
     if kind == "delete_rrset":
         return {"kind": kind, "zone": zone, "name": name, "type": rtype}
     ttl = integer(form.get("ttl", 60), "ttl", 1, 2**31 - 1)
-    return {"kind": kind, "zone": zone, "name": name, "type": rtype, "ttl": ttl, "rdata": values(form.get("rdata"), "data")}
+    rdata = values(form.get("rdata"), "data")
+    if rtype == "TXT":  # in a zone file "hola mundo" is two strings; who types it in the form means one, so it is quoted unless it already is
+        rdata = [item if item.startswith('"') else '"%s"' % item.replace("\\", "\\\\").replace('"', '\\"') for item in rdata]
+    return {"kind": kind, "zone": zone, "name": name, "type": rtype, "ttl": ttl, "rdata": rdata}
 
 
 # --- los comandos -------------------------------------------------------------------------------------------------------------------------------

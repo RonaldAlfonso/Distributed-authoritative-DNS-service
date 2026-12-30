@@ -21,6 +21,7 @@ KEEP_JOBS = 40
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 QUEUED, RUNNING, OK, FAILED, SKIPPED, CANCELLED = "queued", "running", "ok", "failed", "skipped", "cancelled"
+ANSWERED = "answered"  # an exit status in ok_codes other than 0: the service answered, and the answer was no (refused, rejected, not found)
 
 
 class Step:
@@ -131,8 +132,9 @@ class JobRunner:
                 self._touch()
                 continue
             self._run_step(job, step)
-            failed = step.state != OK
-        job.state = CANCELLED if job.cancel_requested else (FAILED if failed else OK)
+            failed = step.state not in (OK, ANSWERED)  # a "no" from the service is an answer: the next steps still run
+        answered = any(step.state == ANSWERED for step in job.steps)
+        job.state = CANCELLED if job.cancel_requested else (FAILED if failed else ANSWERED if answered else OK)
         self._touch()
 
     def _run_step(self, job: Job, step: Step) -> None:
@@ -167,7 +169,10 @@ class JobRunner:
             except ValueError:
                 step.result = None
         interrupted = job.cancel_requested and step.service
-        step.state = OK if proc.returncode in step.ok_codes or interrupted else FAILED
+        if interrupted or proc.returncode == 0:
+            step.state = OK
+        else:
+            step.state = ANSWERED if proc.returncode in step.ok_codes else FAILED
         self._touch()
         self._ended(step)
 

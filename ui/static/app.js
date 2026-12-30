@@ -14,6 +14,8 @@ const MSG = { AppendEntries: ["#fbbf24", 4], InstallSnapshot: ["#f472b6", 5], Pr
 
 let state = null, seq = 0, events = [], guide = null, positions = {}, particles = [], lastPoll = 0;
 const watched = new Map(); // job id -> callback de cuando cambia
+const shown = new Set();    // las tarjetas a la vista: su comando se recalcula cuando el grupo cambia
+let groupSignature = "";
 
 // --- utilidades -------------------------------------------------------------------------------------------------------------------------
 
@@ -60,6 +62,9 @@ async function poll() {
     if (data.group.seq < seq) { seq = data.group.seq; events = []; renderEvents(0); } // un grupo nuevo
     spawnMessages(before, data);
     render();
+    // una tarjeta decide su comando con el grupo de ese momento ("el líder", "el aislado"...): si el grupo cambió, las que se ven lo vuelven a pedir
+    const sig = data.group.deployed ? data.group.nodes.map(n => n.id + ":" + n.docker + ":" + (n.status ? n.status.role : "")).join() : "none";
+    if (sig !== groupSignature) { groupSignature = sig; for (const r of shown) if (!r.busy) r.preview(); }
     for (const [id, cb] of watched) {
       const job = data.jobs.find(j => j.id === id);
       if (job) cb(job);
@@ -81,8 +86,9 @@ function renderSummary() {
   if (!g.deployed) { box.append(el("span", { class: "chip warn" }, "no hay grupo desplegado: empieza por «Levantar el grupo»")); return; }
   const leaders = g.nodes.filter(n => n.status && n.status.role === "leader");
   const terms = g.nodes.filter(n => n.status).map(n => n.status.term);
-  const up = g.nodes.filter(n => n.docker === "running").length;
-  box.append(el("span", { class: "chip" }, g.nodes.length + " nodos · " + up + " corriendo"));
+  const up = g.nodes.filter(n => n.docker === "running").length;  // vivos y en la red: los que cuentan para la mayoría
+  const cut = g.nodes.filter(n => n.docker === "isolated" || n.docker === "paused").length;  // vivos, pero aislados o congelados
+  box.append(el("span", { class: "chip" }, g.nodes.length + " nodos · " + up + " en la red" + (cut ? " · " + cut + " aislado o congelado" : "")));
   box.append(el("span", { class: "chip " + (leaders.length === 1 ? "ok" : "bad") }, leaders.length === 1 ? "líder: " + leaders[0].id : (leaders.length ? "líderes: " + leaders.map(l => l.id).join(", ") : "sin líder")));
   if (terms.length) box.append(el("span", { class: "chip" }, "término " + Math.max(...terms)));
   const majority = Math.floor(g.nodes.length / 2) + 1;
@@ -129,6 +135,7 @@ function renderMap() {
       }
     }
   }
+  map.append(svg("g", { id: "particles" }));  // los mensajes, debajo de los nodos: entran al círculo y no tapan su texto
   // el administrador
   const [ax, ay] = positions.__admin;
   map.append(svg("rect", { x: ax - 55, y: ay - 18, width: 110, height: 36, rx: 9, fill: "#2a1f3a", stroke: "#f472b6" }));
@@ -157,7 +164,6 @@ function renderMap() {
     if (n.docker === "isolated") grp.append(svg("circle", { cx: x, cy: y, r: 56, fill: "none", stroke: "#fbbf24", "stroke-width": 2, "stroke-dasharray": "4 5" }));
     map.append(grp);
   }
-  map.append(svg("g", { id: "particles" }));
 }
 
 // Los mensajes: de los contadores que subieron desde la lectura anterior, con el destino deducido del rol.
@@ -259,14 +265,14 @@ function runner(action, getParams, opts = {}) {
       const p = await api("/api/preview", { action, params: getParams() });
       cmds.replaceChildren(...p.steps.map(s => el("div", { class: "cmd" }, el("span", { class: "lbl" }, s.label), s.command)));
       run.disabled = false;
-    } catch (e) { cmds.replaceChildren(); err.textContent = e.message; run.disabled = true; }
+    } catch (e) { cmds.replaceChildren(); err.className = "blocked"; err.textContent = e.message; run.disabled = true; }  // por qué ahora no se puede: un aviso, no un fallo
   }
   run.addEventListener("click", async () => {
-    err.textContent = ""; run.disabled = true;
+    err.textContent = ""; err.className = "error"; run.disabled = true; box.busy = true;
     try {
       const { job } = await api("/api/run", { action, params: getParams() });
-      follow(job, out, () => { run.disabled = false; if (opts.onDone) opts.onDone(); });
-    } catch (e) { err.textContent = e.message; run.disabled = false; }
+      follow(job, out, () => { run.disabled = false; box.busy = false; if (opts.onDone) opts.onDone(); });
+    } catch (e) { err.textContent = e.message; run.disabled = false; box.busy = false; }
   });
   refresh.addEventListener("click", preview);
   box.append(cmds, err, el("div", { class: "form" }, refresh, run), out);
@@ -274,13 +280,23 @@ function runner(action, getParams, opts = {}) {
   return box;
 }
 
+// el estado de un paso, en palabras: "answered" es una respuesta del servicio que dice que no, y se nombra con lo que dijo
+function stateName(s) {
+  if (s.state !== "answered") return s.state;
+  return (s.result && s.result.status) || "respondió que no";
+}
+
+function emptyOutput(state) {
+  return { queued: "en cola…", running: "…", skipped: "(no se corrió)", cancelled: "(cancelado)" }[state] || "(sin salida)";
+}
+
 function follow(jobId, out, done) {
   async function show() {
     try {
       const job = await api("/api/jobs/" + jobId);
       out.replaceChildren(...job.steps.map(s => el("div", {},
-        el("div", {}, el("span", { class: "state " + s.state }, s.state), " ", s.label, s.returncode !== null ? " · código " + s.returncode : ""),
-        el("div", { class: "out" }, (s.lines && s.lines.length ? s.lines.join("\n") : (s.state === "queued" ? "en cola…" : s.state === "skipped" ? "(no se corrió)" : "…"))))));
+        el("div", {}, el("span", { class: "state " + s.state }, stateName(s)), " ", s.label, s.returncode !== null ? " · código " + s.returncode : ""),
+        el("div", { class: "out" }, (s.lines && s.lines.length ? s.lines.join("\n") : emptyOutput(s.state))))));
       if (job.state === "running" || job.state === "queued") setTimeout(show, 500); else { watched.delete(jobId); done && done(job); }
     } catch (e) { out.textContent = e.message; done && done(); }
   }
@@ -318,7 +334,9 @@ function cardView(card) {
   node.append(...[el("h4", {}, card.title), ...card.body.map(p => el("p", {}, p)), card.fields.length ? fields : null,
     el("div", { class: "watch" }, el("b", {}, "Qué mirar: "), card.watch), r].filter(Boolean));
   // la vista previa se pide cuando la tarjeta se ve, y otra vez al volver a ella (el líder puede haber cambiado)
-  const io = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) r.preview(); });
+  const io = new IntersectionObserver(entries => {
+    if (entries.some(e => e.isIntersecting)) { shown.add(r); r.preview(); } else shown.delete(r);
+  });
   io.observe(node);
   return node;
 }
@@ -393,8 +411,8 @@ function renderJobs() {
   if (!state.jobs.length) { box.replaceChildren(el("p", { class: "empty" }, "Todavía no se corrió nada.")); return; }
   box.replaceChildren(...state.jobs.map(j => {
     const out = el("div", {});
-    const det = el("details", { class: "job" }, el("summary", {}, el("span", { class: "state " + j.state }, j.state), j.label),
-      ...j.steps.map(s => el("div", { class: "cmd" }, el("span", { class: "lbl" }, s.label + " · " + s.state + (s.returncode !== null ? " · código " + s.returncode : "")), s.command)), out);
+    const det = el("details", { class: "job" }, el("summary", {}, el("span", { class: "state " + j.state }, j.state === "answered" ? "respondió que no" : j.state), j.label),
+      ...j.steps.map(s => el("div", { class: "cmd" }, el("span", { class: "lbl" }, s.label + " · " + stateName(s) + (s.returncode !== null ? " · código " + s.returncode : "")), s.command)), out);
     det.addEventListener("toggle", () => { if (det.open) follow(j.id, out); });
     return det;
   }));
