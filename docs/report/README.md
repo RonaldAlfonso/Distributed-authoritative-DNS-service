@@ -39,4 +39,6 @@ The report cites evidence that a reader can run. The main pieces:
 [Component map](../architecture/component-map.md) (every component and its Go package) ·
 [Node process](../architecture/node-process.md) (the interface of a node) ·
 [Operations](../operations.md) (how to run the group) ·
-[Phase 2 plan](../phase2-plan.md)
+[Phase 2 plan](../phase2-plan.md) ·
+[Fault campaign](../testing/campaign.md) (Phase 3: a record for each fault, on the Go node) ·
+[Ray and native compared](../testing/comparison.md) (the same experiments on both)

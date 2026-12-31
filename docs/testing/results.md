@@ -448,3 +448,133 @@ memory; Go 1.27.5; Python 3.12.16 for the harness. Load average 2.8 at the start
   through the failover client, tried its own node (down), the others (naming the dead leader) and the dead leader, and was accepted once by
   the new leader, about 1.8 s after it was sent.
 
+## The campaign on the Go node, 2026-12-30
+
+The fault and workload campaign of Phase 3 (`docs/testing/campaign.md` gives each experiment its record): every scenario file three
+times at level 3, then EXP-1 to EXP-7, on processes of the Go node (`native/bin/p18-node`), judged by the same harness as before.
+
+    cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
+    export PYTHONPATH=src P18_NODE_COMMAND=native/bin/p18-node
+    python3 -m p18.adapters.scenario_cli --level 3 --repeat 3 --node-command native/bin/p18-node docs/testing/scenarios/*.json
+    python3 -m p18.adapters.experiments exp4 --level 3 --runs 10 --nodes 3,5          # and exp1, exp2, exp5, exp3, exp6, exp7 as below
+
+**Conditions.** The node of `main` at `026185c` (the runs were made from `237385e`, which changes only the console in `ui/`). macOS 26.6
+on arm64, 10 cores, 24 GB of memory; Go 1.27.5; Python 3.12.16 for the harness and the clients. One machine, so one failure domain.
+The load average of each section is in it.
+
+**The scenarios.** 34 files at level 3, 3 runs each: 101 of 102 runs passed. The run that failed is explained in the notes; with the window
+of its check widened, SC-05a passed 10 of 10 at level 3 and 20 of 20 on the simulator.
+
+| Result | Scenarios |
+|--------|-----------|
+| 3 of 3 | SC-00, SC-01, SC-02, SC-03, SC-03b, SC-04, SC-05b, SC-05c, SC-06, SC-07a, SC-07b, SC-07e, SC-07f, SC-07g, SC-07h, SC-08a, SC-08b, SC-09a to SC-09e, SC-10, SC-11a, SC-11b, SC-12a, SC-12b, SC-13a, SC-13b, SC-14a, SC-14b, SC-15, SC-16 |
+| 2 of 3, then 10 of 10 | SC-05a (a check that sampled nothing: see the notes) |
+| Not at level 3 | SC-07c and SC-07d: points of a write that exist only in the simulator |
+
+### EXP-4 on the processes of the service, 2026-12-30
+
+| Nodes | Runs | Kills of the leader | No leader again | Time without a Fresh leader p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|
+| 3 | 10 | 50 | 0 | 1324 / 1905 / 1936 / 1936 | 2500 ms | yes |
+| 5 | 10 | 50 | 0 | 1255 / 1516 / 1612 / 1612 | 2500 ms | yes |
+
+Question: How long is there no leader? Commit `237385e5b8`, Python 3.12.16, macOS-26.6-arm64-arm-64bit, load average 2.0, 1.6, 1.8.
+
+### EXP-1 on the processes of the service, 2026-12-30
+
+| Nodes | Load | Runs | Changes seen | Never visible | Per node p50 / p95 / p99 / max (ms) | Visible on every node p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|---|---|
+| 3 | idle | 3 | 513 | 0 | 27 / 103 / 106 / 122 | 61 / 104 / 113 / 122 | 500 ms | yes |
+| 3 | burst | 3 | 180 | 0 | 0 / 35 / 71 / 74 | 7 / 44 / 74 / 74 | 2000 ms | yes |
+| 5 | idle | 3 | 855 | 0 | 41 / 102 / 117 / 120 | 59 / 105 / 118 / 120 | 500 ms | yes |
+| 5 | burst | 3 | 300 | 0 | 13 / 40 / 46 / 60 | 24 / 44 / 60 / 60 | 2000 ms | yes |
+
+Question: How long from Accepted to visible? Commit `237385e5b8`, Python 3.12.16, macOS-26.6-arm64-arm-64bit, load average 2.4, 1.9, 1.8. Each run lasts 30 s.
+
+### EXP-2 on the processes of the service, 2026-12-30
+
+| Scenario | Runs | Answers by class (every node) | Authoritative or stale until W after the fault | Authoritative or stale on the majority side | Missing on the majority side | SERVFAIL before expiry | Pass |
+|---|---|---|---|---|---|---|---|
+| sc-02-leader-crash | 3 | authoritative 4711, stale 585 | 100.00% | 100.00% | 0 | 0 | yes |
+| sc-05a-minority-with-old-leader | 3 | authoritative 22825, servfail 2288, stale 3960 | 100.00% | 100.00% | 3 | 0 | yes |
+| sc-05b-minority-without-leader | 3 | authoritative 23696, servfail 2271, stale 2990 | 100.00% | 100.00% | 1 | 0 | yes |
+| sc-05c-three-nodes-two-and-one | 3 | authoritative 14745, servfail 1145, stale 1493 | 100.00% | 100.00% | 0 | 0 | yes |
+
+Question: How available are answers during failures? Commit `237385e5b8`, Python 3.12.16, macOS-26.6-arm64-arm-64bit, load average 3.2, 2.6, 2.2.
+
+### EXP-5 on the processes of the service, 2026-12-30
+
+| Scenario | Runs | Stale answers | Age of the data p50 / p95 / p99 / max (ms) | Limit | Pass |
+|---|---|---|---|---|---|
+| sc-05a-minority-with-old-leader | 3 | 772 | 462 / 3362 / 3615 / 3717 | 5500 ms | yes |
+| sc-05b-minority-without-leader | 3 | 597 | 2655 / 4863 / 5063 / 5160 | 5500 ms | yes |
+| sc-05c-three-nodes-two-and-one | 3 | 298 | 2668 / 4916 / 5139 / 5239 | 5500 ms | yes |
+
+Question: How old can a stale answer be? Commit `237385e5b8`, Python 3.12.16, macOS-26.6-arm64-arm-64bit, load average 3.0, 2.5, 2.2.
+
+### EXP-3 on the processes of the service, 2026-12-30
+
+| Entries | Away | Reads | Runs | Never fresh | Restart to Fresh p50 / p95 / p99 / max (ms) | Limit p99 | Pass |
+|---|---|---|---|---|---|---|---|
+| 100 | 2 s | the whole log | 3 | 0 | 386 / 386 / 386 / 386 | 4000 ms | yes |
+| 100 | 2 s | a snapshot and the log after it | 3 | 0 | 374 / 376 / 376 / 376 | 4000 ms | yes |
+| 100 | 10 s | the whole log | 3 | 0 | 286 / 374 / 374 / 374 | 4000 ms | yes |
+| 100 | 10 s | a snapshot and the log after it | 3 | 0 | 242 / 264 / 264 / 264 | 4000 ms | yes |
+| 1000 | 2 s | the whole log | 3 | 0 | 319 / 380 / 380 / 380 | 4000 ms | yes |
+| 1000 | 2 s | a snapshot and the log after it | 3 | 0 | 301 / 320 / 320 / 320 | 4000 ms | yes |
+| 1000 | 10 s | the whole log | 3 | 0 | 238 / 241 / 241 / 241 | 4000 ms | yes |
+| 1000 | 10 s | a snapshot and the log after it | 3 | 0 | 290 / 325 / 325 / 325 | 4000 ms | yes |
+| 10000 | 2 s | the whole log | 3 | 0 | 382 / 400 / 400 / 400 | reported | yes |
+| 10000 | 2 s | a snapshot and the log after it | 3 | 0 | 302 / 348 / 348 / 348 | reported | yes |
+| 10000 | 10 s | the whole log | 3 | 0 | 330 / 471 / 471 / 471 | reported | yes |
+| 10000 | 10 s | a snapshot and the log after it | 3 | 0 | 294 / 313 / 313 / 313 | reported | yes |
+
+Question: How long does recovery take? Commit `237385e5b8`, Python 3.12.16, macOS-26.6-arm64-arm-64bit, load average 2.6, 2.4, 2.2.
+
+### EXP-6 on the processes of the service, 2026-12-30
+
+| In flight | Writes | Runs | Accepted in each run | Refused by the limit of the leader | Writes per second (median / best of the runs) | Latency of a write, p50 of the runs (median / max, ms) | Latency p99 of the runs (median / max, ms) |
+|---|---|---|---|---|---|---|---|
+| 1 | 1000 | 1 | 1000 | 0 | 63 / 63 | 15.9 / 15.9 | 30.9 / 30.9 |
+| 4 | 1000 | 1 | 1000 | 0 | 88 / 88 | 45.2 / 45.2 | 66.1 / 66.1 |
+| 16 | 1000 | 1 | 1000 | 0 | 126 / 126 | 126.1 / 126.1 | 172.0 / 172.0 |
+
+Question: What does administration cost? Commit `237385e5b8`, Python 3.12.16, macOS-26.6-arm64-arm-64bit, load average 2.1, 2.3, 2.2. Limit of the leader: 100 writes a second.
+
+### EXP-7 on the processes of the service, 2026-12-30
+
+| Rate asked | Achieved | Answered | REFUSED | SERVFAIL | Malformed | p50 (ms) | p99 (ms) | Max (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 500 /s | 500 /s | 100.0% | 0 | 0 | 0 | 0.13 | 0.17 | 0.41 |
+| 1000 /s | 1000 /s | 100.0% | 0 | 0 | 0 | 0.13 | 0.15 | 0.43 |
+| 2000 /s | 2000 /s | 100.0% | 0 | 0 | 0 | 0.13 | 0.23 | 0.60 |
+| 4000 /s | 4000 /s | 100.0% | 0 | 0 | 0 | 0.20 | 0.25 | 0.73 |
+| 8000 /s | 7997 /s | 100.0% | 0 | 0 | 0 | 0.27 | 0.52 | 5.34 |
+| 16000 /s | 15998 /s | 100.0% | 0 | 0 | 0 | 0.16 | 0.32 | 1.09 |
+
+Question: What does one node serve? Commit `237385e5b8`, Python 3.12.16, macOS-26.6-arm64-arm-64bit, load average 1.3, 2.1, 2.1.
+
+## Notes on the runs of 2026-12-30
+
+- **SC-05a, run 3 of 3.** Every invariant and every other check passed; the check `regime not fresh` on the old leader between 3400 and
+  3900 ms found no sample. At level 3 a window in which something must hold shrinks by 200 ms at both ends (the scenario README), so this
+  one was 3600 to 3700 ms, 100 ms, while the observer samples the status about every 103 ms: the samples fell at 3599 and 3702 ms. Both
+  said what the check asks: the old leader was Stale from 3288 ms and a follower from 3804 ms. The window now ends at 4400 ms (the old
+  leader stays not Fresh until the heal at 12 000 ms), which leaves 600 ms after the shrink; the start, the bound that matters (not Fresh
+  within 400 ms of the partition), is unchanged. No other scenario has a window that a shrink can leave shorter than one sample.
+- **EXP-6 is slower than on Ray, and the disk is why.** One writer gets 63 writes a second on the Go node here and got 211 on the Python
+  node on Ray (2026-11-30). On macOS Go's `File.Sync` is `fcntl(F_FULLFSYNC)`, which empties the cache of the drive; Python's `os.fsync`
+  and a plain `fsync` do not. Measured on this machine with 200 appends of one line: `File.Sync` 3.96 ms each, plain `fsync` 0.05 ms,
+  Python's `os.fsync` 0.03 ms. An accepted write waits for the log of the leader, the log of a follower and the audit record, so about
+  16 ms at p50. The Ray numbers were taken on Linux, where `fsync` is the call that both languages make. So the Go node on macOS pays
+  for a stronger durability than the Python node did there; the numbers measure the disk call, not the language. With 1000 writes and the
+  burst of 1000 of the limit, no write was refused.
+- **EXP-7.** One node answers 16 000 queries a second, all of them, p99 0.32 ms at that rate (the Python node on Ray: 4.36 ms, on another
+  machine).
+- **EXP-3.** Restart to Fresh is 0.24 to 0.47 s, for logs of 100, 1000 and 10 000 entries, with or without a snapshot (the Python node on
+  Ray: 0.52 to 0.83 s for up to 1000 entries).
+- **EXP-4.** 100 kills of the leader, 50 on 3 nodes and 50 on 5: the worst time without a Fresh leader is 1.94 s, under the 2.5 s of the
+  plan. Most of it is the election timeout (DS-02); the process itself is not part of it, since the others elect a leader while the old
+  one is dead.
+- **EXP-1, EXP-2 and EXP-5** pass every row, with the same shape as on Ray: a change is visible on every node within 122 ms at most, the
+  majority side always answers, and the oldest Stale answer is 5.24 s old (W is 5 s, the limit W plus 500 ms).
