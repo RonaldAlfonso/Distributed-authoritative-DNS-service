@@ -11,7 +11,7 @@ from dataclasses import replace
 from p18.core.codec import A, TYPE_A
 from p18.core.node import AdminOutcome
 from p18.core.scenario import FAULT_IDS, parse_scenario
-from p18.core.scenario_judge import invariants
+from p18.core.scenario_judge import History, invariants
 from p18.core.resolver import TYPE_ANY
 
 SCENARIOS = Path(__file__).resolve().parent.parent / "docs" / "testing" / "scenarios"
@@ -314,6 +314,36 @@ class TheScenarioAssertionsHaveTeeth(unittest.TestCase):
             {"check": "answers", "node": "$follower", "from": 3500, "to": 8000, "name": "www.other.test.", "qtype": 1, "min": 1}]
         report = run_scenario(parse_scenario(obj)[0])
         self.assertIn("answers", self.failed_checks(report))  # nobody asked about it: the check cannot pass by being silent
+
+
+class StaleBoundOnTheNodesOwnClockTest(unittest.TestCase):
+    """INV-6 counts W on the clock of the node that answered: a clock slowed by a drift fault stretches W in real time, and no more."""
+
+    def history(self, age_ms, faults=()):
+        def sample(t, index):
+            return {"t": t, "nodes": {"n1": {"commit": index, "applied": index, "digests": [["example.test.", index, "x"]]}}}
+        query = {"t": 1000 + age_ms, "node": "n0", "serial": 5, "regime": "stale", "qtype": TYPE_A, "name": "a.example.test.", "rcode": 0,
+                 "aa": True, "answers": [], "ede": None, "divergent": False}
+        return History("drift", 20000, 5000, "example.test.", ("n0", "n1"), samples=[sample(0, 5), sample(1000, 6)], queries=[query],
+                       faults=list(faults))
+
+    def inv6(self, h):
+        return [v for v in invariants(h).get("INV-6", [])]
+
+    def test_without_drift_the_bound_is_w_plus_the_slack(self):
+        self.assertEqual(self.inv6(self.history(4400)), [])
+        self.assertTrue(self.inv6(self.history(6000)))
+
+    def test_a_slow_clock_stretches_the_bound_by_its_rate(self):
+        slow = [{"t": 0, "do": "drift", "node": "n0", "rate": 0.8}]
+        self.assertEqual(self.inv6(self.history(6000, slow)), [])  # 5000 / 0.8 + 500 = 6750
+        self.assertTrue(self.inv6(self.history(8000, slow)))
+
+    def test_only_the_clock_of_the_node_that_answered_counts(self):
+        self.assertTrue(self.inv6(self.history(6000, [{"t": 0, "do": "drift", "node": "n1", "rate": 0.8}])))
+
+    def test_a_fast_clock_does_not_shorten_the_bound(self):
+        self.assertEqual(self.inv6(self.history(4400, [{"t": 0, "do": "drift", "node": "n0", "rate": 1.25}])), [])
 
 
 class TheInvariantsHaveTeeth(unittest.TestCase):

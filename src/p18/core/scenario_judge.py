@@ -256,16 +256,34 @@ class _Committed:
 
 def _inv6_serial_freshness(h: History, add) -> None:
     """A node that is Fresh answers with a serial at least as new as the newest one committed more than 500 ms earlier;
-    a Stale node, more than W + 500 ms earlier. "Committed" is read from the samples, so it is never later than it really was."""
+    a Stale node, more than W + 500 ms earlier. "Committed" is read from the samples, so it is never later than it really was.
+
+    W is counted on the node's own clock (every timer of a node is, docs/report/5-failures.md), so while a ``drift`` fault makes that clock
+    run at rate r < 1, W lasts W / r of real time: the Stale bound is stretched by the slowest rate the node had in the time W can span."""
     known = _Committed(h)
     for q in h.queries:
         if q["serial"] is None or q["regime"] not in ("fresh", "stale"):
             continue
-        slack = SLACK_MS if q["regime"] == "fresh" else h.stale_window_ms + SLACK_MS
+        if q["regime"] == "fresh":
+            slack = SLACK_MS
+        else:
+            rate = _slowest_clock(h, q["node"], q["t"] - 2 * h.stale_window_ms - SLACK_MS, q["t"])  # a drift rate is at least 0.5
+            slack = int(h.stale_window_ms / rate) + SLACK_MS
         needed = known.version_after(h.zone, known.index_at(q["t"] - slack))
         if needed is not None and q["serial"] < needed % SERIAL_MOD:
             add("INV-6", "t=%.0f %s answered serial %d in regime %s, but %d was committed more than %d ms earlier"
                 % (q["t"], q["node"], q["serial"], q["regime"], needed, slack))
+
+
+def _slowest_clock(h: History, node: str, start: float, end: float) -> float:
+    """The lowest rate the clock of ``node`` ran at between ``start`` and ``end``, from the ``drift`` faults (1.0 when none slowed it)."""
+    rate, lowest = 1.0, None
+    for f in sorted((f for f in h.faults if f.get("do") == "drift" and "skipped" not in f and h.node(f["node"]) == node), key=lambda f: f["t"]):
+        if f["t"] <= start:
+            rate = f["rate"]
+        elif f["t"] <= end:
+            lowest = min(lowest if lowest is not None else rate, f["rate"])
+    return min(1.0, rate, rate if lowest is None else lowest)
 
 
 def _inv7_leaders(h: History, add) -> None:

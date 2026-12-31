@@ -148,6 +148,7 @@ class NodeRuntime:
             faults.on_error = self.report_error
         self._core = nodemod.NodeCore(config, storage, rand or (lambda lo, hi: random.randint(lo, hi)), self._sink, restored, state, last_current_ms)
         self._inbox: queue.Queue = queue.Queue(maxsize=inbox_size)
+        self._held = None  # a frame taken from the inbox and kept for the next turn: it arrived after the time the tick of its turn ran at
         self._admin_inbox: queue.Queue = queue.Queue(maxsize=_ADMIN_QUEUE)
         self._tick_ms = tick_ms
         self._files = None  # the files of the node, set by ``recover``: they may keep the metrics of the disk
@@ -431,18 +432,16 @@ class NodeRuntime:
                 continue
             now = self._clock()
             wait = max(0.0, next_tick - now) / 1000.0
-            try:
-                frame = self._inbox.get(timeout=min(wait, 0.05))
-            except queue.Empty:
-                frame = None
+            if self._held is not None:  # the frame kept from the last turn goes before any newer one
+                frame, self._held = self._held, None
+            else:
+                try:
+                    frame = self._inbox.get(timeout=min(wait, 0.05))
+                except queue.Empty:
+                    frame = None
             if frame is not None:
                 self._handle_frame(frame)
-                for _ in range(63):  # a burst is taken together, but the tick must not starve
-                    try:
-                        frame = self._inbox.get_nowait()
-                    except queue.Empty:
-                        break
-                    self._handle_frame(frame)
+                self._take_frames(self._clock())
             waiting = []  # the administrative requests found together: one batch, so one write of the log and one frame to each peer
             for _ in range(32):
                 try:
@@ -469,6 +468,23 @@ class NodeRuntime:
                 self._last_now = max(self._last_now, now)
                 self._do(self._core.handle(nodemod.Tick(now, self._wall())))
                 next_tick = max(next_tick + self._tick_ms, now)
+
+    def _take_frames(self, until: float) -> None:
+        """The frames that wait: 63 more in the turn, and past that every frame that arrived by ``until``, the time the requests and the tick of
+        the turn are about to run at. A node that wakes from a pause finds more than one turn's worth, and a frame left for a later turn would be
+        handled after the tick, so with its time: a heartbeat that waited would give a lease from now with an old commit (SC-11c, INV-6). The
+        first frame that arrived later is kept for the next turn, so the tick does not starve under a stream of frames."""
+        taken = 1
+        while not (self.faults is not None and self.faults.paused):
+            try:
+                frame = self._inbox.get_nowait()
+            except queue.Empty:
+                return
+            if taken >= 64 and frame[0] > until:
+                self._held = frame
+                return
+            self._handle_frame(frame)
+            taken += 1
 
     def _take_admin(self, waiting: list) -> None:
         """Give the core the administrative requests collected so far, as one batch (``nodemod.AdminBatch``)."""

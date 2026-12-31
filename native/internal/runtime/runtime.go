@@ -116,6 +116,7 @@ type Runtime struct {
 	faults   *faults.Faults
 	tickMs   float64
 	inbox    chan arrival
+	held     *arrival // a frame taken from the inbox and kept for the next turn: it arrived after the time the tick of this turn runs at
 	admin    chan any
 	out      map[string]*outbound
 	dns      *dnsserver.Server
@@ -642,13 +643,17 @@ func (r *Runtime) loop() {
 			continue
 		}
 		wait := time.Duration(max(0, min(nextTick-r.clock(), 50)) * float64(time.Millisecond))
+		inbox := r.inbox
+		if r.held != nil { // the frame kept from the last turn goes before any newer one: do not wait, and do not take from the inbox here
+			wait, inbox = 0, nil
+		}
 		timer.Reset(wait)
 		var first any
 		framesTaken := 0
 		select {
 		case <-r.stopCh:
 			return
-		case a := <-r.inbox:
+		case a := <-inbox:
 			if !r.holdWhilePaused() {
 				return
 			}
@@ -673,8 +678,11 @@ func (r *Runtime) loop() {
 		// Every turn takes the frames that wait before the requests and the tick, whichever woke the loop, as runtime.py does. A select picks
 		// at random among the channels that are ready, so without this a tick could come first: it moves the core's clock to now, and a
 		// heartbeat that waited behind it would then be handled as if it had just arrived, giving a lease that runs from now while the commit it
-		// announces is old. On a follower whose disk is slow that is a Fresh answer behind the commit (SC-13b, INV-6).
-		r.takeFrames(framesTaken)
+		// announces is old. On a follower whose disk is slow that is a Fresh answer behind the commit (SC-13b, INV-6). For the same reason
+		// every frame that arrived before the time the tick and the requests of this turn run at is taken first, past FramesPerTurn if it
+		// must: a node that wakes from a pause finds more than that waiting, and the ones left for a later turn would be handled after
+		// the tick, so with that time (SC-11c).
+		r.takeFrames(framesTaken, r.clock())
 		r.takeRequests(first)
 		if now := r.clock(); now >= nextTick {
 			r.lastNow = max(r.lastNow, now)
@@ -765,19 +773,29 @@ func (r *Runtime) takeAdmin(waiting *[]node.AdminRequest) {
 
 // handleFrame hands the core a frame with the time it arrived, but never earlier than the last event the core saw: its clock does not
 // go back.
-// takeFrames handles the frames that wait, up to FramesPerTurn in the turn counting the taken ones already handled.
-func (r *Runtime) takeFrames(taken int) {
-	for ; taken < FramesPerTurn; taken++ {
+// takeFrames handles the frames that wait: up to FramesPerTurn in the turn, counting the taken ones already handled, and past that every
+// frame that arrived by until. The first one that arrived later is kept for the next turn, so the tick does not starve under a stream of
+// frames and none is handled out of order.
+func (r *Runtime) takeFrames(taken int, until float64) {
+	for ; ; taken++ {
 		if r.faults != nil && r.faults.Paused() {
 			return // a node paused since the loop woke: the frames wait in the inbox, as in a stopped process
 		}
-		select {
-		case a := <-r.inbox:
-			r.handleFrame(a)
-			continue
-		default:
+		var a arrival
+		if r.held != nil {
+			a, r.held = *r.held, nil
+		} else {
+			select {
+			case a = <-r.inbox:
+			default:
+				return
+			}
 		}
-		return
+		if taken >= FramesPerTurn && a.at > until {
+			r.held = &a
+			return
+		}
+		r.handleFrame(a)
 	}
 }
 

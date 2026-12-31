@@ -461,6 +461,48 @@ func TestTheFramesThatWaitAreTakenBeforeTheRequestsOfTheTurn(t *testing.T) {
 	}
 }
 
+// TestABacklogLongerThanOneTurnIsTakenBeforeTheRequestsOfTheTurn: a node that wakes from a long pause finds more frames than FramesPerTurn.
+// Every frame that arrived before the turn is still handed to the core before the request and the tick of that turn; the ones left for a
+// later turn would be handled after the tick, so with its time: a heartbeat that waited would give a lease from now with an old commit
+// (SC-11c, INV-6).
+func TestABacklogLongerThanOneTurnIsTakenBeforeTheRequestsOfTheTurn(t *testing.T) {
+	injected := faults.New(MonotonicMs, 1)
+	rt := idle(t, Options{Faults: injected})
+	if err := rt.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+	dropped := func(core *node.Core) any {
+		total := 0
+		for key, value := range core.Counters() {
+			if strings.HasPrefix(key, "frame_dropped") {
+				total += value
+			}
+		}
+		return total
+	}
+	base, _ := rt.InLoop(dropped, 2*time.Second)
+	const frames = 3 * FramesPerTurn
+	for round := 0; round < 5; round++ {
+		injected.Apply(map[string]any{"do": "pause"}, nil)
+		time.Sleep(20 * time.Millisecond)
+		for i := 0; i < frames; i++ {
+			rt.Deliver([]byte("not a frame"))
+		}
+		result := make(chan any, 1)
+		go func() {
+			seen, _ := rt.InLoop(dropped, 5*time.Second)
+			result <- seen
+		}()
+		time.Sleep(20 * time.Millisecond)
+		injected.Apply(map[string]any{"do": "resume"}, nil)
+		want := base.(int) + (round+1)*frames
+		if seen := (<-result).(int); seen != want {
+			t.Fatalf("round %d: the request saw %d frames dropped, want %d: frames that waited were left for after it", round, seen, want)
+		}
+	}
+}
+
 func TestDeliverNeverBlocksAndAFullInboxDropsTheNewest(t *testing.T) {
 	rt := idle(t, Options{InboxSize: 2})
 	done := make(chan struct{})
