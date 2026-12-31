@@ -13,7 +13,7 @@ function CodeBlock(el)
     lines = lines + 1
   end
   local body = "\\begin{verbatim}\n" .. el.text .. "\n\\end{verbatim}"
-  if width > WIDE_CODE and lines >= 10 then
+  if width > 125 then
     -- A wide diagram gets a landscape page of its own.
     return raw("\\begin{landscape}\\begingroup\\fontsize{7}{8}\\selectfont\n" .. body .. "\n\\endgroup\\end{landscape}")
   end
@@ -77,8 +77,8 @@ end
 function Para(el)
   -- A paragraph that is only an image is a figure across the text width.
   if #el.content == 1 and el.content[1].t == "Image" then
-    return raw("\\begin{figure}[htbp]\\centering\\includegraphics[width=\\textwidth,height=0.62\\textheight,keepaspectratio]{"
-      .. el.content[1].src .. "}\\end{figure}")
+    return raw("\\par\\smallskip\\noindent\\begin{minipage}{\\textwidth}\\centering\\includegraphics[width=\\textwidth,height=0.40\\textheight,keepaspectratio]{"
+      .. el.content[1].src .. "}\\end{minipage}\\par\\smallskip")
   end
 end
 
