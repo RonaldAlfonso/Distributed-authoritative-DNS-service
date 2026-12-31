@@ -1,13 +1,22 @@
 # 1. Servicio y garantías
 
 Esta sección resume el [contrato de comportamiento](../architecture/behavioral-contract.md): clientes, operaciones y resultados prometidos. El
-servicio en Go lo cumple igual que el prototipo con Ray.
+servicio en Go lo cumple igual que el prototipo con Ray. A lo largo del informe, los códigos DS-xx remiten a los documentos de diseño del
+repositorio, INV-x a los invariantes que comprueba el simulador, Fx al catálogo de fallos y SC-xx a los escenarios de prueba.
 
 ## 1.1 Descripción general
 
-El servicio es un DNS autoritativo sobre un grupo fijo de 3, 5, 7 o 9 nodos (5 por defecto, para tolerar dos fallos). Cada nodo responde cada zona desde su copia.
-Un administrador escribe por una interfaz firmada. Un cambio se **acepta** cuando una mayoría lo tiene en disco y es **visible** en cada nodo al
-aplicarlo. Cada nodo indica si sus datos están al día.
+El servicio es un DNS autoritativo sobre un grupo fijo de 3, 5, 7 o 9 nodos (5 por defecto, para tolerar dos fallos). El estado autoritativo
+de una zona es el resultado de aplicar, en orden, los cambios confirmados de un registro replicado; cada nodo guarda una copia completa y responde
+cada zona desde ella. Un administrador escribe por una interfaz firmada. Un cambio se **acepta** cuando una mayoría lo tiene en disco y es
+**visible** en cada nodo al aplicarlo. Cada nodo indica si sus datos están al día.
+
+El registro se replica con Raft (Ongaro y Ousterhout, 2014). El tiempo se divide en **términos** numerados, y en cada término hay a lo sumo un
+**líder**, elegido por **mayoría** (3 de 5). El líder recibe las escrituras, las añade al registro y las envía a los seguidores; una entrada
+queda **confirmada** cuando una mayoría la guardó en disco. Cada H = 100 ms el líder envía un **latido** con el índice confirmado. Un líder nuevo
+confirma primero una entrada vacía (no-op) de su término; desde ese momento está **listo** y sus latidos lo indican con la marca `ready`. Cada
+latido de un líder listo concede al seguidor un **lease** (arrendamiento) de L = 300 ms: mientras dura, no puede haber otro líder, y el seguidor
+puede considerarse al día. Las secciones 2 y 3 describen cómo se implementa cada pieza.
 
 ## 1.2 Clientes y operaciones
 
@@ -18,7 +27,8 @@ operación por ID y lista o lee zonas y versiones. Un operador usa también esa 
 régimen, los índices, las zonas y las métricas.
 
 Cada escritura lleva un **ID de operación** (1 a 64 caracteres, p. ej. un UUID) y opcionalmente `if_version`. La versión de una zona es el índice
-en el registro de su último cambio; de ella sale el serial del SOA, igual en todos los nodos.
+en el registro de su último cambio; de ella sale el serial del SOA, igual en todos los nodos. Cada nodo recuerda el resultado de los últimos
+100 000 IDs, de modo que un reintento con el mismo ID devuelve el primer resultado en lugar de repetir el cambio (deduplicación).
 
 ## 1.3 Resultados observables
 
@@ -44,18 +54,27 @@ datos; Starting y Expired devuelven SERVFAIL.
 | Stale | Fue fresco por última vez hace menos de W (30 s) | Última versión aplicada, con AA |
 | Expired | Lleva más de W sin ser fresco, o el hash de una zona es erróneo | SERVFAIL (error extendido 24) |
 
+Cada nodo calcula su régimen con lo que oye. Un seguidor es Fresh mientras su lease está vigente y ha aplicado todo lo que anunció el líder; el
+líder lo es mientras una mayoría le respondió en los últimos S = 300 ms. En otro caso el nodo está Stale, hasta que pasa W desde la última vez que
+fue fresco; entonces pasa a Expired. Ese instante se guarda en disco, de modo que reiniciar no alarga W. Un nodo que vuelve tras un fallo arranca
+en Starting, comprueba sus archivos, recupera término, voto, registro e instantánea, y entra en Stale o Expired según ese instante. El líder le
+envía las entradas que le faltan (o una instantánea, si ya las descartó) y, cuando las aplica y recibe un lease, el nodo pasa a Fresh.
+
 Una consulta fuera de las zonas recibe REFUSED; un nombre inexistente, NXDOMAIN con SOA. Un nodo saturado responde REFUSED sin encolar.
 
 ## 1.4 Garantías
 
-El servicio ofrece trece garantías, identificadas de C1 a C13 como en el contrato; no deben confundirse con los componentes C1 a C8 de la sección 3. Cada una puede refutarse con una prueba, que el contrato indica en su sección 6.
+El servicio ofrece trece garantías, identificadas de C1 a C13 como en el contrato; no deben confundirse con los componentes C1 a C8 de la
+sección 3. Cada una puede refutarse con una prueba, que el contrato indica en su sección 6. Son de dos clases. Las de **corrección** (C1 a C5,
+C7, C9 a C11 y C13) se cumplen con cualquier retraso de la red y cualquier combinación de fallos del modelo de la sección 5.1. Las de
+**disponibilidad y rendimiento** (C6, C8 y C12) dan tiempos y límites que se cumplen mientras la red entregue los latidos con un retraso acotado.
 
 1. C1: **Durabilidad** de lo aceptado ante el fallo de cualquier minoría.
 2. C2: **Un solo orden** en todos los nodos. Tras una partición, los hashes coinciden.
 3. C3: **Versiones atómicas:** un lote se ve entero o no se ve.
 4. C4: **Un efecto por ID,** con reintentos y cambios de líder.
 5. C5: **Concurrencia definida:** el segundo administrador puede ser Rechazado con motivo.
-6. C6: **Visibilidad** en cada nodo fresco en unos dos latidos más un viaje, si no hay fallos.
+6. C6: **Visibilidad** en cada nodo fresco en unos dos latidos más un viaje (uno replica el cambio, el siguiente anuncia su confirmación), si no hay fallos.
 7. C7: **Respuestas honestas** según la tabla de regímenes.
 8. C8: **Desactualización acotada:** hasta 500 ms en Fresh y W + 500 ms en Stale; pasado W, el nodo no responde.
 9. C9: **Un líder por término,** con todo lo confirmado.
@@ -64,8 +83,16 @@ El servicio ofrece trece garantías, identificadas de C1 a C13 como en el contra
 12. C12: **Sobrecarga explícita:** REFUSED o 429 inmediato; nada crece sin límite.
 13. C13: **Escribir exige mayoría;** las consultas siguen según C7 y C8.
 
-Los temporizadores usan el reloj monotónico de cada nodo: latido H = 100 ms, elección de 1 a 2 s, lease L = 300 ms, el líder deja de dar leases tras
-S = 300 ms y renuncia tras Q = 800 ms sin mayoría, W = 30 s. El nodo rechaza valores inseguros (S + L < E_min, S ≤ Q < E_min).
+Los temporizadores usan el reloj monotónico de cada nodo: latido H = 100 ms; plazo de elección aleatorio entre E_min = 1 s y 2 s; lease
+L = 300 ms; el líder deja de dar leases tras S = 300 ms sin respuesta de una mayoría y renuncia tras Q = 800 ms; W = 30 s. Todos se configuran en
+la línea de comandos del nodo. El nodo no arranca con valores inseguros (S + L ≥ E_min, Q < S o Q ≥ E_min): con S + L < E_min, el lease de un
+seguidor vence antes de que pueda elegirse otro líder. La cota de 500 ms de C8 es el lease más el margen de seguridad del diseño, y se cumple
+mientras un latido tarde menos de unos 480 ms en llegar.
+
+**Compromiso entre consistencia y disponibilidad.** Ante una partición, las escrituras eligen consistencia: solo el lado con mayoría escribe, y la
+minoría responde Refused o Unknown. Las consultas eligen disponibilidad con desactualización acotada: cada nodo sigue respondiendo con datos de
+hasta W de antigüedad (Stale) y después deja de responder (Expired), en lugar de servir datos de antigüedad desconocida. Las lecturas
+administrativas (operaciones, zonas y estado) responden en cualquier nodo desde su copia local e indican su régimen.
 
 ## 1.5 Tolerancia a dos fallos simultáneos
 

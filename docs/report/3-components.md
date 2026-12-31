@@ -4,7 +4,8 @@ Esta sección describe los componentes del servicio en tres partes. Primero, dos
 los componentes dentro de un nodo y qué camino sigue una escritura. Después, cada componente tiene un perfil que responde, en el orden
 que pide el curso, qué hace, dónde corre, qué recibe y produce, qué estado y dependencias tiene, cómo decide y por qué, y cómo maneja los
 fallos. Al final, una tabla reúne la evidencia de que cada componente cumple su perfil. A13, A12 y T4, que no forman parte del servicio
-desplegado, se describen en un párrafo cada uno.
+desplegado, se describen en un párrafo cada uno. A11, el lanzador (`deploy.py`), no tiene perfil: crea la red y los contenedores, y no
+interviene en ninguna solicitud.
 
 Los componentes se agrupan en cuatro capas. **El núcleo**, que contiene lo que el servicio decide, reúne
 [C1 datos DNS](#c1-datos-dns-internaldns), [C2 zonas](#c2-zonas-internalzone), [C3 resolvedor](#c3-resolvedor-internalresolver),
@@ -240,6 +241,16 @@ las razones del recuadro anterior.
 | **Por qué** | Su seguridad se demuestra caso por caso y tolera la caída de cualquier minoría. Con S + L < E_min, el lease vence antes de que pueda haber otro líder (DS-02 sección 3). |
 | **Fallo propio / de una dependencia** | Un fallo de almacenamiento lo detiene antes de enviar nada que dependa de él. La pérdida, el duplicado y el desorden de mensajes son parte del protocolo. |
 
+**Detección de fallos.** Un seguidor sospecha del líder cuando no recibe un AppendEntries dentro de su plazo aleatorio de 1 a 2 s: deja de
+considerarlo líder, concede Pre-Votes y lanza el suyo. El líder sospecha que perdió la mayoría cuando no recibe respuestas durante S: deja de
+dar leases, deja de ser Fresh y renuncia tras Q. Ninguna sospecha se comunica al cliente de otro modo que a través del régimen.
+
+**Reparación de una réplica.** Cada AppendEntries lleva el índice y el término de la entrada anterior. Si el seguidor no tiene esa entrada, la
+rechaza; el líder retrocede hasta el punto en que ambos registros coinciden, y el seguidor descarta su parte distinta y copia la del líder.
+Cada 1 000 entradas aplicadas el nodo guarda el estado como instantánea y descarta el registro anterior, salvo las últimas 1 000 entradas; un
+seguidor que necesita entradas ya descartadas recibe la instantánea completa (InstallSnapshot). Un líder solo puede contar las réplicas de
+entradas de su propio término; por eso confirma un no-op al ser elegido, y con él sabe qué entradas anteriores están confirmadas.
+
 ## C5 estado replicado (`internal/state`)
 
 El estado replicado aplica a las zonas las entradas que Raft confirma, de modo que todos los nodos llegan al mismo resultado. Corre
@@ -413,7 +424,7 @@ que el nodo Python, de modo que sirven el mismo arnés y el mismo despliegue.
 |-------|-|
 | **Responsabilidad** | Ejecuta el nodo como proceso: se configura, se recupera, abre puertos y corre hasta recibir la orden de parar. |
 | **Ubicación** | Un proceso por nodo, uno por contenedor. |
-| **Entradas → salidas** | Banderas de `server.py` (`--id`, `--peer`, `--bootstrap`, `--data`, ...) → nodo en marcha, línea `ready` y estado de salida |
+| **Entradas → salidas** | Banderas de `server.py` (`--id`, `--peer`, `--bootstrap`, `--data`, ...) → nodo en marcha, línea de arranque y estado de salida |
 | **Estado propio** | Ninguno. |
 | **Dependencias** | Todos los adaptadores y los archivos bajo `--data`. |
 | **Protocolo** | Según [node-process.md](../architecture/node-process.md), sale con 0 ante SIGTERM/SIGINT, con 1 ante archivos no confiables o un nodo detenido, y con 2 ante una configuración inválida. |

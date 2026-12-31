@@ -68,10 +68,12 @@ columna da los escenarios y pruebas que lo ejercitan y la tercera, dónde se eje
 
 En cada pull request los escenarios pasan por el simulador (`tests/test_scenarios.py`; SC-12a, SC-12b, SC-13b y SC-16 solo en procesos)
 y seis por procesos Python (`tests/test_scenarios_live.py`); el resto se lanza a mano (`P18_LEVEL3=all`, `--node-command`). Todos
-comprueban los invariantes del veredicto de 5.5 y sus metas. Contra Go corren sin cambios 35 de 37 archivos
+comprueban los invariantes del simulador (un líder por término, ninguna entrada confirmada perdida, ningún ID con dos efectos, cada respuesta
+en el régimen de su nodo) y sus propias metas. Contra Go corren sin cambios 35 de 37 archivos
 (SC-07c y SC-07d solo en el simulador), y en las corridas del 2026-12-23 y 2026-12-30 ([resultados](../testing/results.md)) todos pasan.
 Hallazgos:
-- SC-13b y SC-11c reprodujeron el peligro del latido tardío del recuadro inicial: un tic procesado antes que las tramas en espera, o
+- SC-13b y SC-11c reprodujeron el peligro del latido tardío: un nodo que procesa tarde un latido viejo cree tener un lease que ya venció.
+  Un tic procesado antes que las tramas en espera, o
   tras una pausa larga, dejaba a un seguidor Fresh por detrás de la confirmación (INV-6). SC-13b pasó de fallar 3 de 5 a pasar 10 de 10;
   SC-11c, de fallar 5 de 5 en Go y 2 de 2 en Python a pasar todas ([QA](../testing/qa.md); [sección 6.4](6-evolution.md#64-elección-y-frescura-de-las-lecturas)).
 - SC-16 (P2 visto desde el administrador): con el cliente con conmutación (A13) el nuevo líder acepta la escritura una vez.
@@ -89,23 +91,40 @@ Los casos siguientes quedan fuera de la garantía de dos fallos, o se aclaran aq
 - **Un nodo que miente, o un disco que confirma una escritura que no hizo.** Está fuera del modelo (ADR 0001 sección 5.2): Raft tolera
   caídas, no mentiras. El verificador del simulador muestra que lo notaría.
 - **Un reloj más allá de la cota, o un congelamiento del proceso entero.** Un latido leído tras un congelamiento puede renovar un lease
-  sobre datos viejos hasta L (límite conocido; 7.1 indica cómo cerrarlo).
+  sobre datos viejos hasta L (límite conocido; la sección 7.1 del contrato indica cómo cerrarlo).
 - **Dos fallos uno tras otro, más rápido de lo que se recupera un nodo.** Está cubierto: nunca hay más de dos fuera a la vez. Un tercero
   excede la regla.
 
 ## 5.5 Caso de estudio: caída simultánea del líder y un seguidor
 
-El par más difícil: **el líder y un seguidor caen a la vez** en un grupo de cinco (P2, SC-14b). Se pierde el único nodo que acepta
-escrituras y una copia, y queda justo una mayoría. Lo ejecutamos con cinco procesos Go y el escenario sin cambios (nodos `n0` a `n4`; un despliegue usa `n1` a `n5`):
+El caso de estudio sigue el formato de registro de experimentos del curso: escenario, carga, afirmación, predicción, configuración, fallo,
+evidencia, resultado observado, conclusión e incertidumbre restante.
+
+**Escenario.** Es el par más difícil: **el líder y un seguidor caen a la vez** en un grupo de cinco (P2, SC-14b). Se pierde el único nodo que
+acepta escrituras y una copia, y queda justo una mayoría.
+
+**Afirmación.** Con dos nodos caídos, entre ellos el líder, el servicio no pierde ninguna escritura aceptada, vuelve a aceptar escrituras sin
+efectos duplicados, sus consultas responden siempre según el régimen del nodo, y los nodos que vuelven no responden Fresh hasta ponerse al día.
+
+**Predicción.** El escenario la fija antes de la corrida: un líder entre los supervivientes en menos de 3.5 s, al menos 20 escrituras
+aceptadas, al menos 20 respuestas autoritativas por superviviente durante la caída, y los cinco nodos Fresh y convergidos en menos de 8 s tras
+el reinicio. Por los temporizadores esperamos además que los supervivientes pasen a Stale unos 300 ms (L) tras la caída, que la elección tarde
+de 1 a 2 s y que los nodos que vuelven, con datos más viejos que W, arranquen Expired.
+
+**Configuración.** Cinco procesos Go en una máquina, con el escenario sin cambios (nodos `n0` a `n4`; un despliegue usa `n1` a `n5`), semilla 15
+y los temporizadores de la sección 1.4 salvo W, que el escenario reduce a 5 s para que la caída de 7 s lo supere. Se ejecuta así:
 
     cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
     PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node \
         docs/testing/scenarios/sc-14b-leader-and-a-follower-crash-at-once.json
 
-La evidencia queda en `runs/<time>-sc-14b-...-L3-1/` (`history.jsonl`, `events-<node>.jsonl`, `faults.jsonl`, `verdict.json`).
-La corrida es del 2026-12-22; los tiempos están en ms desde que el grupo quedó estable.
+**Fallo.** El arnés envía SIGKILL al líder y a un seguidor a la vez, a los 3001 ms, y los vuelve a arrancar sobre sus archivos a los 10 000 ms.
 
-**La carga.** Durante 20 s un cliente escribe dos veces por segundo (`load-N` pone `www.example.test.` en `10.1.0.N`; `pair-N` escribe
+**Evidencia.** Queda en `runs/<time>-sc-14b-...-L3-1/`: el historial de operaciones y consultas (`history.jsonl`), los eventos de cada nodo
+(`events-<node>.jsonl`), los fallos inyectados (`faults.jsonl`) y el veredicto (`verdict.json`). La corrida es del 2026-12-22; los tiempos
+están en ms desde que el grupo quedó estable.
+
+**Carga.** Durante 20 s un cliente escribe dos veces por segundo (`load-N` pone `www.example.test.` en `10.1.0.N`; `pair-N` escribe
 dos nombres que deben verse juntos). Si no recibe respuesta, prueba otro nodo; si recibe 421, va al líder nombrado. Siempre usa el mismo ID. Cada nodo
 recibe diez consultas `www.example.test. A` por segundo.
 
@@ -157,4 +176,8 @@ nada sin respaldo:** los supervivientes respondieron Stale dentro de W (sección
 - al menos 20 respuestas autoritativas por superviviente durante la caída (38 o 39);
 - los cinco Fresh y convergidos en menos de 8 s tras el reinicio (0.2 s).
 
-Todas las comprobaciones pasaron.
+Todas las comprobaciones pasaron, y la predicción se cumplió en cada punto.
+
+**Incertidumbre restante.** El resultado detallado es de una corrida; las otras dos de la campaña y la prueba en contenedores confirman el
+resultado, no los tiempos exactos. Todos los procesos comparten una máquina, así que los retrasos de red son menores que entre máquinas. Y el
+caso no ejercita el congelamiento del proceso entero, cuyo límite se describe en la sección 5.4.

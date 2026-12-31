@@ -44,7 +44,11 @@ llegar a él. Solo DNS y administración se publican en el anfitrión; el puerto
 | Archivos | `/data`: `store/` (registro, estado duro, instantáneas, `hint`, `meta`) y `events.jsonl` | solo el nodo |
 | Claves | `/keys`, solo lectura, modo 0600 | solo el nodo |
 
-Los pares se indican por línea de comandos (`--peer n2=172.x.y.11:7000`), sin nombres de Docker. Qué nodos están vivos se sabe por las tramas.
+Los nodos no comparten memoria ni disco: cada uno es un proceso en su contenedor, con su propio directorio, y solo se comunican por la red. En
+ese directorio, `meta` indica que el nodo ya se inicializó y `hint` guarda el último índice confirmado que conoció. Los pares se indican por línea
+de comandos (`--peer n2=172.x.y.11:7000`), sin nombres de Docker. Entre ellos viajan **tramas**: los mensajes de Raft, cada uno autenticado con un
+MAC (código de autenticación de mensajes HMAC-SHA256) calculado con la clave del clúster. Un nodo sabe qué pares están vivos por las tramas que
+recibe de ellos.
 
 ## 2.2 Estructura interna de un nodo
 
@@ -77,16 +81,16 @@ que las separan del bucle y lo que el bucle produce.
                      └───────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-La tabla enumera las goroutines de un nodo. Cada fila indica cuántas hay, en qué paquete están y qué hacen; en los dos paquetes del carril A
-se indica además ese carril. Solo el bucle llama al núcleo, y el servidor DNS responde sin pasar por él.
+La tabla enumera las goroutines de un nodo. Cada fila indica cuántas hay, en qué paquete están y qué hacen. Solo el bucle llama al núcleo, y
+el servidor DNS responde sin pasar por él.
 
 | Goroutines | Paquete | Qué hacen |
 |------------|---------|--------------|
 | 1, el bucle | `internal/runtime` | Es la única que llama al núcleo. Procesa tramas, lotes de hasta 32 solicitudes y un tic cada 10 ms |
 | 1 por par | `internal/runtime` | Envía desde una cola de 64. Un par lento solo retrasa su propia cola |
 | 1 + 1 por conexión | `internal/transport` | Lee las tramas de los pares y las deja en el inbox |
-| 1 lector UDP + 1 trabajador por CPU + 1 aceptador TCP + 1 por conexión (≤ 150, 16 por dirección) | `internal/dnsserver` (carril A) | Responde desde la vista, sin pasar por el bucle. Con la cola llena, responde REFUSED |
-| 1 aceptador + 1 por conexión hasta que llega su cabecera (≤ 256) + 8 trabajadores | `internal/adminhttp` (carril A) | Verifica la firma y el permiso, espera al bucle (en lecturas, 5 s; luego 503) y registra la auditoría |
+| 1 lector UDP + 1 trabajador por CPU + 1 aceptador TCP + 1 por conexión (≤ 150, 16 por dirección) | `internal/dnsserver` | Responde desde la vista, sin pasar por el bucle. Con la cola llena, responde REFUSED |
+| 1 aceptador + 1 por conexión hasta que llega su cabecera (≤ 256) + 8 trabajadores | `internal/adminhttp` | Verifica la firma y el permiso, espera al bucle (en lecturas, 5 s; luego 503) y registra la auditoría |
 | 1 a la vez | `internal/runtime` | Codifica instantáneas fuera del bucle |
 
 **La lógica es una función pura.** El núcleo (`internal/node`) recibe un evento y devuelve acciones; no tiene reloj, sockets, goroutines ni disco. `native/boundary_test.go`
@@ -107,6 +111,12 @@ los límites que lo acotan. Todos los canales tienen límites explícitos; el ú
 | Nodo a su disco | puerto `FileStore` | CRC-32 en registros, SHA-256 en instantáneas | segmentos de 8 MiB, dos instantáneas |
 | Arnés de pruebas al nodo | canal de control, JSON por línea | token privado, tiempo constante | solo con `--faults --control` |
 
+El modelo de confianza se deduce de la tabla. Los clientes DNS son anónimos: leen datos públicos y no pueden cambiar nada. Un administrador
+solo puede escribir en las zonas que le permite su clave. Un nodo que tiene la clave del clúster es de plena confianza para los demás. El
+operador de la máquina anfitriona y el disco también son de confianza: el servicio no se defiende de un nodo que miente ni de un disco que
+confirma sin escribir (sección 1.6). Así, el plano de consultas (puerto 5353) queda separado del plano administrativo (puerto 8800), y solo este
+último puede modificar el estado.
+
 ## 2.4 Sustitución de las responsabilidades de Ray
 
 En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) enumera con evidencia lo que Ray hacía; la tabla indica quién lo hace ahora. Cada fila es una responsabilidad, con la forma en que la resolvía Ray en
@@ -114,7 +124,7 @@ la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre pa
 
 | Responsabilidad que manejaba Ray | Fase 1 (Ray) | Ahora | Cómo |
 |----------------------------|---------------|-----|-----|
-| **Iniciar un proceso de nodo** | `.options(name).remote(spec)` | `p18-node` (A7), vía `deploy.py` o el arnés | Se recupera de su directorio y escribe `ready`; sale con 0, 1 o 2 |
+| **Iniciar un proceso de nodo** | `.options(name).remote(spec)` | `p18-node` (A7), vía `deploy.py` o el arnés | Se recupera de su directorio y anuncia en su salida que arrancó; sale con 0, 1 o 2 |
 | **Reiniciar un nodo muerto** | `max_restarts=-1` | Nadie, a propósito (`deploy start`) | Un bucle de reinicios ocultaría errores |
 | **Distinguir un reinicio de un primer inicio** | `was_current_actor_reconstructed` | `meta` del nodo; `--bootstrap` solo en el primer `up` | Un nodo sin archivos no vota hasta ponerse al día (DS-03 6.5) |
 | **Encontrar un par** | `ray.get_actor` | `--peer ID=HOST:PORT` (A10) | Pertenencia estática: basta para 3 a 9 nodos |
@@ -158,4 +168,4 @@ fila pertenece a la misma capa que la anterior.
 - `go.mod` no tiene `require` (`TestOnlyTheStandardLibrary`).
 - La imagen parte de `FROM scratch`: contiene un binario estático y nada en lo que delegar.
 - El núcleo no accede a nada externo (`TestTheCoreReachesNothingOutside`, `TestTheCoreStartsNoGoroutine`).
-- El arnés de Python maneja al nodo en Go solo mediante la línea de comandos, la línea ready y los puertos (`tests/test_go_live.py`, en CI).
+- El arnés de Python maneja al nodo en Go solo mediante la línea de comandos, la línea de arranque y los puertos (`tests/test_go_live.py`, en CI).
