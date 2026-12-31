@@ -1,0 +1,171 @@
+"""Build the LNCS edition of the report (informe.pdf) from the Markdown sections.
+
+The Markdown files in docs/report/ are the source; this script only typesets them. It needs pandoc and tectonic
+(brew install pandoc tectonic) and, to draw the Mermaid diagram, Google Chrome. Run it from anywhere:
+
+    python3 docs/report/lncs/build.py
+
+What it does, per section: it replaces the Mermaid block by the drawn figure, turns links between sections into links
+inside the PDF and links to other files of the repository into links to GitHub, sets each table's column widths from its
+contents, and converts the result to LaTeX with pandoc. main.tex holds the LNCS front matter and includes the sections. llncs.cls is Springer's class, version 2.26 from CTAN
+(macros/latex/contrib/llncs, CC BY 4.0), kept here so the build needs nothing else.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPORT = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(REPORT))
+REPO_URL = "https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service"
+SECTIONS = ["0-story.md", "1-service.md", "2-architecture.md", "3-components.md", "4-operation.md",
+            "5-failures.md", "decisions.md"]
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+MERMAID_JS = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"
+BUILD = os.path.join(HERE, "build")
+
+
+def slug(heading):
+    """GitHub's anchor for a heading (pandoc's gfm_auto_identifiers gives the same)."""
+    h = re.sub(r"`", "", heading).strip().lower()
+    h = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", h)
+    h = re.sub(r"[^\w\- ]", "", h, flags=re.U)
+    return h.replace(" ", "-")
+
+
+def first_heading(path):
+    for line in open(path, encoding="utf-8"):
+        m = re.match(r"#\s+(.*?)\s*$", line)
+        if m:
+            return slug(m.group(1))
+    raise SystemExit(f"{path} has no heading")
+
+
+def rewrite_links(text, name, tops):
+    """Section links stay inside the PDF; every other relative link points at the file on GitHub."""
+
+    def fix(m):
+        label, target = m.group(1), m.group(2)
+        if re.match(r"[a-z]+:", target) or target.startswith("#"):
+            return m.group(0)
+        path, _, anchor = target.partition("#")
+        if path in tops:
+            return f"[{label}](#{anchor or tops[path]})"
+        full = os.path.normpath(os.path.join(REPORT, path))
+        rel = os.path.relpath(full, ROOT).replace(os.sep, "/")
+        kind = "tree" if os.path.isdir(full) else "blob"
+        return f"[{label}]({REPO_URL}/{kind}/main/{rel}{'#' + anchor if anchor else ''})"
+
+    return re.sub(r"(?<!!)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)", fix, text)
+
+
+def cell_weights(rows):
+    """Column weights from the length of the text in each column: long prose gets room, short codes do not."""
+    lengths = [[len(re.sub(r"\]\([^)]*\)|[`*\[]", "", c)) for c in r] for r in rows]
+    cols = max(len(r) for r in lengths)
+    weights = []
+    for j in range(cols):
+        col = sorted(r[j] for r in lengths if j < len(r))
+        typical = col[int(len(col) * 0.8)] if col else 1
+        weights.append(max(6, min(typical, 400)) ** 0.75)
+    total = sum(weights)
+    return [max(4, round(60 * w / total)) for w in weights]
+
+
+def split_row(line):
+    cells, cur, code = [], "", False
+    for ch in line.strip()[1:-1]:
+        if ch == "`":
+            code = not code
+        if ch == "|" and not code:
+            cells.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    cells.append(cur.strip())
+    return cells
+
+
+def set_table_widths(text):
+    """Rewrite each separator row with dashes in proportion to the column weights; pandoc reads widths from them."""
+    lines = text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        if (lines[i].startswith("|") and i + 1 < len(lines)
+                and re.match(r"^\|[-: |]+\|\s*$", lines[i + 1])):
+            j = i + 2
+            while j < len(lines) and lines[j].startswith("|"):
+                j += 1
+            rows = [split_row(lines[i])] + [split_row(l) for l in lines[i + 2:j]]
+            seps = split_row(lines[i + 1])
+            weights = cell_weights(rows)
+            new = []
+            for k, w in enumerate(weights):
+                s = seps[k] if k < len(seps) else "-"
+                new.append((":" if s.startswith(":") else "") + "-" * w + (":" if s.endswith(":") and len(s) > 1 else ""))
+            out += [lines[i], "|" + "|".join(new) + "|"] + lines[i + 2:j]
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    return "\n".join(out)
+
+
+def draw_mermaid(source, pdf):
+    """Draw a Mermaid diagram as a vector PDF cut to its own size, with headless Chrome."""
+    tmp = tempfile.mkdtemp()
+    page = os.path.join(tmp, "m.html")
+    with open(page, "w", encoding="utf-8") as f:
+        f.write(f"""<!DOCTYPE html><html><head><meta charset="utf-8"><script src="{MERMAID_JS}"></script>
+<style>body{{margin:0}}</style></head><body><pre class="mermaid">{source}</pre>
+<script>mermaid.initialize({{startOnLoad:false, theme:'neutral', fontFamily:'Helvetica'}});
+mermaid.run().then(()=>{{const s=document.querySelector('svg');const v=s.viewBox.baseVal;
+s.style.maxWidth='none';s.setAttribute('width',v.width);s.setAttribute('height',v.height);
+const w=Math.ceil(v.width)+2,h=Math.ceil(v.height)+2;
+s.style.display='block';document.body.replaceChildren(s);
+const st=document.createElement('style');st.textContent='@page{{size:'+w+'px '+h+'px;margin:0}} html,body{{margin:0;padding:0;overflow:hidden;height:'+h+'px}}';
+document.head.appendChild(st);document.title='done';}});</script></body></html>""")
+    subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--virtual-time-budget=15000", "--window-size=3000,3000",
+                    f"--print-to-pdf={pdf}", "file://" + page], check=True, capture_output=True)
+    shutil.rmtree(tmp)
+
+
+def convert(name, tops):
+    with open(os.path.join(REPORT, name), encoding="utf-8") as f:
+        text = f.read()
+    for k, block in enumerate(re.findall(r"```mermaid\n(.*?)```", text, flags=re.S)):
+        pdf = os.path.join(BUILD, f"{name[:-3]}-mermaid-{k}.pdf")
+        # On a page, a diagram drawn top to bottom fits the narrow LNCS column better than left to right.
+        draw_mermaid(block.replace("flowchart LR", "flowchart TB", 1), pdf)
+        text = text.replace(f"```mermaid\n{block}```", f"![](build/{os.path.basename(pdf)})", 1)
+    text = rewrite_links(text, name, tops)
+    src = os.path.join(BUILD, name)
+    with open(src, "w", encoding="utf-8") as f:
+        f.write(text)
+    tex = os.path.join(BUILD, name[:-3] + ".tex")
+    subprocess.run(["pandoc", "-f", "gfm+gfm_auto_identifiers+smart", "-t", "latex", "--columns=20", "--wrap=preserve",
+                    "--syntax-highlighting=none", "--lua-filter", os.path.join(HERE, "filter.lua"), src, "-o", tex],
+                   check=True)
+    return tex
+
+
+def main():
+    for tool in ("pandoc", "tectonic"):
+        if not shutil.which(tool):
+            raise SystemExit(f"{tool} is not installed: brew install pandoc tectonic")
+    os.makedirs(BUILD, exist_ok=True)
+    tops = {name: first_heading(os.path.join(REPORT, name)) for name in SECTIONS}
+    tops["README.md"] = tops["0-story.md"]
+    for name in SECTIONS:
+        convert(name, tops)
+    subprocess.run(["tectonic", "--keep-logs", "--outdir", BUILD, os.path.join(HERE, "main.tex")], check=True, cwd=HERE)
+    shutil.copy(os.path.join(BUILD, "main.pdf"), os.path.join(REPORT, "informe.pdf"))
+    print("wrote", os.path.relpath(os.path.join(REPORT, "informe.pdf"), ROOT))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

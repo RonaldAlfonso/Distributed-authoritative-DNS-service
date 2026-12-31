@@ -4,6 +4,9 @@ Parte 2 del proyecto (entrega el 2027-01-01): *un informe que explica la arquite
 plantilla de la [metodología](https://matcom.github.io/distributed-systems-2026/projects/methodology/) del curso, con un archivo por sección, y
 describe el servicio en Go de [`native/`](../../native), que es el servicio entregado.
 
+El informe completo en formato LNCS, en un solo PDF, es [informe.pdf](informe.pdf); se genera de estos archivos con
+`python3 docs/report/lncs/build.py` (necesita pandoc y tectonic).
+
 **Empiece por la [sección 0](0-story.md)**: cómo el servicio llegó a ser lo que es, contado a través de los problemas que encontramos y de las
 decisiones que nos obligaron a tomar, cada una con su evidencia. Las secciones 1 a 5 son la plantilla del curso y describen el resultado.
 

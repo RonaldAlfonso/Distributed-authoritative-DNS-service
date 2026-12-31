@@ -1,0 +1,93 @@
+% LNCS edition of the architecture report. The sections are generated from docs/report/*.md by build.py; edit those.
+\documentclass[runningheads]{llncs}
+
+\usepackage[a4paper,textwidth=122mm,textheight=193mm,centering,headsep=12pt]{geometry}
+\usepackage{fontspec}
+\setmainfont{texgyretermes}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\setsansfont{texgyreheros}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\setmonofont{DejaVuSansMono}[Extension=.ttf,UprightFont=*,BoldFont=*-Bold,ItalicFont=*-Oblique,BoldItalicFont=*-BoldOblique,Scale=0.82]
+\usepackage[spanish,es-noshorthands,es-nodecimaldot,es-tabla]{babel}
+
+\usepackage{graphicx}
+\usepackage{longtable,booktabs,array,calc}
+\usepackage{pdflscape}
+\usepackage{xcolor}
+\usepackage{etoolbox}
+\usepackage[hyphens]{url}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,unicode=true,
+            pdftitle={Servicio DNS autoritativo distribuido: la arquitectura sin Ray}]{hyperref}
+
+% What pandoc's LaTeX output expects.
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\newcommand{\passthrough}[1]{#1}
+\makeatletter
+\def\fps@figure{htbp}
+\newsavebox\pandoc@box
+\newcommand*\pandocbounded[1]{%
+  \sbox\pandoc@box{#1}%
+  \ifdim\wd\pandoc@box>\linewidth\resizebox{\linewidth}{!}{\usebox\pandoc@box}\else\usebox\pandoc@box\fi}
+\makeatother
+\def\LTcaptype{none}
+\setlength{\LTpre}{4pt}\setlength{\LTpost}{6pt}
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+\AtBeginEnvironment{longtable}{\raggedright}
+
+% The section headings carry their own numbers (0 to 5, 2.1, 4.) as in the Markdown, so LaTeX adds none.
+\setcounter{secnumdepth}{0}
+% Episode headings (###) on their own line, not run into the paragraph.
+\makeatletter
+\renewcommand\subsubsection{\@startsection{subsubsection}{3}{\z@}{-12\p@ \@plus -4\p@ \@minus -4\p@}%
+                            {4\p@ \@plus 2\p@}{\normalfont\normalsize\bfseries\boldmath}}
+\makeatother
+\emergencystretch=3em
+\sloppy
+
+\begin{document}
+
+\title{Servicio DNS autoritativo distribuido:\\ la arquitectura sin Ray}
+\titlerunning{Servicio DNS autoritativo distribuido: la arquitectura sin Ray}
+\renewcommand{\andname}{y}
+\author{Camilo Humberto Pérez Fleita \and Ronald Alfonso Pérez}
+\authorrunning{C. H. Pérez Fleita y R. Alfonso Pérez}
+\institute{Facultad de Matemática y Computación, Universidad de La Habana\\
+Sistemas Distribuidos 2026, proyecto P18}
+
+\maketitle
+
+\begin{abstract}
+Este informe describe un servicio DNS autoritativo~\cite{rfc1034,rfc1035} replicado en un grupo fijo de cinco nodos, escrito en Go con solo la biblioteca estándar, que
+reemplaza al prototipo de la primera entrega construido sobre Ray. Cada cambio de zona pasa por un registro replicado con confirmación por mayoría
+(Raft con Pre-Vote~\cite{raft}): un cambio aceptado sobrevive al fallo de cualesquiera dos nodos, y cada escritura termina como aceptada, rechazada, denegada o
+desconocida, con un ID de operación que la aplica como máximo una vez. Cada nodo responde consultas DNS desde su propia copia en uno de tres
+regímenes (Fresh, Stale durante una ventana W, y luego SERVFAIL con el error extendido 24~\cite{rfc8914}), de modo que un cambio de líder no silencia el DNS y un nodo aislado no responde
+con datos viejos sin límite. La sección~0 cuenta cómo el servicio llegó a ser así, a través de los problemas que encontramos y de las decisiones que
+nos obligaron a tomar; las secciones~1 a~5 siguen la plantilla del curso~\cite{metodologia}: servicio y garantías, arquitectura sin Ray, perfil de cada componente,
+una operación de extremo a extremo, y dos fallos con su recuperación. Cada afirmación cita evidencia ejecutable del repositorio: 37 escenarios de
+fallos juzgados por invariantes, una campaña de fallos, la comparación con Ray y un QA con 80 semillas de fallos aleatorios.
+\keywords{DNS autoritativo \and replicación \and Raft \and tolerancia a fallos \and Go}
+\end{abstract}
+
+\noindent\textit{Fuente y evidencia.} Este documento se genera de los archivos Markdown de \texttt{docs/report/} del repositorio
+\url{https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service}; los enlaces del texto llevan a los archivos citados.
+
+\input{build/0-story.tex}
+\input{build/1-service.tex}
+\input{build/2-architecture.tex}
+\input{build/3-components.tex}
+\input{build/4-operation.tex}
+\input{build/5-failures.tex}
+\appendix
+\input{build/decisions.tex}
+
+\begin{thebibliography}{9}
+\bibitem{raft} Ongaro, D., Ousterhout, J.: In search of an understandable consensus algorithm. In: USENIX Annual Technical Conference,
+  pp. 305--319 (2014)
+\bibitem{rfc1034} Mockapetris, P.: Domain names -- concepts and facilities. RFC 1034 (1987)
+\bibitem{rfc1035} Mockapetris, P.: Domain names -- implementation and specification. RFC 1035 (1987)
+\bibitem{rfc8914} Kumari, W., Hunt, E., Arends, R., Hardaker, W., Lawrence, D.: Extended DNS errors. RFC 8914 (2020)
+\bibitem{metodologia} Sistemas Distribuidos 2026, MatCom: Final project methodology.
+  \url{https://matcom.github.io/distributed-systems-2026/projects/methodology/}
+\end{thebibliography}
+
+\end{document}
