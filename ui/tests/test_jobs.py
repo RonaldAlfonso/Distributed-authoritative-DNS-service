@@ -4,7 +4,7 @@ import time
 import unittest
 
 from p18ui.commands import Command
-from p18ui.jobs import CANCELLED, FAILED, OK, QUEUED, RUNNING, SKIPPED, JobRunner, Step
+from p18ui.jobs import ANSWERED, CANCELLED, FAILED, OK, QUEUED, RUNNING, SKIPPED, JobRunner, Step
 
 
 def py(code, shown="python3 -c ..."):
@@ -49,10 +49,11 @@ class JobRunnerTest(unittest.TestCase):
         self.assertEqual(job.state, FAILED)
         self.assertEqual(list(job.steps[2].lines), [])
 
-    def test_an_exit_code_the_step_expects_is_not_a_failure(self):
+    def test_an_exit_code_the_step_expects_is_an_answer_and_not_a_failure(self):
+        # admin_client exits 1 for a verified answer that says no: the page shows it as such, not as ok, and the next steps run
         job = self.run_job([Step(py("import sys; sys.exit(1)"), "refused", ok_codes=(0, 1)), Step(py("print('next')"), "after")])
-        self.assertEqual([s.state for s in job.steps], [OK, OK])
-        self.assertEqual(job.steps[0].returncode, 1)
+        self.assertEqual([s.state for s in job.steps], [ANSWERED, OK])
+        self.assertEqual((job.steps[0].returncode, job.state), (1, ANSWERED))
 
     def test_the_error_output_is_kept_with_the_output(self):
         job = self.run_job([Step(py("import sys; print('out'); sys.stderr.write('err\\n')"), "mix")])

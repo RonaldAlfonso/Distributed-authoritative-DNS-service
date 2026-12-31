@@ -162,7 +162,9 @@ class Console:
             return "Escribir %s = %s" % (name, address[0]), "admin", [step]
         if action == "operation":
             operation = commands.build_operation(params)
-            return "Operación %s" % operation["kind"], "admin", [self._write_step(deployment, params.get("via"), operation, preview)]
+            what = " ".join(str(x) for x in (operation.get("name"), operation.get("type")) if x) or operation["zone"]
+            data = " = " + ", ".join(operation["rdata"]) if operation.get("rdata") else ""
+            return "%s %s%s" % (operation["kind"], what, data), "admin", [self._write_step(deployment, params.get("via"), operation, preview)]
         if action == "op_state":
             nodes = [(n["id"], n["admin_port"]) for n in deployment["nodes"]]
             op_id = commands.operation_id(params.get("id"))
