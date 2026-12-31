@@ -1,18 +1,26 @@
 -- Pandoc filter for the LNCS edition: small type for tables and code, a landscape page for what is too wide.
 
 local WIDE_CODE = 90   -- characters: a code block wider than this goes on a landscape page
-local WIDE_TABLE = 5   -- columns: a table with this many goes on a landscape page
+local WIDE_TABLE = 5   -- columns: in a section built with -M landscape_tables=true, a table this wide goes on a landscape page
+local landscape_tables = false
 
 local function raw(s) return pandoc.RawBlock("latex", s) end
 
 function CodeBlock(el)
-  local width = 0
+  local width, lines = 0, 0
   for line in (el.text .. "\n"):gmatch("(.-)\n") do
     width = math.max(width, utf8.len(line) or #line)
+    lines = lines + 1
   end
   local body = "\\begin{verbatim}\n" .. el.text .. "\n\\end{verbatim}"
-  if width > WIDE_CODE then
+  if width > WIDE_CODE and lines >= 10 then
+    -- A wide diagram gets a landscape page of its own.
     return raw("\\begin{landscape}\\begingroup\\fontsize{7}{8}\\selectfont\n" .. body .. "\n\\endgroup\\end{landscape}")
+  end
+  if width > WIDE_CODE then
+    -- A few wide lines (commands) shrink to fit the text width instead: 342 pt of a mono font scaled 0.82, 0.6 em a glyph.
+    local size = math.min(7, 342 / (0.6 * 0.82 * width))
+    return raw(string.format("\\begingroup\\fontsize{%.1f}{%.1f}\\selectfont\n%s\n\\endgroup", size, size * 1.2, body))
   end
   return raw("\\begingroup\\scriptsize\n" .. body .. "\n\\endgroup")
 end
@@ -60,7 +68,7 @@ end
 
 function Table(el)
   set_widths(el)
-  local wide = #el.colspecs >= WIDE_TABLE
+  local wide = landscape_tables and #el.colspecs >= WIDE_TABLE
   local open = wide and "\\begin{landscape}\\begingroup\\scriptsize" or "\\begingroup\\scriptsize"
   local close = wide and "\\endgroup\\end{landscape}" or "\\endgroup"
   return { raw(open), el, raw(close) }
@@ -69,7 +77,13 @@ end
 function Para(el)
   -- A paragraph that is only an image is a figure across the text width.
   if #el.content == 1 and el.content[1].t == "Image" then
-    return raw("\\begin{center}\\includegraphics[width=\\textwidth,height=0.62\\textheight,keepaspectratio]{"
-      .. el.content[1].src .. "}\\end{center}")
+    return raw("\\begin{figure}[htbp]\\centering\\includegraphics[width=\\textwidth,height=0.62\\textheight,keepaspectratio]{"
+      .. el.content[1].src .. "}\\end{figure}")
   end
 end
+
+-- Pandoc runs Meta before the blocks only when the filter is split in two passes.
+return {
+  { Meta = function(m) landscape_tables = m.landscape_tables == true end },
+  { CodeBlock = CodeBlock, Table = Table, Para = Para },
+}

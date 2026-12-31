@@ -149,7 +149,7 @@ def convert(name, tops):
         f.write(text)
     tex = os.path.join(BUILD, name[:-3] + ".tex")
     subprocess.run(["pandoc", "-f", "gfm+gfm_auto_identifiers+smart", "-t", "latex", "--columns=20", "--wrap=preserve",
-                    "--syntax-highlighting=none", "--lua-filter", os.path.join(HERE, "filter.lua"), src, "-o", tex],
+                    "--syntax-highlighting=none", *(["-M", "landscape_tables=true"] if name == "decisions.md" else []), "--lua-filter", os.path.join(HERE, "filter.lua"), src, "-o", tex],
                    check=True)
     return tex
 

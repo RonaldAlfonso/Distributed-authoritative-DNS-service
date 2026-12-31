@@ -1,9 +1,9 @@
 # 0. Cómo llegamos aquí: los problemas que encontramos y las decisiones que nos obligaron a tomar
 
-Las cinco secciones que siguen describen el servicio tal como es. Esta cuenta cómo llegó a ser así. Casi todo lo que hace el servicio se decidió a partir de algo que antes salió mal: una medición que contradijo una creencia, una prueba que falló, una revisión que encontró un hueco. Cada episodio de abajo tiene las mismas partes, para que se pueda leer por separado:
+Esta sección cuenta cómo el servicio llegó a ser como es: casi cada decisión nació de algo que salió mal. Cada episodio se lee por separado:
 
-> **Creíamos** lo que esperábamos o estábamos haciendo · **Qué pasó** el fallo o la medición, con su número · **Cómo lo vimos**
-> la prueba, el experimento o la revisión · **Decidimos** y por qué, con lo que descartamos · **Nos costó** el compromiso que aceptamos · **Evidencia**
+> **Creíamos** · **Qué pasó** (con su número) · **Cómo lo vimos** · **Decidimos** y por qué
+> · **Descartamos** · **Nos costó** · **Evidencia**
 
 `#n` es el pull request *n* del [repositorio en GitHub](https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service/pulls?q=is%3Apr); cualquier otra evidencia es un archivo de este repositorio.
 
@@ -14,31 +14,31 @@ Las cinco secciones que siguen describen el servicio tal como es. Esta cuenta c�
 
 ### 1. Un servicio DNS que debe seguir respondiendo, y no debe mentir
 
-**Creíamos** que lo difícil sería la replicación. El requisito decía más: cada nodo responde por cada zona, un cambio hecho por un administrador nunca se pierde una vez aceptado, y el servicio sobrevive a la caída de dos nodos a la vez.
+**Creíamos** que lo difícil sería replicar. El requisito pedía más: todo nodo responde por toda zona, ningún cambio aceptado se pierde, y se toleran dos caídas simultáneas.
 
-**Decidimos** usar un registro (log) replicado con líder y confirmación por mayoría (Raft) sobre un grupo fijo, de cinco nodos por defecto, porque soportar dos fallos requiere cinco. **Descartamos** un primario con copias asíncronas (pierde cambios aceptados cuando se promueve una copia), una elección sin regla de mayoría (dos líderes bajo una partición), last-writer-wins o CRDTs (no pueden proteger la regla de que un CNAME va solo, y necesitan relojes), y etcd o Consul (el curso nos pide construir nosotros mismos la parte distribuida). Viewstamped Replication habría hecho el mismo trabajo; Raft tiene la descripción publicada más completa.
+**Decidimos** Raft (log replicado, líder, mayoría) sobre cinco nodos fijos, el mínimo para dos fallos. **Descartamos** copias asíncronas (pierden cambios), elección sin mayoría (dos líderes), LWW o CRDTs (no protegen la regla del CNAME) y etcd o Consul (el curso exige construirlo). Viewstamped Replication serviría igual; Raft está mejor documentado.
 
-**Nos costó** que cada escritura pase por un único líder, y una pertenencia que queda fija cuando se crea el grupo.
+**Nos costó** un único líder para escrituras y pertenencia fija.
 
 **Evidencia:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §3 y §5; [registro de decisiones](decisions.md), filas *Replicación* y *Pertenencia*; #26.
 
 ### 2. Las lecturas no pueden esperar al líder: tres regímenes
 
-**Creíamos** al principio que un nodo debía responder solo mientras pudiera probar que sus datos están al día. **Qué pasó** sobre el papel: cada cambio de líder detendría entonces las respuestas DNS durante un tiempo de elección, de uno a dos segundos, en todos los nodos. BIND hace lo contrario: un secundario sigue respondiendo hasta el EXPIRE de su zona.
+**Creíamos** que un nodo debía responder solo si probaba estar al día. **Qué pasó:** cada elección habría parado el DNS 1–2 s; BIND responde hasta el EXPIRE.
 
-**Decidimos** que cada nodo responde desde su propia copia, en uno de tres regímenes. **Fresh** (fresco) mientras tiene un lease (arrendamiento) de un líder con el que se ha puesto al día; **Stale** (rancio) durante una ventana W después de eso, todavía con la bandera de autoridad, porque una respuesta de hace unos segundos es mejor que ninguna; **Expired** (expirado) después de W, SERVFAIL con el error extendido 24, porque una respuesta de hace horas es peor que ninguna. W es al menos tres veces la elección más larga, así que una elección normal nunca hace expirar a un nodo. El momento en que un nodo estuvo al día por última vez se guarda en disco en tiempo de reloj de pared, de modo que un reinicio no puede alargar la ventana.
+**Decidimos** tres regímenes: **Fresh** con lease del líder; **Stale** durante W, aún con autoridad; **Expired** después, SERVFAIL con error extendido 24. W es al menos el triple de la elección más larga, y el último instante al día se guarda en disco para que un reinicio no alargue W.
 
-**Nos costó** que un cliente del lado minoritario de una partición pueda leer datos con una antigüedad de hasta W.
+**Nos costó** que una minoría particionada lea datos de hasta W.
 
 **Evidencia:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.5; [semántica](../design/semantics.md), la tabla de parámetros; #27, y el experimento con BIND en #17.
 
 ### 3. Ray ahora, Go después, y un solo núcleo para ambos
 
-**Creíamos** que escribiríamos el servicio una sola vez. **Qué pasó:** la Fase 1 tenía que correr sobre Ray, y Ray no tiene API oficial para Go (GoRay es un proyecto de terceros que aún necesita el runtime de Python). La Fase 2 tenía que correr sin Ray.
+**Qué pasó:** la Fase 1 exigía Ray, sin API oficial para Go; la Fase 2, sin Ray.
 
-**Decidimos** escribir un núcleo portable que no toca red, disco, hilos ni reloj, detrás de puertos, con Ray confinado a adaptadores delgados; `tests/test_boundaries.py` falla si Ray se filtra en el núcleo. **Descartamos** escribir en Python y luego reescribirlo todo en Go, un núcleo en Go supervisado por Ray (guardado como plan B), y GoRay.
+**Decidimos** un núcleo portable sin red, disco, hilos ni reloj, con Ray en adaptadores; `tests/test_boundaries.py` lo vigila. **Descartamos** reescribir todo, Go supervisado por Ray (plan B) y GoRay.
 
-**Nos costó** escribir el núcleo dos veces, en dos lenguajes. Se recuperó en el Acto V, cuando el nodo en Python se convirtió en la especificación del nodo en Go.
+**Nos costó** escribir el núcleo dos veces; se recuperó en el Acto V.
 
 **Evidencia:** [ADR 0002](../adr/0002-language-and-tooling.md), *Options considered*; #22, #23.
 
@@ -48,31 +48,31 @@ Las cinco secciones que siguen describen el servicio tal como es. Esta cuenta c�
 
 ### 4. Ray reinicia un actor, no su estado
 
-**Creíamos** que Ray nos daba los reinicios. **Qué pasó:** después de `kill -9`, la primera llamada falló con `ActorUnavailableError` 1.1 s más tarde, y la siguiente llegó a un proceso nuevo con la memoria **vacía**.
+**Creíamos** que Ray nos daba los reinicios. **Qué pasó:** tras `kill -9`, el actor volvió a 1.1 s con memoria **vacía**.
 
-**Cómo lo vimos:** un prototipo desechable de cinco actores, antes de fijar ningún diseño.
+**Cómo lo vimos:** un prototipo de cinco actores.
 
-**Decidimos** que la persistencia y la recuperación son responsabilidad nuestra, incluso sobre Ray, y que un nodo reiniciado sin nada es un estado normal: debe ponerse al día antes de responder con autoridad.
+**Decidimos** que la persistencia es nuestra y que un nodo vacío se pone al día antes de responder con autoridad.
 
 **Evidencia:** [resultados del prototipo](../architecture/prototype-results.md) §2; #24.
 
 ### 5. Una llamada en curso cuando el actor muere: el resultado es desconocido
 
-**Creíamos**, y lo escribimos antes de ejecutarlo, que una llamada fallida significa que la escritura no ocurrió. **Qué pasó:** quien llamaba recibía el mismo error entre 1.1 y 2.0 s después de la caída, hubiera ocurrido la escritura o no. Con los reintentos automáticos de Ray activados, las escrituras que ya habían ocurrido se ejecutaron **dos veces**, 100 veces de 100.
+**Creíamos** que una llamada fallida no escribía. **Qué pasó:** el error llegaba igual si la escritura ocurrió; con reintentos de Ray se aplicó **dos veces**, 100 de 100.
 
-**Cómo lo vimos:** el experimento inicial, con la predicción escrita antes de la corrida; tres de sus siete partes se cumplieron.
+**Cómo lo vimos:** el experimento inicial, con predicción previa.
 
-**Decidimos** que una respuesta administrativa puede ser *desconocida*, y que cada escritura lleva un ID de operación elegido por el cliente, guardado en una tabla de deduplicación que forma parte del estado replicado. Un reintento con el mismo ID obtiene el resultado registrado, desde cualquier nodo, después de cualquier cambio de líder. Los reintentos de Ray quedan desactivados. No fueron preferencias de diseño: el runtime nos obligó.
+**Decidimos** respuestas *desconocidas* y un ID de operación por escritura, deduplicado en el estado replicado: un reintento obtiene el resultado original desde cualquier nodo. Reintentos de Ray desactivados.
 
 **Evidencia:** [experimento inicial](../architecture/initial-experiment.md) §4.1, §5, §6; [DS-03](../design/data-persistence-security.md) §4.3; #105.
 
 ### 6. Ray repite los argumentos de un actor reiniciado, así que un nodo borrado fundó una segunda historia
 
-**Qué pasó:** un nodo reiniciado con el disco vacío votó de inmediato. En el simulador esto rompió la completitud del líder en 5 semillas de 5: un cambio que el grupo había aceptado podía perderse. La causa era Ray: reinicia un actor con los argumentos de su primer arranque, así que la bandera "este nodo fundó el grupo" volvía a ser verdadera.
+**Qué pasó:** Ray reinicia con los argumentos originales, así que un nodo con disco vacío volvía a ser "fundador" y votaba: completitud del líder rota en 5 de 5 semillas.
 
-**Cómo lo vimos:** la segunda auditoría del código.
+**Cómo lo vimos:** la segunda auditoría.
 
-**Decidimos** que un nodo sin archivos se está *uniendo*: no vota hasta que un líder lo ha puesto al día. Lo que lo decide es el propio archivo `meta` del nodo, no su configuración. SC-15 se convirtió en la prueba.
+**Decidimos** que un nodo sin archivos se está *uniendo* y no vota hasta ponerse al día; lo decide su archivo `meta`. SC-15 lo prueba.
 
 **Evidencia:** #106; [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) §5; [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.4.
 
@@ -82,27 +82,27 @@ Las cinco secciones que siguen describen el servicio tal como es. Esta cuenta c�
 
 ### 7. La primera corrida de caos: un líder reiniciado anunció una confirmación que no se había ganado
 
-**Qué pasó:** en la primera corrida aleatoria del prototipo de Raft, un líder reiniciado anunció un índice de confirmación antiguo antes de confirmar nada en su propio término, y los seguidores se consideraron Fresh con base en él.
+**Qué pasó:** un líder reiniciado anunció un índice de confirmación antiguo y los seguidores se creyeron Fresh.
 
-**Decidimos** que los heartbeats llevan una bandera `ready`, y que un líder sirve Fresh solo después de que se confirma el no-op de su término. También mantuvimos Pre-Vote, aunque no por seguridad: con él, la recuperación más lenta bajó de 2521 ms a 1739 ms. Después de la corrección, 2000 corridas no rompieron ningún invariante.
+**Decidimos** una bandera `ready`: el líder sirve Fresh tras confirmar el no-op de su término. Pre-Vote bajó la peor recuperación de 2521 a 1739 ms. Después, 2000 corridas sin fallos.
 
 **Evidencia:** [resultados del prototipo de Raft](../architecture/raft-spike-results.md) §3.1 a §3.3; #25.
 
 ### 8. Un nodo en pausa despertó y afirmó estar al día (la primera vez)
 
-**Qué pasó:** las corridas de caos 0 y 2 sobre Ray rompieron INV-6: un nodo respondió el serial 8 como Fresh cuando el 16 se había confirmado más de 500 ms antes. Mientras un nodo estaba en pausa, los heartbeats se acumularon en cola; cuando despertó, cada uno renovó el lease *desde ahora*, porque el bucle marcaba cada trama con el momento en que la sacaba de la cola.
+**Qué pasó:** se rompió INV-6: un nodo dio el serial 8 como Fresh con el 16 confirmado. Los heartbeats encolados en la pausa renovaron el lease al desencolarse.
 
-**Cómo lo vimos:** el escenario de caos sobre Ray. El simulador lo había ocultado, porque descartaba las tramas enviadas a un nodo en pausa.
+**Cómo lo vimos:** caos sobre Ray; el simulador descartaba esas tramas.
 
-**Decidimos** que una trama se procesa con el momento en que llegó, nunca más tarde que eso y nunca antes del último evento que vio el núcleo. El simulador ahora conserva las tramas de un nodo en pausa, y SC-11a y SC-11b son las pruebas de regresión. Este peligro volvió dos veces más (episodios 18 y 22).
+**Decidimos** usar el instante de llegada de cada trama. SC-11a y SC-11b son la regresión. Volvió dos veces (episodios 18 y 22).
 
 **Evidencia:** #65; [README de escenarios](../testing/scenarios/README.md), fila `sc-11a`, `sc-11b`.
 
 ### 9. Nuestras mediciones también estaban mal, y las conservamos
 
-**Qué pasó:** el primer EXP-1 contaba las escrituras tardías como nunca visibles; el primer EXP-7 contaba como malformadas las respuestas REFUSED del descarte de carga; un disco lleno rompió dos filas de EXP-3; el killer de memoria agotada de Ray perdió escenarios en una laptop de 15 GB.
+**Qué pasó:** EXP-1 y EXP-7 clasificaban mal resultados; un disco lleno y el killer de memoria de Ray estropearon corridas.
 
-**Decidimos** no borrar nunca una corrida fallida: queda en los resultados con una nota que dice qué estaba mal, y la corrida se repite.
+**Decidimos** no borrar ninguna corrida fallida: se anota y se repite.
 
 **Evidencia:** [resultados](../testing/results.md), las notas del 2026-11-21, 11-22 y 11-30; #76.
 
@@ -112,35 +112,35 @@ Las cinco secciones que siguen describen el servicio tal como es. Esta cuenta c�
 
 ### 10. Primera auditoría: ningún invariante roto, seis maneras de detener un nodo
 
-**Qué pasó:** 400 semillas en seis configuraciones de caos no rompieron ningún invariante de la replicación. Los bordes eran otra cosa. Un TXT de más de 65 535 octetos detenía todos los nodos para siempre. Cada escritura calculaba el hash de la zona entera, 10 ms al principio y 120 ms con 9 000 registros, hasta que el líder renunciaba. Ocho conexiones inactivas detenían el endpoint administrativo. Un paquete de 4 KB de punteros de nombres costaba 54 ms de CPU. Y la tabla de deduplicación olvidaba entradas según el reloj de pared del líder, así que un solo líder con el reloj adelantado un día hacía que un reintento se aplicara dos veces.
+**Qué pasó:** 400 semillas no rompieron la replicación, pero los bordes sí: un TXT gigante, el hash de zona completo (120 ms con 9 000 registros), conexiones inactivas, punteros de nombres costosos y deduplicación según el reloj del líder.
 
-**Decidimos**, cada cosa con una prueba que fallaba primero: tamaños de registro acotados, un hash de zona incremental, conexiones acotadas, y una tabla de deduplicación que guarda las últimas 100 000 operaciones según el orden del registro, sin ningún reloj. La latencia de escritura en p50 pasó de 105–167 ms a 12 ms.
+**Decidimos**, cada caso con una prueba previa: límites, hash incremental y deduplicación de las últimas 100 000 operaciones sin reloj. Escritura p50: de 105–167 a 12 ms.
 
 **Evidencia:** #104; [DS-03](../design/data-persistence-security.md) §4.3.
 
 ### 11. Segunda auditoría: un temporizador hacía dos trabajos
 
-**Qué pasó:** un líder en pausa durante 300 a 600 ms perdía su rol en 6 corridas de 10. Un solo temporizador decidía a la vez "ya no puedo probar que estoy al día" y "renuncio a ser líder".
+**Qué pasó:** un líder pausado 300–600 ms perdía el rol en 6 de 10 corridas: un temporizador decidía a la vez dejar Fresh y renunciar.
 
-**Decidimos** separarlos: S = 300 ms para dejar de responder como Fresh, Q = 800 ms para renunciar al rol. Las corridas con líder depuesto pasaron de 6 de 10 a 0. La misma auditoría añadió la confirmación en grupo: con 16 escritores, 173 escrituras por segundo se convirtieron en 587; con 64 escritores, el código antiguo perdía a su líder y rechazaba 1356 de 1920 escrituras, el nuevo las aceptó todas.
+**Decidimos** S = 300 ms para Fresh y Q = 800 ms para renunciar: 0 de 10. La confirmación en grupo llevó 16 escritores de 173 a 587 escrituras/s.
 
 **Evidencia:** #106; [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.4.
 
 ### 12. Ir más rápido rompió una garantía de seguridad
 
-**Qué pasó:** a 587 escrituras por segundo, la tabla de deduplicación de 100 000 IDs cubre unos 170 s. Pero una solicitud firmada es válida hasta 600 s (300 s a cada lado del reloj del nodo), así que una copia repetida tarde podía encontrar su ID ya olvidado y aplicarse dos veces. La optimización del episodio 11 había debilitado en silencio la protección contra repeticiones.
+**Qué pasó:** a 587 escrituras/s, 100 000 IDs cubren 170 s, pero una solicitud firmada vale 600 s: una repetición tardía podía aplicarse dos veces.
 
-**Decidimos** limitar las escrituras en el líder a 100 por segundo con una ráfaga de 1000: en 600 s, como máximo 1000 + 100 × 600 = 61 000 operaciones, menos que las 100 000 que guarda la tabla. Un nodo se niega a arrancar con una configuración para la cual la tabla sería demasiado pequeña.
+**Decidimos** limitar a 100 escrituras/s, ráfaga 1000: como máximo 61 000 operaciones en 600 s. El nodo no arranca si la tabla queda corta.
 
-**Nos costó** un techo de 100 escrituras por segundo, al que una zona DNS no se acerca.
+**Nos costó** un techo de 100 escrituras/s, lejano para DNS.
 
 **Evidencia:** #108; [DS-03](../design/data-persistence-security.md) §4.3, §8.4; [registro de decisiones](decisions.md), fila *Reintentos*.
 
 ### 13. Un timeout respondía "no encontrado"
 
-**Qué pasó:** preguntar a un nodo por una operación que no podía alcanzar a tiempo devolvía 404. Un cliente podía leerlo como "nunca se aplicó", enviar el cambio otra vez con un ID nuevo, y aplicarlo dos veces.
+**Qué pasó:** un timeout devolvía 404, y el cliente podía reenviar con otro ID.
 
-**Decidimos** que un nodo que no puede responder dice 503 con `Retry-After`, nunca 404.
+**Decidimos** 503 con `Retry-After`.
 
 **Evidencia:** #107, #110.
 
@@ -150,47 +150,45 @@ Las cinco secciones que siguen describen el servicio tal como es. Esta cuenta c�
 
 ### 14. Nuestras propias tramas sobre TCP, y el bug que Ray había ocultado
 
-**Decidimos** usar tramas con prefijo de longitud, cada una con un MAC bajo la clave del grupo, una conexión por par, enviar y olvidar. Los mensajes de Raft son de una sola vía y sobreviven a las pérdidas; un framework de RPC como gRPC ocultaría la gestión de conexiones y los reintentos, que según el curso nuestro código debe controlar, y sería la primera dependencia del módulo.
+**Decidimos** tramas con longitud y MAC, una conexión por par; gRPC ocultaría conexiones y reintentos.
 
-**Qué pasó** con procesos reales: la conmutación por fallo tardaba p99 3.8 s. El kernel acepta la primera escritura en una conexión que el par ya cerró, así que después de que un par se reiniciaba, la primera trama hacia él, a menudo una respuesta de Pre-Vote, desaparecía y hacía falta una segunda ronda de elección en 4 caídas de 6. Sobre Ray esto no podía pasar: su transporte no mantiene conexiones.
+**Qué pasó:** conmutación p99 de 3.8 s: tras reiniciarse un par, la primera trama se perdía en la conexión muerta.
 
-**Decidimos** comprobar si una conexión inactiva es legible antes de escribir en ella, y reconectar de inmediato. El p99 bajó a 1.85 s.
+**Decidimos** comprobar la conexión antes de escribir: p99 1.85 s.
 
 **Evidencia:** #85, #92; [resultados](../testing/results.md), notas del 2026-11-24; [registro de decisiones](decisions.md), fila *Comunicación*.
 
 ### 15. Nuestro propio servidor HTTP
 
-**Qué pasó:** con dieciséis escritores, el servidor de la biblioteca estándar iniciaba un hilo por solicitud, dejaba sin tiempo al bucle del nodo, y el líder renunciaba.
+**Qué pasó:** con 16 escritores, un hilo por solicitud ahogaba el bucle y el líder renunciaba.
 
-**Decidimos** usar un servidor HTTP/1.0 estricto propio: 8 trabajadores, una cola de 32, 429 inmediato cuando está llena, plazos para la cabecera y el cuerpo. En Go lo mantuvimos en lugar de `net/http`, que inicia una goroutine por conexión sin límite y acepta una cabecera repetida, y una cabecera repetida haría ambiguo el texto firmado.
+**Decidimos** HTTP/1.0 estricto: 8 trabajadores, cola de 32, 429 si se llena. En Go evitamos `net/http`: goroutines sin límite y cabeceras repetidas, ambiguas para la firma.
 
-**Nos costó** escribir y probar nosotros mismos un parser, límites y timeouts.
+**Nos costó** mantener parser y límites propios.
 
 **Evidencia:** #103; [registro de decisiones](decisions.md), fila *Comunicación*.
 
 ### 16. Docker puede ejecutar los procesos, y no decidir nada
 
-**Decidimos** usar un `docker run` simple por nodo, sin Compose. Luego una auditoría de lo que Docker hacía por nosotros eliminó tres cosas que estaban haciendo nuestro trabajo: la resolución de nombres de Docker (ahora direcciones fijas en una subred propia), la política de reinicio, y el health check. Un nodo que muere sigue muerto hasta que un operador o una prueba lo arranca; quién está vivo, quién lidera y qué pasa entonces lo decide nuestro código.
+**Decidimos** un `docker run` por nodo, sin resolución de nombres, reinicio ni health check de Docker: vida y liderazgo los decide nuestro código.
 
-**Nos costó** reiniciar a mano un nodo muerto; la ganancia es que cada fallo en una prueba es uno que manejó nuestro código.
+**Nos costó** reiniciar nodos a mano; a cambio, cada fallo lo maneja nuestro código.
 
 **Evidencia:** #87, #89, #97; [operaciones](../operations.md); [comparación](../testing/comparison.md), fila *A node dies*.
 
 ### 17. Ramas que solo se encuentran al final
 
-**Qué pasó** cuando el trabajo de la Fase 1 sin Ray se fusionó en `main` para la Fase 2: se fusionó sin conflictos y se rompió. Desde el episodio 6, un nodo sin archivos vota solo si fundó el grupo, y sobre Ray esa bandera venía de Ray; un grupo de procesos no tenía forma de fijarla, así que un grupo nuevo **no elegía a nadie**. Más tarde los escenarios de inundación fallaron en ambos nodos: la inundación administrativa no estaba firmada, así que después de 20 fallos el bloqueo por dirección dejaba fuera las propias sondas de la prueba. Cada funcionalidad era correcta; nunca se habían encontrado.
+**Qué pasó:** al fusionar, la bandera de fundador venía de Ray y un grupo de procesos **no elegía a nadie**; la inundación sin firmar bloqueaba las sondas de la prueba.
 
-**Decidimos** usar una bandera `--bootstrap` que se da solo en el primer arranque de un grupo, y una inundación firmada (una corrida: 1353 escrituras aceptadas, 10 423 rechazadas con 429). La comprobación de la inundación DNS pedía al menos un REFUSED de un nodo que lo estaba respondiendo todo; ahora comprueba que no quede sin responder más de lo que cabe en una cola.
+**Decidimos** `--bootstrap` en el primer arranque e inundación firmada (1353 aceptadas, 10 423 rechazadas con 429).
 
 **Evidencia:** #119, #144.
 
 ### 18. Go como traducción, comprobada contra Python
 
-**Creíamos** que el nodo en Go había que diseñarlo de nuevo. **Qué pasó:** Ray lo importaban solo tres adaptadores, y el núcleo era una función pura de un evento a acciones.
+**Creíamos** que Go requería rediseño. **Qué pasó:** el núcleo era una función pura.
 
-**Decidimos** traducir, no rediseñar, y hacer del nodo en Python la especificación: cada paquete de Go reproduce entradas grabadas desde Python y debe dar las mismas salidas. 86 148 llamadas de Raft en 66 nodos, 40 corridas del almacenamiento con cortes de energía, 9 814 consultas DNS byte a byte, 11 747 casos de archivos maestros con sus textos de error, 5 894 casos de endpoints. Los desajustes fueron instructivos: zlib en la máquina de CI comprimía el mismo texto en bytes distintos, una versión de parche de Python imprimía de otra forma las direcciones IPv4 mapeadas, y `encoding/json` de Go no puede producir JSON canónico, así que se escribió a mano.
-
-Luego los escenarios encontraron un bug que solo tenía Go. En un seguidor con un disco lento, el nodo en Go respondía Fresh con una entrada faltante (3 corridas de 5; Python pasó 5 de 5). El `select` de Go elige al azar entre los canales listos, así que un tick podía ejecutarse antes que tramas que estaban esperando, mover el reloj a ahora, y dejar que un heartbeat en cola renovara el lease con una confirmación antigua: **el peligro del episodio 8, la segunda vez**. Ahora las tramas van primero, como en Python.
+**Decidimos** traducir con Python como especificación: Go reproduce entradas grabadas (86 148 llamadas de Raft, 9 814 consultas DNS, entre otras). Un bug solo de Go: `select` podía procesar un tick antes de tramas en espera, **el peligro del episodio 8, la segunda vez**. Ahora las tramas van primero.
 
 **Evidencia:** [plan de la Fase 2](../phase2-plan.md) §2, §5; #122 a #140; #145; [resultados](../testing/results.md), *The scenarios on the Go node, 2026-12-23*.
 
@@ -200,37 +198,35 @@ Luego los escenarios encontraron un bug que solo tenía Go. En un seguidor con u
 
 ### 19. Cada solicitud rechazada costaba un fsync
 
-**Qué pasó** en una revisión del nodo en Go: cada registro de auditoría se volcaba a disco antes de su respuesta, rechazos incluidos, así que un flujo de solicitudes rechazadas gastaba el disco del registro de Raft. Además, la ruta de envío esperaba 1 ms para detectar un par cerrado, lo que limitaba a un par por debajo de 1000 tramas por segundo, y el cuerpo de una solicitud administrativa se leía antes de comprobar su firma.
+**Qué pasó:** cada registro de auditoría, incluso de rechazos, hacía fsync y consumía el disco del log.
 
-**Decidimos** que solo el registro de una escritura que el nodo aceptó espera su fsync; las lecturas y los rechazos se vuelcan de forma diferida, en menos de un segundo. La comprobación de par cerrado se convirtió en un peek no bloqueante, y la cabecera se comprueba antes de leer el cuerpo. Luego el archivo de auditoría se dividió en segmentos de 64 MiB, con un máximo de 8 conservados, y la cadena de hashes atravesándolos.
+**Decidimos** fsync solo para escrituras aceptadas; el resto en menos de un segundo. Auditoría en segmentos de 64 MiB, máximo 8.
 
-**Nos costó** perder, ante un corte de energía, los registros de las últimas lecturas y rechazos (nunca los de una escritura respondida), y perder los registros de auditoría más antiguos salvo que alguien los copie fuera.
+**Nos costó** perder, ante un corte, los últimos registros de lecturas y rechazos.
 
 **Evidencia:** #147, #149; [DS-03](../design/data-persistence-security.md) §8.5.
 
 ### 20. La campaña: una comprobación más estrecha que su propio reloj
 
-**Qué pasó:** de 102 corridas de escenarios sobre Go, una falló: SC-05a. Todos los invariantes se cumplieron; la comprobación no encontró ninguna muestra en su ventana, porque en el nivel 3 la ventana se reduce 200 ms en cada extremo y quedaba de 100 ms de ancho, mientras que el estado se muestrea cada 103 ms.
+**Qué pasó:** de 102 corridas falló SC-05a, sin invariantes rotos: su ventana de 100 ms era menor que el muestreo de 103 ms.
 
-**Decidimos** ensanchar el final de la ventana, no su inicio, que es la cota que importa. 10 de 10 después.
+**Decidimos** ensanchar el final, no la cota inicial: 10 de 10.
 
 **Evidencia:** [resultados](../testing/results.md), notas del 2026-12-30; #152.
 
 ### 21. Escrituras más lentas en Go, y era el disco
 
-**Qué pasó:** un escritor obtuvo 63 escrituras por segundo en Go frente a 211 en Ray. En macOS, `File.Sync` de Go vacía la caché de la unidad (`F_FULLFSYNC`, 3.96 ms), mientras que un `fsync` simple tarda 0.05 ms, y cada escritura espera tres de ellos. Las cifras de Ray se tomaron en Linux.
+**Qué pasó:** 63 escrituras/s en Go frente a 211 en Ray: en macOS, `File.Sync` usa `F_FULLFSYNC` (3.96 ms frente a 0.05 ms).
 
-**Concluimos** que el experimento medía una durabilidad más fuerte, no el lenguaje, y lo dijimos en la comparación. Los experimentos que deciden los temporizadores del protocolo (conmutación por fallo, propagación, la antigüedad de las respuestas Stale) son iguales en ambos; los que decide el código son más rápidos en Go (reinicio, y DNS con p99 de 0.32 ms frente a 4.36 ms).
+**Concluimos** que se medía durabilidad, no lenguaje; DNS p99 es 0.32 ms en Go frente a 4.36 ms.
 
 **Evidencia:** [comparación](../testing/comparison.md); #152.
 
 ### 22. Un nodo en pausa afirmó estar al día (la tercera vez), y un juez que se equivocaba con los relojes
 
-**Qué pasó:** semilla de caos 0 con cinco nodos. Un seguidor en pausa durante 13 s despertó con 130 tramas; el bucle toma como máximo 64 por vuelta, así que el resto se procesó después del tick, con su tiempo, y un heartbeat antiguo renovó el lease: Fresh con el serial 29 mientras el 43 estaba confirmado. Ambos runtimes lo tenían; el simulador no, porque procesa cada trama en el momento de su llegada.
+**Qué pasó:** un seguidor despertó con 130 tramas; el bucle toma 64 por vuelta y un heartbeat antiguo renovó el lease: serial 29 Fresh con el 43 confirmado.
 
-**Decidimos** que toda trama que llegó antes del tiempo de la vuelta se procesa antes del tick, pasando de 64 si hace falta, sin reordenar. SC-11c lo reproduce: 0 de 5 en Go y 0 de 2 en Python antes, todas pasan después.
-
-El mismo barrido hizo fallar otras dos semillas, y esas fueron culpa nuestra: el juez contaba W en tiempo real, mientras que un nodo lo cuenta con su propio reloj, y esas semillas habían ralentizado ese reloj un 18 %. El nodo tenía razón. El juez ahora estira la cota según la tasa del reloj.
+**Decidimos** procesar antes del tick toda trama ya llegada: SC-11c pasa. Además, el juez ahora ajusta W a relojes ralentizados.
 
 **Evidencia:** [QA](../testing/qa.md); #153.
 
@@ -238,19 +234,19 @@ El mismo barrido hizo fallar otras dos semillas, y esas fueron culpa nuestra: el
 
 ## El hilo conductor: un peligro, encontrado tres veces
 
-Los episodios 8, 18 y 22 son un mismo error visto desde tres lugares. Un lease dice "escuché al líder hace poco". Si un heartbeat se procesa con un tiempo posterior al de su llegada, un mensaje antiguo renueva el lease y el nodo responde Fresh con datos antiguos. Apareció primero en el runtime de Ray (marcado al sacarlo de la cola), luego en el `select` de Go (un tick antes de las tramas en espera), luego en el lote de 64 tramas (el resto después del tick). Cada vez la regla se acercó más al núcleo, y cada vez quedó un escenario para mantenerla corregida: SC-11a y SC-11b, SC-13b, SC-11c. Lo que lo encontró cada vez no fue leer el código. Fue el invariante INV-6, comprobado en cada respuesta de cada corrida.
+Los episodios 8, 18 y 22 son el mismo error: un heartbeat procesado tarde renueva el lease con datos antiguos. Cada arreglo dejó un escenario (SC-11a y SC-11b, SC-13b, SC-11c); siempre lo detectó INV-6.
 
 ## Lo que aceptamos y todavía cargamos
 
-- Un lease puede ser renovado por heartbeats que se acumularon mientras el **proceso entero** estaba congelado, durante hasta un lease; la cota de frescura se cumple mientras el retraso de un heartbeat se mantenga por debajo de unos 480 ms ([sección 5](5-failures.md)).
-- Una zona que difiere entre nodos se detecta y se responde con SERVFAIL, no se repara automáticamente ([semántica](../design/semantics.md)).
-- El tráfico está autenticado, no cifrado; la cadena de auditoría no está firmada ([DS-03](../design/data-persistence-security.md) §8).
-- La pertenencia es fija; el fallo del propio servicio de control de Ray nunca se midió, y ya no importa.
+- Un proceso entero congelado puede renovar su lease con heartbeats acumulados; la cota exige retrasos menores de 480 ms ([sección 5](5-failures.md)).
+- Una zona divergente responde SERVFAIL sin repararse ([semántica](../design/semantics.md)).
+- Tráfico autenticado, no cifrado; auditoría sin firma ([DS-03](../design/data-persistence-security.md) §8).
+- Pertenencia fija.
 
 ## Lo que nos diríamos a nosotros mismos al principio
 
-1. **Escribir la predicción antes de la corrida.** El hallazgo más útil de la Fase 1, que una llamada fallida aún puede haber hecho la escritura, vino de un experimento cuya predicción estaba equivocada.
-2. **Rara vez es el núcleo lo que se rompe.** Dos auditorías no encontraron nada en la replicación y una docena de maneras de detener un nodo en sus bordes.
-3. **Una optimización puede debilitar una garantía en otro lugar.** La confirmación en grupo acortó la memoria de la tabla de deduplicación por debajo de la vida de una solicitud firmada.
-4. **Conservar las corridas fallidas.** Son el registro de lo que las pruebas podían y no podían ver.
-5. **Una segunda implementación es una prueba.** Traducir a Go contra el comportamiento grabado de Python encontró bugs en ambos.
+1. Escribir la predicción antes de medir.
+2. Rara vez falla el núcleo; fallan los bordes.
+3. Una optimización puede debilitar otra garantía.
+4. Conservar las corridas fallidas.
+5. Una segunda implementación es una prueba.
