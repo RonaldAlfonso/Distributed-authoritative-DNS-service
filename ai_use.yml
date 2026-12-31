@@ -20,14 +20,17 @@ ai_use:
   activities:
     - architecture and design discussion, with the alternatives of each decision (ADRs, design documents)
     - artifacts and documents that explain a problem graphically (diagrams, tables, pages that can be explored)
-    - implementation (replicated log, DNS, persistence, administrative interface, Ray adapters, a visual console)
-    - test generation
+    - implementation (replicated log, DNS, persistence, administrative interface, Ray adapters, the Python node without Ray, its translation to Go, the Docker launcher, a visual console)
+    - test generation, with the recorded cases that compare the Go node with the Python one
+    - writing the documentation, the architecture report included
     - debugging and audit of the code
     - reading and summarizing the course material and the cited RFCs
     - study material outside the repository
   verification:
     - public deterministic tests (python3 -m unittest discover -s tests) and the tests of the console (PYTHONPATH=src:ui python3 -m unittest discover -s ui/tests -t ui)
-    - seeded sweeps of the deterministic simulator and the fault and workload scenarios (SC-00 to SC-15) on the simulator and on Ray
+    - seeded sweeps of the deterministic simulator and the fault and workload scenarios (SC-00 to SC-16) on the simulator, on Ray (Phase 1) and on processes of the service (docs/testing/results.md)
+    - the tests of the Go node (go test -race ./... in native/), which replay inputs recorded from the Python node (tests/golden)
+    - real containers of the Go node with two of five killed at once (tests/test_deploy.py, GoDockerDeploymentTest), on every pull request
     - experiments with the prediction written before the run (docs/architecture/initial-experiment.md)
     - the console driven in a browser against a real group of Ray nodes, also inside Docker
     - every change is read, run and tested by its author before it is committed, and each pull request is opened for review by the other member
