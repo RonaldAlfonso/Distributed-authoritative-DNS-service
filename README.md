@@ -2,6 +2,7 @@
 
 P18 (Distributed Systems 2026): distributed authoritative DNS service.
 
+- **Where to start reading: [docs/README.md](docs/README.md)**, the index of the documents
 - Phase 2, the service without Ray: the Go node in [native/](native) and the [architecture report](docs/report/README.md); the
   [work plan](docs/phase2-plan.md)
 - Phase 1 (Ray prototype and its documents): [docs/phase1.md](docs/phase1.md)
@@ -135,8 +136,24 @@ has the options, what each card runs, where each thing on the screen comes from,
 
 ## Development
 
-The first delivery is written in Python 3.10 or newer. The core uses only the standard library.
+The service handed in is the Go module in [native/](native). It needs Go 1.27 and uses only the standard library.
+
+    cd native
+    go vet ./... && go test -race ./...
+    go build -o bin/p18-node ./cmd/p18-node
+
+The Python code needs Python 3.10 or newer, and only Ray's own adapters need anything outside the standard library. From the root:
 
     PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-Layout: `src/p18/core` (portable core), `src/p18/ports` (interfaces), `src/p18/adapters` (Ray, sockets and other runtime code). See `docs/adr/0002-language-and-tooling.md`.
+| Path | What it holds |
+|------|---------------|
+| `native/cmd/p18-node` | The node, the program that runs in each container |
+| `native/cmd/p18-standalone` | One node with no replication, for trying the resolver |
+| `native/internal` | The packages of the node: the portable core, which reaches no network, disk or clock, and the adapters around it. [Component profiles](docs/report/3-components.md) has a section for each component |
+| `src/p18/core`, `ports`, `adapters` | The Python node with the same split, and the tools that stay in Python: the launcher (`deploy`), the administrator's client, the audit check and the scenario harness |
+| `tests` | The Python suite, and the tests that drive Go nodes. `tests/golden` has the recorded cases that both nodes must repeat |
+| `ui` | The visual console |
+
+Why the core is kept apart from the adapters: [ADR 0002](docs/adr/0002-language-and-tooling.md). The tests on real processes and containers:
+[operations](docs/operations.md), section 9. How to propose a change: [CONTRIBUTING.md](CONTRIBUTING.md).
