@@ -69,7 +69,7 @@ end
 function Para(el)
   -- A paragraph that is only an image is a figure across the text width.
   if #el.content == 1 and el.content[1].t == "Image" then
-    return raw("\\begin{center}\\includegraphics[width=\\textwidth,height=0.45\\textheight,keepaspectratio]{"
+    return raw("\\begin{center}\\includegraphics[width=\\textwidth,height=0.62\\textheight,keepaspectratio]{"
       .. el.content[1].src .. "}\\end{center}")
   end
 end

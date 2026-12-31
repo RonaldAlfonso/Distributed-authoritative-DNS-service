@@ -122,7 +122,8 @@ def draw_mermaid(source, pdf):
     with open(page, "w", encoding="utf-8") as f:
         f.write(f"""<!DOCTYPE html><html><head><meta charset="utf-8"><script src="{MERMAID_JS}"></script>
 <style>body{{margin:0}}</style></head><body><pre class="mermaid">{source}</pre>
-<script>mermaid.initialize({{startOnLoad:false, theme:'neutral', fontFamily:'Helvetica'}});
+<script>mermaid.initialize({{startOnLoad:false, theme:'neutral', fontFamily:'Helvetica', themeVariables:{{fontSize:'17px'}},
+ sequence:{{actorMargin:24, boxMargin:6, messageFontSize:18, noteFontSize:18, actorFontSize:18}}}});
 mermaid.run().then(()=>{{const s=document.querySelector('svg');const v=s.viewBox.baseVal;
 s.style.maxWidth='none';s.setAttribute('width',v.width);s.setAttribute('height',v.height);
 const w=Math.ceil(v.width)+2,h=Math.ceil(v.height)+2;

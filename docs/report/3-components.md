@@ -23,6 +23,72 @@ pruebas de Python (`tests/test_zonestate.py`, `tests/test_resolver.py`, …), el
 | Fuera de los nodos, mantenido en Python | [A13 cliente de administración](#a13-cliente-de-administración-p18adaptersadmin_client) |
 | Solo para pruebas | [A12 canal de control](#a12-canal-de-control-internalcontrol) · [T4 envoltorios de fallos](#t4-envoltorios-de-fallos-internalfaults) |
 
+**Cómo encajan.** La figura muestra un nodo por dentro. Una consulta DNS nunca entra al bucle: A1 y C3 la responden leyendo la vista que el bucle
+publica. Una escritura sí entra: pasa por A4, que comprueba firma y permiso, y llega al bucle, donde Raft la replica y la guarda en disco.
+
+```mermaid
+flowchart TB
+  dnsc(["cliente DNS"])
+  adm(["administrador: A13"])
+  peers(["los otros nodos"])
+  subgraph nodo["un proceso p18-node (A7, A10)"]
+    A1["A1 servidor DNS"]
+    C3["C3 resolvedor<br/>con C2 zonas y C1 datos DNS"]
+    vista[/"vista publicada, inmutable"/]
+    A4["A4 punto de acceso administrativo<br/>C7: firma, permiso, auditoría"]
+    A9["A9 transporte<br/>tramas C8 con MAC"]
+    subgraph bucle["A8: el bucle, una sola goroutine"]
+      C4["C4 nodo"]
+      C5r["C5 Raft"]
+      C5s["C5 estado replicado<br/>aplica operaciones C7"]
+      C6["C6 almacén"]
+    end
+    A5[("A5 disco")]
+  end
+  dnsc -- "consulta UDP/TCP" --> A1
+  A1 --> C3
+  C3 -- "lee" --> vista
+  adm -- "HTTP firmado" --> A4
+  A4 -- "Admin, Read" --> C4
+  peers <-- "TCP 7000" --> A9
+  A9 <--> C4
+  C4 --> C5r
+  C5r -- "entradas confirmadas" --> C5s
+  C5r -- "término, voto, registro" --> C6
+  C6 --> A5
+  C5s -- "publica" --> vista
+```
+
+**Una escritura, de principio a fin.** La respuesta 200 sale solo cuando una mayoría tiene la entrada en disco; los seguidores la aplican con el
+latido siguiente. La [sección 4](4-operation.md) sigue este camino con tiempos medidos.
+
+```mermaid
+sequenceDiagram
+  participant Cl as A13 cliente
+  participant A4 as A4 del líder
+  participant L as bucle del líder
+  participant F as cada seguidor
+  participant Q as cliente DNS
+  Cl->>A4: POST /v1/ops firmado, con su ID de operación
+  A4->>A4: firma, hora, permiso, límite de tasa
+  A4->>L: Admin(op)
+  par
+    L->>L: añade al registro, en disco
+  and
+    L->>F: AppendEntries
+    F->>F: añade al registro, en disco
+    F-->>L: lo tengo hasta el índice i
+  end
+  Note over L: una mayoría la tiene: confirmada
+  L->>L: C5 estado la aplica y publica la vista
+  L-->>A4: applied
+  A4-->>Cl: 200 aceptada, y una línea de auditoría
+  L->>F: latido con el nuevo índice confirmado
+  F->>F: aplica y publica su vista
+  Q->>F: consulta
+  F-->>Q: el dato nuevo, con AA
+```
+
 ---
 
 ## C1 datos DNS (`internal/dns`)
@@ -57,6 +123,26 @@ pruebas de Python (`tests/test_zonestate.py`, `tests/test_resolver.py`, …), el
 
 ## C3 resolvedor (`internal/resolver`)
 
+**Qué responde un nodo según su régimen.** El resolvedor decide primero el régimen y después la respuesta. Un nodo pasa a Stale si deja de oír a un
+líder listo, y a Expired si eso dura más de W. Vuelve a Fresh en cuanto recibe un lease y aplica lo que el líder anunció.
+
+```mermaid
+stateDiagram-v2
+  direction TB
+  state "Starting: SERVFAIL, error 14" as Starting
+  state "Fresh: responde, con AA" as Fresh
+  state "Stale: última versión aplicada, con AA" as Stale
+  state "Expired: SERVFAIL, error 24" as Expired
+  [*] --> Starting
+  Starting --> Stale: disco comprobado, fresco hace menos de W
+  Starting --> Expired: disco comprobado, fresco hace más de W
+  Fresh --> Stale: sin latido de un líder listo durante L
+  Stale --> Expired: pasa W sin volver a Fresh
+  Stale --> Fresh: lease, y aplicado lo anunciado
+  Expired --> Fresh: lease, y aplicado lo anunciado
+```
+
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Responder una consulta DNS a partir de la vista del nodo: los bytes de una consulta y la hora → los bytes de la respuesta, o ninguno |
@@ -88,6 +174,39 @@ pruebas de Python (`tests/test_zonestate.py`, `tests/test_resolver.py`, …), el
 ## C5 Raft (`internal/raft`)
 
 > **Cómo llegamos aquí.** La marca `ready` en los latidos vino de la primera corrida de caos, donde un líder reiniciado anunció una confirmación que no se había ganado ([7](0-story.md#7-la-primera-corrida-de-caos-un-líder-reiniciado-anunció-una-confirmación-que-no-se-había-ganado)); S y Q son dos temporizadores porque un solo temporizador que hacía ambos trabajos depuso a un líder pausado 300 ms en 6 corridas de 10 ([11](0-story.md#11-segunda-auditoría-un-temporizador-hacía-dos-trabajos)).
+
+**Los papeles de un nodo en Raft.** Pre-Vote añade un paso antes de la elección: un nodo pregunta si lo votarían antes de subir el término, así que
+un nodo que estuvo aislado no tumba al líder cuando vuelve.
+
+```mermaid
+stateDiagram-v2
+  direction TB
+  state "Candidato: término + 1, voto en disco antes de pedirlo" as Candidato
+  state "Líder: añade un no-op, listo al confirmarlo" as Líder
+  [*] --> Seguidor
+  Seguidor --> Precandidato: 1 a 2 s sin líder
+  Precandidato --> Seguidor: una mayoría no lo votaría
+  Precandidato --> Candidato: una mayoría lo votaría
+  Candidato --> Líder: votos de una mayoría
+  Candidato --> Seguidor: ve un líder o un término mayor
+  Líder --> Seguidor: Q sin respuesta de una mayoría, o término mayor
+```
+
+> **Por qué Raft.** Nuestro caso: escrituras administrativas raras, consultas DNS constantes, reglas que cruzan registros (un CNAME va solo,
+> `if_version`) y dos fallos a la vez.
+>
+> - **Hace falta consenso.** Una escritura condicional (`if_version`) es un compare-and-set, y eso no se puede construir sin consenso. Quedan fuera
+>   LWW, los CRDT y los quórums sin líder al estilo Dynamo, que solo dan leer y escribir.
+> - **Mayoría, no copias.** Con 2f+1 = 5 nodos, una escritura confirmada sobrevive a dos caídas. Un primario con copias asíncronas pierde lo
+>   aceptado al promover una copia. La replicación en cadena necesita alguien que decida la cadena, y ese alguien ya necesita consenso.
+> - **Su costo no nos toca.** Toda escritura pasa por el líder, pero las escrituras son raras. Las consultas no pasan por Raft: cada nodo responde
+>   desde su copia, según su régimen.
+> - **Raft y no VR o Multi-Paxos.** Resuelven lo mismo. Raft tiene publicado completo lo que necesitábamos (elección, instantáneas, Pre-Vote) y
+>   separa la elección de la replicación, así que el simulador comprobó cada invariante por separado.
+> - **Frente a CAP.** Las escrituras eligen consistencia: sin mayoría no se escribe. Las lecturas eligen disponibilidad con un retraso acotado:
+>   Stale durante W, después SERVFAIL.
+> - **Probado antes de comprometernos.** 2000 corridas del prototipo con semilla, con particiones, caídas y deriva de reloj, sin romper un
+>   invariante ([ADR 0001](../adr/0001-replication-and-failure-model.md) §8).
 
 | Campo | |
 |-------|-|
