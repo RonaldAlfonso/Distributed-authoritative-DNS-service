@@ -44,8 +44,7 @@ restart cannot stretch the window.
 
 **It cost** that a client on the minority side of a partition may read data up to W old.
 
-**Evidence:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.5; [semantics](../design/semantics.md), the parameter table;
-#27, and the BIND experiment in #17.
+**Evidence:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.5; [semantics](../design/semantics.md), the parameter table; #27, and the BIND experiment in #17.
 
 ### 3. Ray now, Go later, and one core for both
 
