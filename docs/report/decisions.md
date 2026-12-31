@@ -4,18 +4,7 @@ La tabla responde las diecisiete preguntas del curso e indica *por qué un mecan
 (replicación y fallos), [DS-02](../design/semantics.md) (semántica) y [DS-03](../design/data-persistence-security.md) (datos, persistencia,
 seguridad).
 
-Los episodios de la [sección 0](0-story.md) que decidieron cada fila son: *Replicación* y *Pertenencia*,
-[1](0-story.md#1-un-servicio-dns-que-debe-seguir-respondiendo-y-no-debe-mentir); *Consistencia* y *Política ante particiones*,
-[2](0-story.md#2-las-lecturas-no-pueden-esperar-al-líder-tres-regímenes); *Reintentos*,
-[5](0-story.md#5-una-llamada-en-curso-cuando-el-actor-muere-el-resultado-es-desconocido),
-[10](0-story.md#10-primera-auditoría-ningún-invariante-roto-seis-maneras-de-detener-un-nodo),
-[12](0-story.md#12-ir-más-rápido-rompió-una-garantía-de-seguridad); *Recuperación*, [4](0-story.md#4-ray-reinicia-un-actor-no-su-estado),
-[6](0-story.md#6-ray-repite-los-argumentos-de-un-actor-reiniciado-así-que-un-nodo-borrado-fundó-una-segunda-historia); *Detección de fallos*,
-[7](0-story.md#7-la-primera-corrida-de-caos-un-líder-reiniciado-anunció-una-confirmación-que-no-se-había-ganado),
-[11](0-story.md#11-segunda-auditoría-un-temporizador-hacía-dos-trabajos); *Comunicación*,
-[14](0-story.md#14-nuestras-propias-tramas-sobre-tcp-y-el-error-que-ray-había-ocultado), [15](0-story.md#15-nuestro-propio-servidor-http);
-*Descubrimiento y arranque*, [17](0-story.md#17-ramas-que-solo-se-encuentran-al-final); *Seguridad*,
-[19](0-story.md#19-cada-solicitud-rechazada-costaba-un-fsync).
+La [sección 6](6-evolution.md) explica qué errores llevaron a cada decisión: *Replicación*, *Pertenencia*, *Consistencia* y *Política ante particiones* en [6.1](6-evolution.md#61-modelo-de-replicación-y-de-lectura); *Comunicación* y *Descubrimiento y arranque* en [6.2](6-evolution.md#62-de-ray-a-go); *Reintentos* y *Recuperación* en [6.3](6-evolution.md#63-estado-y-reintentos); *Detección de fallos* en [6.4](6-evolution.md#64-elección-y-frescura-de-las-lecturas); *Seguridad* en [6.5](6-evolution.md#65-robustez-y-rendimiento).
 
 | Requisito | Ray, Fase 1 | Candidatos nativos | Diseño seleccionado | Motivo y compromiso |
 |-----------|-------------|--------------------|---------------------|---------------------|

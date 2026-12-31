@@ -3,9 +3,6 @@
 Esta sección muestra los nodos, sus procesos y sus vías de comunicación, y quién asume cada responsabilidad de Ray. Describe el servicio en Go de `native/` en Docker.
 
 
-> **Cómo llegamos aquí.** Cada reemplazo de Ray responde a un fallo: nuestras tramas TCP revelaron un error que Ray ocultaba (p99 de conmutación de 3.8 s, [14](0-story.md#14-nuestras-propias-tramas-sobre-tcp-y-el-error-que-ray-había-ocultado), [sección 0](0-story.md)) y el servidor HTTP estándar privaba de turno al bucle ([15](0-story.md#15-nuestro-propio-servidor-http)).
-> Tras una auditoría, retiramos de Docker el reinicio, la comprobación de salud y los nombres ([16](0-story.md#16-docker-puede-ejecutar-los-procesos-y-no-decidir-nada)), y el nodo en Go es una traducción del de Python, verificada contra él ([18](0-story.md#18-go-como-traducción-comprobada-contra-python)).
-
 ## 2.1 El sistema desplegado
 
 Por defecto hay cinco contenedores (3, 7 o 9 si se pide), con un proceso nodo en cada uno. `python -m p18.adapters.deploy up` los inicia con `docker run` en una red propia,

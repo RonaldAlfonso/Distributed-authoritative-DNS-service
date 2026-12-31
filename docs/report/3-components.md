@@ -164,8 +164,6 @@ stateDiagram-v2
 
 ## C5 Raft (`internal/raft`)
 
-> **Cómo llegamos aquí.** La marca `ready` vino de un líder reiniciado que anunció una confirmación no ganada ([7](0-story.md#7-la-primera-corrida-de-caos-un-líder-reiniciado-anunció-una-confirmación-que-no-se-había-ganado)). S y Q son dos temporizadores porque uno solo depuso a un líder pausado 300 ms en 6 corridas de 10 ([11](0-story.md#11-segunda-auditoría-un-temporizador-hacía-dos-trabajos)).
-
 **Los papeles de un nodo en Raft.** Con Pre-Vote un nodo pregunta si lo votarían antes de subir el término, así que uno que estuvo aislado
 no depone al líder al volver.
 
@@ -212,8 +210,6 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Un fallo de almacenamiento lo detiene antes de enviar nada que dependa de él. La pérdida, el duplicado y el desorden de mensajes son parte del protocolo. |
 
 ## C5 estado replicado (`internal/state`)
-
-> **Cómo llegamos aquí.** La deduplicación guarda las últimas 100 000 operaciones por orden del registro, sin reloj, después de que un líder adelantado un día aplicara dos veces un reintento ([10](0-story.md#10-primera-auditoría-ningún-invariante-roto-seis-maneras-de-detener-un-nodo)). El límite de escritura la protege ([12](0-story.md#12-ir-más-rápido-rompió-una-garantía-de-seguridad)).
 
 | Campo | |
 |-------|-|
@@ -301,8 +297,6 @@ stateDiagram-v2
 
 ## A4 punto de acceso administrativo (`internal/adminhttp`)
 
-> **Cómo llegamos aquí.** Un servidor propio, no `net/http`, porque el estándar dejó sin tiempo al bucle ([15](0-story.md#15-nuestro-propio-servidor-http)). Solo los registros de escrituras esperan un fsync, tras descubrir que cada rechazo implicaba uno ([19](0-story.md#19-cada-solicitud-rechazada-costaba-un-fsync)).
-
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Sirve la interfaz administrativa por HTTP/1.0: comprueba, pasa al nodo, responde y audita. También construye las métricas. |
@@ -359,8 +353,6 @@ stateDiagram-v2
 
 ## A8 entorno de ejecución (`internal/runtime`)
 
-> **Cómo llegamos aquí.** La regla de manejar una trama con su hora de llegada, antes del tic, faltó tres veces: en Ray, en el `select` de Go y en una cola de más de 64 tramas ([8](0-story.md#8-un-nodo-en-pausa-despertó-y-afirmó-estar-al-día-la-primera-vez), [18](0-story.md#18-go-como-traducción-comprobada-contra-python), [22](0-story.md#22-un-nodo-en-pausa-afirmó-estar-al-día-la-tercera-vez-y-un-juez-que-se-equivocaba-con-los-relojes)).
-
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Ejecuta el núcleo con colas acotadas, arranca y detiene A1 y A4, y abre la auditoría. |
@@ -374,8 +366,6 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Un pánico en el bucle detiene el nodo y responde a todos los que esperan. Un pánico del transporte solo pierde una trama. |
 
 ## A9 transporte entre nodos (`internal/transport`)
-
-> **Cómo llegamos aquí.** Una conexión inactiva se comprueba antes de escribir porque el sistema operativo acepta la primera escritura en una conexión cerrada por el par, y esa trama perdida provocó una segunda ronda de elección ([14](0-story.md#14-nuestras-propias-tramas-sobre-tcp-y-el-error-que-ray-había-ocultado)).
 
 | Campo | |
 |-------|-|

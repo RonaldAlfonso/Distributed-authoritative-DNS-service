@@ -8,9 +8,6 @@ puertos de un despliegue. Los pasos no varían; los tiempos, en milisegundos, s�
     PYTHONPATH=src python3 docs/report/trace_write.py
 
 
-> **Cómo llegamos aquí.** El reintento con `"duplicate": true` es la tabla de deduplicación que Ray nos impuso (episodio [5](0-story.md#5-una-llamada-en-curso-cuando-el-actor-muere-el-resultado-es-desconocido) de la [sección 0](0-story.md)), que olvida según el registro y no el reloj tras un reintento aplicado dos veces ([10](0-story.md#10-primera-auditoría-ningún-invariante-roto-seis-maneras-de-detener-un-nodo)).
-> Un nodo que no puede responder sobre una operación dice 503, nunca 404, porque "no encontrado" invitaba a una segunda escritura con un ID nuevo ([13](0-story.md#13-un-plazo-agotado-respondía-no-encontrado)).
-
 ## 4.1 La corrida
 
 Los nodos son `n0` a `n4` (un despliegue los llama `n1` a `n5`). `n1` es el líder del término 1 y `n0` es el seguidor al que se dirige el

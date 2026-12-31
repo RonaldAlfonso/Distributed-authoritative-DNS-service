@@ -6,16 +6,16 @@ Parte 2 del proyecto (entrega el 2027-01-01): *un informe que explica la arquite
 
 El PDF en formato LNCS es [informe.pdf](informe.pdf), y se genera con `python3 docs/report/lncs/build.py` (pandoc y tectonic).
 
-**Empiece por la [sección 0](0-story.md)**: presenta los problemas que encontramos y las decisiones que nos obligaron a tomar. Las secciones 1 a 5 siguen la plantilla.
+Las secciones 1 a 5 siguen la plantilla del curso. La sección 6 explica cómo evolucionó el diseño: los errores que aparecieron y las decisiones que tomamos a partir de ellos.
 
 | # | Sección de la plantilla | Archivo | Estado |
 |---|-------------------------|---------|--------|
-| 0 | Cómo llegamos aquí (fuera de la plantilla) | [0-story.md](0-story.md) | Escrita |
 | 1 | Servicio y garantías | [1-service.md](1-service.md) | Escrita |
 | 2 | Arquitectura sin Ray | [2-architecture.md](2-architecture.md) | Escrita |
 | 3 | Perfil de cada componente | [3-components.md](3-components.md) | Escrita, con el cliente de administración (A13) |
 | 4 | Un `put_rrset` de extremo a extremo | [4-operation.md](4-operation.md) | Escrita ([trace_write.py](trace_write.py)) |
 | 5 | Dos fallos y recuperación | [5-failures.md](5-failures.md) | Escrita. Sigue a un líder y a un seguidor (SC-14b) |
+| 6 | Evolución del diseño (fuera de la plantilla) | [6-evolution.md](6-evolution.md) | Escrita |
 | | Registro de decisiones | [decisions.md](decisions.md) | Escrito |
 
 ## Dónde está la evidencia

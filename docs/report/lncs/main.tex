@@ -65,9 +65,9 @@ reemplaza al prototipo de la primera entrega construido sobre Ray. Cada cambio d
 (Raft con Pre-Vote~\cite{raft}): un cambio aceptado sobrevive al fallo de cualesquiera dos nodos, y cada escritura termina como aceptada, rechazada, denegada o
 desconocida, con un ID de operación que la aplica como máximo una vez. Cada nodo responde consultas DNS desde su propia copia en uno de tres
 regímenes (Fresh, Stale durante una ventana W, y luego SERVFAIL con el error extendido 24~\cite{rfc8914}), de modo que un cambio de líder no silencia el DNS y un nodo aislado no responde
-con datos viejos sin límite. La sección~0 cuenta cómo el servicio llegó a ser así, a través de los problemas que encontramos y de las decisiones que
-nos obligaron a tomar; las secciones~1 a~5 siguen la plantilla del curso~\cite{metodologia}: servicio y garantías, arquitectura sin Ray, perfil de cada componente,
-una operación de extremo a extremo, y dos fallos con su recuperación. Cada afirmación cita evidencia ejecutable del repositorio: 37 escenarios de
+con datos viejos sin límite. Las secciones~1 a~5 siguen la plantilla del curso~\cite{metodologia}: servicio y garantías, arquitectura sin Ray, perfil de
+cada componente, una operación de extremo a extremo, y dos fallos con su recuperación. La sección~6 explica cómo evolucionó el
+diseño: los errores que aparecieron y las decisiones que tomamos a partir de ellos. Cada afirmación cita evidencia ejecutable del repositorio: 37 escenarios de
 fallos juzgados por invariantes, una campaña de fallos, la comparación con Ray y un QA con 80 semillas de fallos aleatorios.
 \keywords{DNS autoritativo \and replicación \and Raft \and tolerancia a fallos \and Go}
 \end{abstract}
@@ -75,12 +75,12 @@ fallos juzgados por invariantes, una campaña de fallos, la comparación con Ray
 \noindent\textit{Fuente y evidencia.} Este documento se genera de los archivos Markdown de \texttt{docs/report/} del repositorio
 \url{https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service}; los enlaces del texto llevan a los archivos citados.
 
-\input{build/0-story.tex}
 \input{build/1-service.tex}
 \input{build/2-architecture.tex}
 \input{build/3-components.tex}
 \input{build/4-operation.tex}
 \input{build/5-failures.tex}
+\input{build/6-evolution.tex}
 \appendix
 \input{build/decisions.tex}
 

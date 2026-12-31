@@ -6,9 +6,6 @@ los que se comportan igual, y seguimos un par representativo. La funcionalidad d
 DNS** según el régimen y **escrituras** por el líder con uno de los cuatro resultados.
 
 
-> **Cómo llegamos aquí.** El nodo que vuelve con el disco vacío y no vota (P3, SC-15) existe porque uno fundó una segunda historia cuando Ray lo reinició con sus argumentos originales (episodio [6](0-story.md#6-ray-repite-los-argumentos-de-un-actor-reiniciado-así-que-un-nodo-borrado-fundó-una-segunda-historia) de la [sección 0](0-story.md)).
-> SC-11a, SC-11b, SC-11c y SC-13b fijan cada uno una aparición del mismo peligro, un latido procesado tarde que renueva un lease sobre datos viejos, hallado en Ray, en el `select` de Go y en una cola acumulada tras una pausa ([8](0-story.md#8-un-nodo-en-pausa-despertó-y-afirmó-estar-al-día-la-primera-vez), [18](0-story.md#18-go-como-traducción-comprobada-contra-python), [22](0-story.md#22-un-nodo-en-pausa-afirmó-estar-al-día-la-tercera-vez-y-un-juez-que-se-equivocaba-con-los-relojes), [el hilo](0-story.md#el-hilo-conductor-un-peligro-encontrado-tres-veces)).
-
 ## 5.1 Los componentes que pueden fallar
 
 Un grupo tiene cinco nodos por defecto (ver 5.4). Cada nodo es **un proceso en un contenedor** con su directorio, así que un par de
@@ -71,7 +68,7 @@ comprueban los invariantes del veredicto de 5.5 y sus metas. Contra Go corren si
 Hallazgos:
 - SC-13b y SC-11c reprodujeron el peligro del latido tardío del recuadro inicial: un tic procesado antes que las tramas en espera, o
   tras una pausa larga, dejaba a un seguidor Fresh por detrás de la confirmación (INV-6). SC-13b pasó de fallar 3 de 5 a pasar 10 de 10;
-  SC-11c, de fallar 5 de 5 en Go y 2 de 2 en Python a pasar todas ([QA](../testing/qa.md); [sección 0](0-story.md), episodio 22).
+  SC-11c, de fallar 5 de 5 en Go y 2 de 2 en Python a pasar todas ([QA](../testing/qa.md); [sección 6.4](6-evolution.md#64-elección-y-frescura-de-las-lecturas)).
 - SC-16 (P2 visto desde el administrador): con el cliente con conmutación (A13) el nuevo líder acepta la escritura una vez.
 - SC-12a y SC-12b fallaban igual con Python: el error era de los escenarios, corregidos en el PR #144 (SC-12a ya no exige rechazar
   consultas, pues el nodo responde unas 120 000 en 4 s; SC-12b va firmado para no bloquear 127.0.0.1, y recibe 429).

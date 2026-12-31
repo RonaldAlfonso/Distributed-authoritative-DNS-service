@@ -22,8 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPORT = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(REPORT))
 REPO_URL = "https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service"
-SECTIONS = ["0-story.md", "1-service.md", "2-architecture.md", "3-components.md", "4-operation.md",
-            "5-failures.md", "decisions.md"]
+SECTIONS = ["1-service.md", "2-architecture.md", "3-components.md", "4-operation.md", "5-failures.md",
+            "6-evolution.md", "decisions.md"]
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 MERMAID_JS = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"
 BUILD = os.path.join(HERE, "build")
@@ -160,7 +160,7 @@ def main():
             raise SystemExit(f"{tool} is not installed: brew install pandoc tectonic")
     os.makedirs(BUILD, exist_ok=True)
     tops = {name: first_heading(os.path.join(REPORT, name)) for name in SECTIONS}
-    tops["README.md"] = tops["0-story.md"]
+    tops["README.md"] = tops["1-service.md"]
     for name in SECTIONS:
         convert(name, tops)
     subprocess.run(["tectonic", "--keep-logs", "--outdir", BUILD, os.path.join(HERE, "main.tex")], check=True, cwd=HERE)

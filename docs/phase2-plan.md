@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Done**. The plan of Phase 2 as written on 2026-12-15; what happened on the way is in [section 0 of the report](report/0-story.md) |
+| Status | **Done**. The plan of Phase 2 as written on 2026-12-15; what happened on the way is in [section 6 of the report](report/6-evolution.md) |
 | Issue | ST-02 (schedule), ST-01 (language) |
 | Date | 2026-12-15 |
 | Source of the requirements | The course site: [methodology](https://matcom.github.io/distributed-systems-2026/projects/methodology/), [schedule](https://matcom.github.io/distributed-systems-2026/course/schedule/), [P18](https://matcom.github.io/distributed-systems-2026/projects/p18-distributed-dns/). Read on 2026-12-15 |

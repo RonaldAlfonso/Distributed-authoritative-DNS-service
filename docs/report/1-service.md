@@ -3,11 +3,6 @@
 Esta sección resume el [contrato de comportamiento](../architecture/behavioral-contract.md): clientes, operaciones y resultados prometidos. El
 servicio en Go lo cumple igual que el prototipo con Ray.
 
-> **Cómo llegamos aquí.** Los regímenes Fresh y Stale evitan silenciar el DNS en cada cambio de líder
-> ([2](0-story.md#2-las-lecturas-no-pueden-esperar-al-líder-tres-regímenes), [sección 0](0-story.md)); el resultado *desconocido* y el ID de
-> operación los impuso Ray ([5](0-story.md#5-una-llamada-en-curso-cuando-el-actor-muere-el-resultado-es-desconocido)), y el techo de 100
-> escrituras por segundo impide olvidar un ID cuya firma aún es válida ([12](0-story.md#12-ir-más-rápido-rompió-una-garantía-de-seguridad)).
-
 ## 1.1 El servicio en un párrafo
 
 El servicio es un DNS autoritativo sobre un grupo fijo de 3, 5, 7 o 9 nodos (5 por defecto, para tolerar dos fallos). Cada nodo responde cada zona desde su copia.
