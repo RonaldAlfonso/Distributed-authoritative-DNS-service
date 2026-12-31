@@ -1,345 +1,256 @@
-# 0. How we got here: the problems we hit and the decisions they forced
+# 0. Cómo llegamos aquí: los problemas que encontramos y las decisiones que nos obligaron a tomar
 
-The five sections that follow describe the service as it is. This one tells how it came to be that way. Most of what the service does
-was decided by something that went wrong first: a measurement that contradicted a belief, a test that failed, a review that found a hole.
-Each episode below has the same parts, so it can be read on its own:
+Las cinco secciones que siguen describen el servicio tal como es. Esta cuenta cómo llegó a ser así. Casi todo lo que hace el servicio se decidió a partir de algo que antes salió mal: una medición que contradijo una creencia, una prueba que falló, una revisión que encontró un hueco. Cada episodio de abajo tiene las mismas partes, para que se pueda leer por separado:
 
-> **We believed** what we expected or were doing · **What happened** the failure or the measurement, with its number · **How we saw it**
-> the test, experiment or review · **We decided** and why, with what we rejected · **It cost** the trade-off we accepted · **Evidence**
+> **Creíamos** lo que esperábamos o estábamos haciendo · **Qué pasó** el fallo o la medición, con su número · **Cómo lo vimos**
+> la prueba, el experimento o la revisión · **Decidimos** y por qué, con lo que descartamos · **Nos costó** el compromiso que aceptamos · **Evidencia**
 
-`#n` is pull request *n* of the [repository on GitHub](https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service/pulls?q=is%3Apr); every other piece of evidence is a file here.
+`#n` es el pull request *n* del [repositorio en GitHub](https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service/pulls?q=is%3Apr); cualquier otra evidencia es un archivo de este repositorio.
 
 
 ---
 
-## Act I. Deciding what to guarantee, before any code (October and November)
+## Acto I. Decidir qué garantizar, antes de escribir código (octubre y noviembre)
 
-### 1. A DNS service that must keep answering, and must not lie
+### 1. Un servicio DNS que debe seguir respondiendo, y no debe mentir
 
-**We believed** the hard part would be replication. The requirement said more: every node answers every zone, a change made by an
-administrator is never lost once accepted, and the service survives two nodes failing at once.
+**Creíamos** que lo difícil sería la replicación. El requisito decía más: cada nodo responde por cada zona, un cambio hecho por un administrador nunca se pierde una vez aceptado, y el servicio sobrevive a la caída de dos nodos a la vez.
 
-**We decided** on a leader-based replicated log with majority commit (Raft) on a fixed group, five nodes by default because two failures
-need five. **We rejected** a primary with asynchronous copies (it loses accepted changes when a copy is promoted), an election without a
-majority rule (two leaders under a partition), last-writer-wins or CRDTs (they cannot protect the rule that a CNAME stands alone, and they
-need clocks), and etcd or Consul (the course asks us to build the distributed part ourselves). Viewstamped Replication would have done the
-same job; Raft has the more complete published description.
+**Decidimos** usar un registro (log) replicado con líder y confirmación por mayoría (Raft) sobre un grupo fijo, de cinco nodos por defecto, porque soportar dos fallos requiere cinco. **Descartamos** un primario con copias asíncronas (pierde cambios aceptados cuando se promueve una copia), una elección sin regla de mayoría (dos líderes bajo una partición), last-writer-wins o CRDTs (no pueden proteger la regla de que un CNAME va solo, y necesitan relojes), y etcd o Consul (el curso nos pide construir nosotros mismos la parte distribuida). Viewstamped Replication habría hecho el mismo trabajo; Raft tiene la descripción publicada más completa.
 
-**It cost** every write going through one leader, and a membership that is fixed when the group is made.
+**Nos costó** que cada escritura pase por un único líder, y una pertenencia que queda fija cuando se crea el grupo.
 
-**Evidence:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §3 and §5; [decision record](decisions.md), rows *Replication* and
-*Membership*; #26.
+**Evidencia:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §3 y §5; [registro de decisiones](decisions.md), filas *Replicación* y *Pertenencia*; #26.
 
-### 2. Reads cannot wait for the leader: three regimes
+### 2. Las lecturas no pueden esperar al líder: tres regímenes
 
-**We believed** at first that a node should answer only while it can prove its data is current. **What happened** on paper: every change of
-leader would then stop DNS answers for an election time, one to two seconds, on every node. BIND does the opposite: a secondary keeps
-answering until its zone's EXPIRE.
+**Creíamos** al principio que un nodo debía responder solo mientras pudiera probar que sus datos están al día. **Qué pasó** sobre el papel: cada cambio de líder detendría entonces las respuestas DNS durante un tiempo de elección, de uno a dos segundos, en todos los nodos. BIND hace lo contrario: un secundario sigue respondiendo hasta el EXPIRE de su zona.
 
-**We decided** that each node answers from its own copy, in one of three regimes. **Fresh** while it holds a lease from a leader it has
-caught up with; **Stale** for a window W after that, still with the authoritative flag, because an answer seconds old is better than none;
-**Expired** after W, SERVFAIL with the extended error 24, because an answer hours old is worse than none. W is at least three times the
-longest election, so a normal election never expires a node. The time a node was last current is kept on disk in wall-clock time, so a
-restart cannot stretch the window.
+**Decidimos** que cada nodo responde desde su propia copia, en uno de tres regímenes. **Fresh** (fresco) mientras tiene un lease (arrendamiento) de un líder con el que se ha puesto al día; **Stale** (rancio) durante una ventana W después de eso, todavía con la bandera de autoridad, porque una respuesta de hace unos segundos es mejor que ninguna; **Expired** (expirado) después de W, SERVFAIL con el error extendido 24, porque una respuesta de hace horas es peor que ninguna. W es al menos tres veces la elección más larga, así que una elección normal nunca hace expirar a un nodo. El momento en que un nodo estuvo al día por última vez se guarda en disco en tiempo de reloj de pared, de modo que un reinicio no puede alargar la ventana.
 
-**It cost** that a client on the minority side of a partition may read data up to W old.
+**Nos costó** que un cliente del lado minoritario de una partición pueda leer datos con una antigüedad de hasta W.
 
-**Evidence:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.5; [semantics](../design/semantics.md), the parameter table; #27, and the BIND experiment in #17.
+**Evidencia:** [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.5; [semántica](../design/semantics.md), la tabla de parámetros; #27, y el experimento con BIND en #17.
 
-### 3. Ray now, Go later, and one core for both
+### 3. Ray ahora, Go después, y un solo núcleo para ambos
 
-**We believed** we would write the service once. **What happened:** Phase 1 had to run on Ray, and Ray has no official Go API (GoRay is a
-third-party project that still needs the Python runtime). Phase 2 had to run without Ray.
+**Creíamos** que escribiríamos el servicio una sola vez. **Qué pasó:** la Fase 1 tenía que correr sobre Ray, y Ray no tiene API oficial para Go (GoRay es un proyecto de terceros que aún necesita el runtime de Python). La Fase 2 tenía que correr sin Ray.
 
-**We decided** to write a portable core that touches no network, disk, thread or clock, behind ports, with Ray confined to thin adapters;
-`tests/test_boundaries.py` fails if Ray leaks into the core. **We rejected** writing Python and then rewriting everything in Go, a Go core
-supervised by Ray (kept as a plan B), and GoRay.
+**Decidimos** escribir un núcleo portable que no toca red, disco, hilos ni reloj, detrás de puertos, con Ray confinado a adaptadores delgados; `tests/test_boundaries.py` falla si Ray se filtra en el núcleo. **Descartamos** escribir en Python y luego reescribirlo todo en Go, un núcleo en Go supervisado por Ray (guardado como plan B), y GoRay.
 
-**It cost** writing the core twice, in two languages. It paid back in Act V, when the Python node became the specification of the Go one.
+**Nos costó** escribir el núcleo dos veces, en dos lenguajes. Se recuperó en el Acto V, cuando el nodo en Python se convirtió en la especificación del nodo en Go.
 
-**Evidence:** [ADR 0002](../adr/0002-language-and-tooling.md), *Options considered*; #22, #23.
+**Evidencia:** [ADR 0002](../adr/0002-language-and-tooling.md), *Options considered*; #22, #23.
 
 ---
 
-## Act II. What Ray taught us by failing (November)
+## Acto II. Lo que Ray nos enseñó fallando (noviembre)
 
-### 4. Ray restarts an actor, not its state
+### 4. Ray reinicia un actor, no su estado
 
-**We believed** Ray gave us restarts. **What happened:** after `kill -9`, the first call failed with `ActorUnavailableError` 1.1 s later,
-and the next one reached a new process with **empty** memory.
+**Creíamos** que Ray nos daba los reinicios. **Qué pasó:** después de `kill -9`, la primera llamada falló con `ActorUnavailableError` 1.1 s más tarde, y la siguiente llegó a un proceso nuevo con la memoria **vacía**.
 
-**How we saw it:** a throwaway prototype of five actors, before any design was fixed.
+**Cómo lo vimos:** un prototipo desechable de cinco actores, antes de fijar ningún diseño.
 
-**We decided** that persistence and recovery are ours, even on Ray, and that a node restarted with nothing is a normal state: it must
-catch up before it answers with authority.
+**Decidimos** que la persistencia y la recuperación son responsabilidad nuestra, incluso sobre Ray, y que un nodo reiniciado sin nada es un estado normal: debe ponerse al día antes de responder con autoridad.
 
-**Evidence:** [prototype results](../architecture/prototype-results.md) §2; #24.
+**Evidencia:** [resultados del prototipo](../architecture/prototype-results.md) §2; #24.
 
-### 5. A call in flight when the actor dies: the outcome is unknown
+### 5. Una llamada en curso cuando el actor muere: el resultado es desconocido
 
-**We believed**, and wrote down before running it, that a failed call means the write did not happen. **What happened:** the caller got
-the same error 1.1 to 2.0 s after the kill whether the write had happened or not. With Ray's automatic retries on, writes that had already
-happened ran **twice**, 100 times out of 100.
+**Creíamos**, y lo escribimos antes de ejecutarlo, que una llamada fallida significa que la escritura no ocurrió. **Qué pasó:** quien llamaba recibía el mismo error entre 1.1 y 2.0 s después de la caída, hubiera ocurrido la escritura o no. Con los reintentos automáticos de Ray activados, las escrituras que ya habían ocurrido se ejecutaron **dos veces**, 100 veces de 100.
 
-**How we saw it:** the initial experiment, with the prediction written before the run; three of its seven parts held.
+**Cómo lo vimos:** el experimento inicial, con la predicción escrita antes de la corrida; tres de sus siete partes se cumplieron.
 
-**We decided** that an administrative answer can be *unknown*, and that every write carries an operation ID chosen by the client, kept in a
-deduplication table that is part of the replicated state. A retry with the same ID gets the recorded outcome, from any node, after any
-change of leader. Ray's retries stay off. These were not design preferences: the runtime forced them.
+**Decidimos** que una respuesta administrativa puede ser *desconocida*, y que cada escritura lleva un ID de operación elegido por el cliente, guardado en una tabla de deduplicación que forma parte del estado replicado. Un reintento con el mismo ID obtiene el resultado registrado, desde cualquier nodo, después de cualquier cambio de líder. Los reintentos de Ray quedan desactivados. No fueron preferencias de diseño: el runtime nos obligó.
 
-**Evidence:** [initial experiment](../architecture/initial-experiment.md) §4.1, §5, §6; [DS-03](../design/data-persistence-security.md)
-§4.3; #105.
+**Evidencia:** [experimento inicial](../architecture/initial-experiment.md) §4.1, §5, §6; [DS-03](../design/data-persistence-security.md) §4.3; #105.
 
-### 6. Ray replays a restarted actor's arguments, so a wiped node founded a second history
+### 6. Ray repite los argumentos de un actor reiniciado, así que un nodo borrado fundó una segunda historia
 
-**What happened:** a node restarted with an empty disk voted at once. In the simulator this broke leader completeness in 5 seeds of 5: a
-change the group had accepted could be lost. The cause was Ray: it restarts an actor with the arguments of its first start, so the flag
-"this node founded the group" was true again.
+**Qué pasó:** un nodo reiniciado con el disco vacío votó de inmediato. En el simulador esto rompió la completitud del líder en 5 semillas de 5: un cambio que el grupo había aceptado podía perderse. La causa era Ray: reinicia un actor con los argumentos de su primer arranque, así que la bandera "este nodo fundó el grupo" volvía a ser verdadera.
 
-**How we saw it:** the second audit of the code.
+**Cómo lo vimos:** la segunda auditoría del código.
 
-**We decided** that a node with no files is *joining*: it does not vote until a leader has brought it up to date. What decides it is the
-node's own `meta` file, not its configuration. SC-15 became the test.
+**Decidimos** que un nodo sin archivos se está *uniendo*: no vota hasta que un líder lo ha puesto al día. Lo que lo decide es el propio archivo `meta` del nodo, no su configuración. SC-15 se convirtió en la prueba.
 
-**Evidence:** #106; [Ray dependency map](../architecture/ray-dependency-map.md) §5; [ADR 0001](../adr/0001-replication-and-failure-model.md)
-§4.4.
+**Evidencia:** #106; [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) §5; [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.4.
 
 ---
 
-## Act III. The simulator and the chaos runs as our harshest reviewer (November)
+## Acto III. El simulador y las corridas de caos como nuestro revisor más duro (noviembre)
 
-### 7. The first chaos run: a restarted leader announced a commit it had not earned
+### 7. La primera corrida de caos: un líder reiniciado anunció una confirmación que no se había ganado
 
-**What happened:** in the Raft spike's first random run, a restarted leader announced an old commit index before committing anything in
-its own term, and followers counted themselves Fresh on it.
+**Qué pasó:** en la primera corrida aleatoria del prototipo de Raft, un líder reiniciado anunció un índice de confirmación antiguo antes de confirmar nada en su propio término, y los seguidores se consideraron Fresh con base en él.
 
-**We decided** that heartbeats carry a `ready` flag, and a leader serves Fresh only after the no-op of its term commits. We kept Pre-Vote
-too, though not for safety: the slowest recovery went from 2521 ms to 1739 ms with it. After the fix, 2000 runs broke no invariant.
+**Decidimos** que los heartbeats llevan una bandera `ready`, y que un líder sirve Fresh solo después de que se confirma el no-op de su término. También mantuvimos Pre-Vote, aunque no por seguridad: con él, la recuperación más lenta bajó de 2521 ms a 1739 ms. Después de la corrección, 2000 corridas no rompieron ningún invariante.
 
-**Evidence:** [Raft spike results](../architecture/raft-spike-results.md) §3.1 to §3.3; #25.
+**Evidencia:** [resultados del prototipo de Raft](../architecture/raft-spike-results.md) §3.1 a §3.3; #25.
 
-### 8. A paused node woke up and claimed it was current (the first time)
+### 8. Un nodo en pausa despertó y afirmó estar al día (la primera vez)
 
-**What happened:** chaos runs 0 and 2 on Ray broke INV-6: a node answered serial 8 as Fresh when 16 had been committed more than 500 ms
-earlier. While a node was paused, heartbeats queued up; when it woke, each of them renewed the lease *from now*, because the loop stamped a
-frame with the time it took it out of the queue.
+**Qué pasó:** las corridas de caos 0 y 2 sobre Ray rompieron INV-6: un nodo respondió el serial 8 como Fresh cuando el 16 se había confirmado más de 500 ms antes. Mientras un nodo estaba en pausa, los heartbeats se acumularon en cola; cuando despertó, cada uno renovó el lease *desde ahora*, porque el bucle marcaba cada trama con el momento en que la sacaba de la cola.
 
-**How we saw it:** the chaos scenario on Ray. The simulator had hidden it, because it dropped the frames sent to a paused node.
+**Cómo lo vimos:** el escenario de caos sobre Ray. El simulador lo había ocultado, porque descartaba las tramas enviadas a un nodo en pausa.
 
-**We decided** that a frame is handled with the time it arrived, never later than that and never earlier than the last event the core saw.
-The simulator now keeps the frames of a paused node, and SC-11a and SC-11b are the regression tests. This hazard came back twice more
-(episodes 18 and 22).
+**Decidimos** que una trama se procesa con el momento en que llegó, nunca más tarde que eso y nunca antes del último evento que vio el núcleo. El simulador ahora conserva las tramas de un nodo en pausa, y SC-11a y SC-11b son las pruebas de regresión. Este peligro volvió dos veces más (episodios 18 y 22).
 
-**Evidence:** #65; [scenarios README](../testing/scenarios/README.md), row `sc-11a`, `sc-11b`.
+**Evidencia:** #65; [README de escenarios](../testing/scenarios/README.md), fila `sc-11a`, `sc-11b`.
 
-### 9. Our measurements were wrong too, and we kept them
+### 9. Nuestras mediciones también estaban mal, y las conservamos
 
-**What happened:** the first EXP-1 counted late writes as never visible; the first EXP-7 counted load-shedding REFUSED answers as
-malformed; a full disk broke two EXP-3 rows; Ray's out-of-memory killer lost scenarios on a 15 GB laptop.
+**Qué pasó:** el primer EXP-1 contaba las escrituras tardías como nunca visibles; el primer EXP-7 contaba como malformadas las respuestas REFUSED del descarte de carga; un disco lleno rompió dos filas de EXP-3; el killer de memoria agotada de Ray perdió escenarios en una laptop de 15 GB.
 
-**We decided** never to delete a failed run: it stays in the results with a note saying what was wrong, and the run is repeated.
+**Decidimos** no borrar nunca una corrida fallida: queda en los resultados con una nota que dice qué estaba mal, y la corrida se repite.
 
-**Evidence:** [results](../testing/results.md), the notes of 2026-11-21, 11-22 and 11-30; #76.
+**Evidencia:** [resultados](../testing/results.md), las notas del 2026-11-21, 11-22 y 11-30; #76.
 
 ---
 
-## Act IV. The core held; the edges did not (late November)
+## Acto IV. El núcleo resistió; los bordes no (finales de noviembre)
 
-### 10. First audit: no invariant broken, six ways to stop a node
+### 10. Primera auditoría: ningún invariante roto, seis maneras de detener un nodo
 
-**What happened:** 400 seeds in six chaos configurations broke no invariant of the replication. The edges were another matter. A TXT of more
-than 65 535 octets stopped every node for good. Each write hashed the whole zone, 10 ms at first and 120 ms at 9 000 records, until the
-leader stepped down. Eight idle connections stopped the administrative endpoint. A 4 KB packet of name pointers cost 54 ms of CPU. And the
-deduplication table forgot entries by the leader's wall clock, so one leader with a clock a day ahead made a retry apply twice.
+**Qué pasó:** 400 semillas en seis configuraciones de caos no rompieron ningún invariante de la replicación. Los bordes eran otra cosa. Un TXT de más de 65 535 octetos detenía todos los nodos para siempre. Cada escritura calculaba el hash de la zona entera, 10 ms al principio y 120 ms con 9 000 registros, hasta que el líder renunciaba. Ocho conexiones inactivas detenían el endpoint administrativo. Un paquete de 4 KB de punteros de nombres costaba 54 ms de CPU. Y la tabla de deduplicación olvidaba entradas según el reloj de pared del líder, así que un solo líder con el reloj adelantado un día hacía que un reintento se aplicara dos veces.
 
-**We decided**, each with a failing test first: bounded record sizes, an incremental zone hash, bounded connections, and a deduplication
-table that keeps the last 100 000 operations by log order, with no clock at all. Write latency at p50 went from 105–167 ms to 12 ms.
+**Decidimos**, cada cosa con una prueba que fallaba primero: tamaños de registro acotados, un hash de zona incremental, conexiones acotadas, y una tabla de deduplicación que guarda las últimas 100 000 operaciones según el orden del registro, sin ningún reloj. La latencia de escritura en p50 pasó de 105–167 ms a 12 ms.
 
-**Evidence:** #104; [DS-03](../design/data-persistence-security.md) §4.3.
+**Evidencia:** #104; [DS-03](../design/data-persistence-security.md) §4.3.
 
-### 11. Second audit: one timer was doing two jobs
+### 11. Segunda auditoría: un temporizador hacía dos trabajos
 
-**What happened:** a leader paused for 300 to 600 ms lost its role in 6 runs of 10. One timer decided both "I can no longer prove I am
-current" and "I give up being leader".
+**Qué pasó:** un líder en pausa durante 300 a 600 ms perdía su rol en 6 corridas de 10. Un solo temporizador decidía a la vez "ya no puedo probar que estoy al día" y "renuncio a ser líder".
 
-**We decided** to split them: S = 300 ms to stop answering as Fresh, Q = 800 ms to give up the role. Deposed runs went from 6 of 10 to 0.
-The same audit added group commit: with 16 writers, 173 writes a second became 587; with 64 writers, the old code lost its leader and
-refused 1356 of 1920 writes, the new one accepted all of them.
+**Decidimos** separarlos: S = 300 ms para dejar de responder como Fresh, Q = 800 ms para renunciar al rol. Las corridas con líder depuesto pasaron de 6 de 10 a 0. La misma auditoría añadió la confirmación en grupo: con 16 escritores, 173 escrituras por segundo se convirtieron en 587; con 64 escritores, el código antiguo perdía a su líder y rechazaba 1356 de 1920 escrituras, el nuevo las aceptó todas.
 
-**Evidence:** #106; [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.4.
+**Evidencia:** #106; [ADR 0001](../adr/0001-replication-and-failure-model.md) §4.4.
 
-### 12. Going faster broke a security guarantee
+### 12. Ir más rápido rompió una garantía de seguridad
 
-**What happened:** at 587 writes a second the deduplication table of 100 000 IDs covers about 170 s. But a signed request is valid for up to
-600 s (300 s either side of the node's clock), so a copy replayed late could find its ID forgotten and apply twice. The optimisation of
-episode 11 had quietly weakened the replay protection.
+**Qué pasó:** a 587 escrituras por segundo, la tabla de deduplicación de 100 000 IDs cubre unos 170 s. Pero una solicitud firmada es válida hasta 600 s (300 s a cada lado del reloj del nodo), así que una copia repetida tarde podía encontrar su ID ya olvidado y aplicarse dos veces. La optimización del episodio 11 había debilitado en silencio la protección contra repeticiones.
 
-**We decided** to limit writes on the leader to 100 a second with a burst of 1000: in 600 s at most 1000 + 100 × 600 = 61 000 operations,
-fewer than the 100 000 the table keeps. A node refuses to start with settings for which the table would be too small.
+**Decidimos** limitar las escrituras en el líder a 100 por segundo con una ráfaga de 1000: en 600 s, como máximo 1000 + 100 × 600 = 61 000 operaciones, menos que las 100 000 que guarda la tabla. Un nodo se niega a arrancar con una configuración para la cual la tabla sería demasiado pequeña.
 
-**It cost** a ceiling of 100 writes a second, which a DNS zone does not approach.
+**Nos costó** un techo de 100 escrituras por segundo, al que una zona DNS no se acerca.
 
-**Evidence:** #108; [DS-03](../design/data-persistence-security.md) §4.3, §8.4; [decision record](decisions.md), row *Retries*.
+**Evidencia:** #108; [DS-03](../design/data-persistence-security.md) §4.3, §8.4; [registro de decisiones](decisions.md), fila *Reintentos*.
 
-### 13. A timeout answered "not found"
+### 13. Un timeout respondía "no encontrado"
 
-**What happened:** asking a node about an operation it could not reach in time answered 404. A client could read that as "never applied",
-send the change again under a new ID, and apply it twice.
+**Qué pasó:** preguntar a un nodo por una operación que no podía alcanzar a tiempo devolvía 404. Un cliente podía leerlo como "nunca se aplicó", enviar el cambio otra vez con un ID nuevo, y aplicarlo dos veces.
 
-**We decided** that a node that cannot answer says 503 with `Retry-After`, never 404.
+**Decidimos** que un nodo que no puede responder dice 503 con `Retry-After`, nunca 404.
 
-**Evidence:** #107, #110.
+**Evidencia:** #107, #110.
 
 ---
 
-## Act V. Leaving Ray (late November to December)
+## Acto V. Dejar Ray (finales de noviembre a diciembre)
 
-### 14. Our own frames on TCP, and the bug Ray had been hiding
+### 14. Nuestras propias tramas sobre TCP, y el bug que Ray había ocultado
 
-**We decided** on length-prefixed frames, each with a MAC under the key of the group, one connection per peer, fire and forget. Raft's
-messages are one-way and survive loss; an RPC framework such as gRPC would hide connection management and retries, which the course
-says our code must own, and would be the first dependency of the module.
+**Decidimos** usar tramas con prefijo de longitud, cada una con un MAC bajo la clave del grupo, una conexión por par, enviar y olvidar. Los mensajes de Raft son de una sola vía y sobreviven a las pérdidas; un framework de RPC como gRPC ocultaría la gestión de conexiones y los reintentos, que según el curso nuestro código debe controlar, y sería la primera dependencia del módulo.
 
-**What happened** on real processes: failover took p99 3.8 s. The kernel accepts the first write on a connection the peer has already
-closed, so after a peer restarted, the first frame to it, often a Pre-Vote reply, vanished and a second election round was needed in 4
-kills of 6. On Ray this could not happen: its transport keeps no connection.
+**Qué pasó** con procesos reales: la conmutación por fallo tardaba p99 3.8 s. El kernel acepta la primera escritura en una conexión que el par ya cerró, así que después de que un par se reiniciaba, la primera trama hacia él, a menudo una respuesta de Pre-Vote, desaparecía y hacía falta una segunda ronda de elección en 4 caídas de 6. Sobre Ray esto no podía pasar: su transporte no mantiene conexiones.
 
-**We decided** to check whether an idle connection is readable before writing on it, and reconnect at once. p99 fell to 1.85 s.
+**Decidimos** comprobar si una conexión inactiva es legible antes de escribir en ella, y reconectar de inmediato. El p99 bajó a 1.85 s.
 
-**Evidence:** #85, #92; [results](../testing/results.md), notes of 2026-11-24; [decision record](decisions.md), row *Communication*.
+**Evidencia:** #85, #92; [resultados](../testing/results.md), notas del 2026-11-24; [registro de decisiones](decisions.md), fila *Comunicación*.
 
-### 15. Our own HTTP server
+### 15. Nuestro propio servidor HTTP
 
-**What happened:** with sixteen writers, the standard library's server started a thread per request, starved the node's loop, and the
-leader stepped down.
+**Qué pasó:** con dieciséis escritores, el servidor de la biblioteca estándar iniciaba un hilo por solicitud, dejaba sin tiempo al bucle del nodo, y el líder renunciaba.
 
-**We decided** on a strict HTTP/1.0 server of our own: 8 workers, a queue of 32, 429 at once when it is full, deadlines on the head and the
-body. In Go we kept it instead of `net/http`, which starts a goroutine per connection without bound and accepts a repeated header, and a
-repeated header would make the signed text ambiguous.
+**Decidimos** usar un servidor HTTP/1.0 estricto propio: 8 trabajadores, una cola de 32, 429 inmediato cuando está llena, plazos para la cabecera y el cuerpo. En Go lo mantuvimos en lugar de `net/http`, que inicia una goroutine por conexión sin límite y acepta una cabecera repetida, y una cabecera repetida haría ambiguo el texto firmado.
 
-**It cost** writing and testing a parser, limits and timeouts ourselves.
+**Nos costó** escribir y probar nosotros mismos un parser, límites y timeouts.
 
-**Evidence:** #103; [decision record](decisions.md), row *Communication*.
+**Evidencia:** #103; [registro de decisiones](decisions.md), fila *Comunicación*.
 
-### 16. Docker may run the processes, and decide nothing
+### 16. Docker puede ejecutar los procesos, y no decidir nada
 
-**We decided** on one plain `docker run` per node, without Compose. Then an audit of what Docker did for us removed three things that
-were doing our job: Docker's name resolution (now fixed addresses on a subnet of our own), the restart policy, and the health check. A node
-that dies stays dead until an operator or a test starts it; who is alive, who leads and what happens then are decided by our code.
+**Decidimos** usar un `docker run` simple por nodo, sin Compose. Luego una auditoría de lo que Docker hacía por nosotros eliminó tres cosas que estaban haciendo nuestro trabajo: la resolución de nombres de Docker (ahora direcciones fijas en una subred propia), la política de reinicio, y el health check. Un nodo que muere sigue muerto hasta que un operador o una prueba lo arranca; quién está vivo, quién lidera y qué pasa entonces lo decide nuestro código.
 
-**It cost** restarting a dead node by hand; the gain is that every failure in a test is one our code handled.
+**Nos costó** reiniciar a mano un nodo muerto; la ganancia es que cada fallo en una prueba es uno que manejó nuestro código.
 
-**Evidence:** #87, #89, #97; [operations](../operations.md); [comparison](../testing/comparison.md), row *A node dies*.
+**Evidencia:** #87, #89, #97; [operaciones](../operations.md); [comparación](../testing/comparison.md), fila *A node dies*.
 
-### 17. Branches that only meet at the end
+### 17. Ramas que solo se encuentran al final
 
-**What happened** when the Phase 1 work without Ray was merged into `main` for Phase 2: it merged without a conflict and broke. Since
-episode 6 a node with no files votes only if it founded the group, and on Ray that flag came from Ray; a group of processes had no way to
-set it, so a new group **elected nobody**. Later the flood scenarios failed on both nodes: the administrative flood was unsigned, so after
-20 failures the per-address block shut out the test's own probes. Each feature was right; they had never met.
+**Qué pasó** cuando el trabajo de la Fase 1 sin Ray se fusionó en `main` para la Fase 2: se fusionó sin conflictos y se rompió. Desde el episodio 6, un nodo sin archivos vota solo si fundó el grupo, y sobre Ray esa bandera venía de Ray; un grupo de procesos no tenía forma de fijarla, así que un grupo nuevo **no elegía a nadie**. Más tarde los escenarios de inundación fallaron en ambos nodos: la inundación administrativa no estaba firmada, así que después de 20 fallos el bloqueo por dirección dejaba fuera las propias sondas de la prueba. Cada funcionalidad era correcta; nunca se habían encontrado.
 
-**We decided** on a `--bootstrap` flag given only on the first start of a group, and on a signed flood (one run: 1353 writes accepted,
-10 423 refused with 429). The DNS flood check asked for at least one REFUSED from a node that was answering everything; it now checks that
-no more than a queue's worth goes unanswered.
+**Decidimos** usar una bandera `--bootstrap` que se da solo en el primer arranque de un grupo, y una inundación firmada (una corrida: 1353 escrituras aceptadas, 10 423 rechazadas con 429). La comprobación de la inundación DNS pedía al menos un REFUSED de un nodo que lo estaba respondiendo todo; ahora comprueba que no quede sin responder más de lo que cabe en una cola.
 
-**Evidence:** #119, #144.
+**Evidencia:** #119, #144.
 
-### 18. Go as a translation, checked against Python
+### 18. Go como traducción, comprobada contra Python
 
-**We believed** the Go node had to be designed anew. **What happened:** Ray was imported by three adapters only, and the core was a pure
-function from an event to actions.
+**Creíamos** que el nodo en Go había que diseñarlo de nuevo. **Qué pasó:** Ray lo importaban solo tres adaptadores, y el núcleo era una función pura de un evento a acciones.
 
-**We decided** to translate, not redesign, and to make the Python node the specification: every Go package replays inputs recorded from
-Python and must give the same outputs. 86 148 Raft calls on 66 nodes, 40 store runs with power cuts, 9 814 DNS queries byte for byte,
-11 747 master-file cases with their error texts, 5 894 endpoint cases. The misses were instructive: zlib on the CI machine compressed the
-same text to different bytes, a Python patch release printed IPv4-mapped addresses differently, and Go's `encoding/json` cannot produce
-canonical JSON, so it was written by hand.
+**Decidimos** traducir, no rediseñar, y hacer del nodo en Python la especificación: cada paquete de Go reproduce entradas grabadas desde Python y debe dar las mismas salidas. 86 148 llamadas de Raft en 66 nodos, 40 corridas del almacenamiento con cortes de energía, 9 814 consultas DNS byte a byte, 11 747 casos de archivos maestros con sus textos de error, 5 894 casos de endpoints. Los desajustes fueron instructivos: zlib en la máquina de CI comprimía el mismo texto en bytes distintos, una versión de parche de Python imprimía de otra forma las direcciones IPv4 mapeadas, y `encoding/json` de Go no puede producir JSON canónico, así que se escribió a mano.
 
-Then the scenarios found a bug only Go had. On a follower with a slow disk, the Go node answered Fresh with an entry missing (3 runs of 5;
-Python passed 5 of 5). Go's `select` picks at random among ready channels, so a tick could run before frames that were waiting, move the
-clock to now, and let a queued heartbeat renew the lease with an old commit: **the hazard of episode 8, the second time**. Frames now go
-first, as in Python.
+Luego los escenarios encontraron un bug que solo tenía Go. En un seguidor con un disco lento, el nodo en Go respondía Fresh con una entrada faltante (3 corridas de 5; Python pasó 5 de 5). El `select` de Go elige al azar entre los canales listos, así que un tick podía ejecutarse antes que tramas que estaban esperando, mover el reloj a ahora, y dejar que un heartbeat en cola renovara el lease con una confirmación antigua: **el peligro del episodio 8, la segunda vez**. Ahora las tramas van primero, como en Python.
 
-**Evidence:** [Phase 2 plan](../phase2-plan.md) §2, §5; #122 to #140; #145; [results](../testing/results.md), *The scenarios on the Go
-node, 2026-12-23*.
+**Evidencia:** [plan de la Fase 2](../phase2-plan.md) §2, §5; #122 a #140; #145; [resultados](../testing/results.md), *The scenarios on the Go node, 2026-12-23*.
 
 ---
 
-## Act VI. The last week: review, campaign, QA (December 29 to 31)
+## Acto VI. La última semana: revisión, campaña, QA (29 a 31 de diciembre)
 
-### 19. Every refused request cost an fsync
+### 19. Cada solicitud rechazada costaba un fsync
 
-**What happened** in a review of the Go node: each audit record was flushed before its answer, refusals included, so a stream of refused
-requests spent the disk of the Raft log. Also, the send path waited 1 ms to detect a closed peer, which capped a peer below 1000 frames a
-second, and the body of an administrative request was read before its signature was checked.
+**Qué pasó** en una revisión del nodo en Go: cada registro de auditoría se volcaba a disco antes de su respuesta, rechazos incluidos, así que un flujo de solicitudes rechazadas gastaba el disco del registro de Raft. Además, la ruta de envío esperaba 1 ms para detectar un par cerrado, lo que limitaba a un par por debajo de 1000 tramas por segundo, y el cuerpo de una solicitud administrativa se leía antes de comprobar su firma.
 
-**We decided** that only the record of a write the node took waits for its fsync; reads and refusals are flushed lazily, within a second.
-The closed-peer check became a non-blocking peek, and the head is checked before the body is read. Then the audit file was cut in segments
-of 64 MiB, at most 8 kept, with the hash chain running across them.
+**Decidimos** que solo el registro de una escritura que el nodo aceptó espera su fsync; las lecturas y los rechazos se vuelcan de forma diferida, en menos de un segundo. La comprobación de par cerrado se convirtió en un peek no bloqueante, y la cabecera se comprueba antes de leer el cuerpo. Luego el archivo de auditoría se dividió en segmentos de 64 MiB, con un máximo de 8 conservados, y la cadena de hashes atravesándolos.
 
-**It cost** losing, on a power cut, the records of the last reads and refusals (never those of an answered write), and losing the oldest
-audit records unless someone copies them out.
+**Nos costó** perder, ante un corte de energía, los registros de las últimas lecturas y rechazos (nunca los de una escritura respondida), y perder los registros de auditoría más antiguos salvo que alguien los copie fuera.
 
-**Evidence:** #147, #149; [DS-03](../design/data-persistence-security.md) §8.5.
+**Evidencia:** #147, #149; [DS-03](../design/data-persistence-security.md) §8.5.
 
-### 20. The campaign: a check narrower than its own clock
+### 20. La campaña: una comprobación más estrecha que su propio reloj
 
-**What happened:** of 102 scenario runs on Go, one failed: SC-05a. Every invariant held; the check found no sample in its window, because at
-level 3 the window shrinks by 200 ms at each end and was left 100 ms wide, while status is sampled every 103 ms.
+**Qué pasó:** de 102 corridas de escenarios sobre Go, una falló: SC-05a. Todos los invariantes se cumplieron; la comprobación no encontró ninguna muestra en su ventana, porque en el nivel 3 la ventana se reduce 200 ms en cada extremo y quedaba de 100 ms de ancho, mientras que el estado se muestrea cada 103 ms.
 
-**We decided** to widen the end of the window, not its start, which is the bound that matters. 10 of 10 after.
+**Decidimos** ensanchar el final de la ventana, no su inicio, que es la cota que importa. 10 de 10 después.
 
-**Evidence:** [results](../testing/results.md), notes of 2026-12-30; #152.
+**Evidencia:** [resultados](../testing/results.md), notas del 2026-12-30; #152.
 
-### 21. Slower writes in Go, and it was the disk
+### 21. Escrituras más lentas en Go, y era el disco
 
-**What happened:** one writer got 63 writes a second on Go against 211 on Ray. On macOS Go's `File.Sync` empties the drive's cache
-(`F_FULLFSYNC`, 3.96 ms) where a plain `fsync` takes 0.05 ms, and each write waits for three of them. The Ray numbers were taken on Linux.
+**Qué pasó:** un escritor obtuvo 63 escrituras por segundo en Go frente a 211 en Ray. En macOS, `File.Sync` de Go vacía la caché de la unidad (`F_FULLFSYNC`, 3.96 ms), mientras que un `fsync` simple tarda 0.05 ms, y cada escritura espera tres de ellos. Las cifras de Ray se tomaron en Linux.
 
-**We concluded** that the experiment measured a stronger durability, not the language, and said so in the comparison. The experiments the
-protocol's timers decide (failover, propagation, the age of Stale answers) are the same on both; those the code decides are faster in Go
-(restart, and DNS at p99 0.32 ms against 4.36 ms).
+**Concluimos** que el experimento medía una durabilidad más fuerte, no el lenguaje, y lo dijimos en la comparación. Los experimentos que deciden los temporizadores del protocolo (conmutación por fallo, propagación, la antigüedad de las respuestas Stale) son iguales en ambos; los que decide el código son más rápidos en Go (reinicio, y DNS con p99 de 0.32 ms frente a 4.36 ms).
 
-**Evidence:** [comparison](../testing/comparison.md); #152.
+**Evidencia:** [comparación](../testing/comparison.md); #152.
 
-### 22. A paused node claimed it was current (the third time), and a judge that was wrong about clocks
+### 22. Un nodo en pausa afirmó estar al día (la tercera vez), y un juez que se equivocaba con los relojes
 
-**What happened:** chaos seed 0 on five nodes. A follower paused for 13 s woke to 130 frames; the loop takes at most 64 a turn, so the rest
-were handled after the tick, with its time, and an old heartbeat renewed the lease: Fresh with serial 29 while 43 was committed. Both
-runtimes had it; the simulator did not, since it handles every frame at its arrival.
+**Qué pasó:** semilla de caos 0 con cinco nodos. Un seguidor en pausa durante 13 s despertó con 130 tramas; el bucle toma como máximo 64 por vuelta, así que el resto se procesó después del tick, con su tiempo, y un heartbeat antiguo renovó el lease: Fresh con el serial 29 mientras el 43 estaba confirmado. Ambos runtimes lo tenían; el simulador no, porque procesa cada trama en el momento de su llegada.
 
-**We decided** that every frame that arrived before the time of the turn is handled before the tick, past the 64 if it must, without
-reordering. SC-11c reproduces it: 0 of 5 on Go and 0 of 2 on Python before, all passing after.
+**Decidimos** que toda trama que llegó antes del tiempo de la vuelta se procesa antes del tick, pasando de 64 si hace falta, sin reordenar. SC-11c lo reproduce: 0 de 5 en Go y 0 de 2 en Python antes, todas pasan después.
 
-The same sweep failed two other seeds, and those were our fault: the judge counted W in real time, while a node counts it on its own
-clock, and the seeds had slowed that clock by 18 %. The node was right. The judge now stretches the bound by the clock's rate.
+El mismo barrido hizo fallar otras dos semillas, y esas fueron culpa nuestra: el juez contaba W en tiempo real, mientras que un nodo lo cuenta con su propio reloj, y esas semillas habían ralentizado ese reloj un 18 %. El nodo tenía razón. El juez ahora estira la cota según la tasa del reloj.
 
-**Evidence:** [QA](../testing/qa.md); #153.
+**Evidencia:** [QA](../testing/qa.md); #153.
 
 ---
 
-## The thread: one hazard, found three times
+## El hilo conductor: un peligro, encontrado tres veces
 
-Episodes 8, 18 and 22 are one mistake seen from three places. A lease says "I heard the leader recently". If a heartbeat is handled with a
-later time than it arrived, an old message renews the lease and the node answers Fresh with old data. It appeared first in Ray's runtime
-(stamped when dequeued), then in Go's `select` (a tick before waiting frames), then in the batch of 64 frames (the rest after the tick). Each
-time the rule moved closer to the core, and each time a scenario stayed behind to keep it fixed: SC-11a and SC-11b, SC-13b, SC-11c. What
-found it every time was not reading the code. It was the invariant INV-6, checked on every answer of every run.
+Los episodios 8, 18 y 22 son un mismo error visto desde tres lugares. Un lease dice "escuché al líder hace poco". Si un heartbeat se procesa con un tiempo posterior al de su llegada, un mensaje antiguo renueva el lease y el nodo responde Fresh con datos antiguos. Apareció primero en el runtime de Ray (marcado al sacarlo de la cola), luego en el `select` de Go (un tick antes de las tramas en espera), luego en el lote de 64 tramas (el resto después del tick). Cada vez la regla se acercó más al núcleo, y cada vez quedó un escenario para mantenerla corregida: SC-11a y SC-11b, SC-13b, SC-11c. Lo que lo encontró cada vez no fue leer el código. Fue el invariante INV-6, comprobado en cada respuesta de cada corrida.
 
-## What we accepted and still carry
+## Lo que aceptamos y todavía cargamos
 
-- A lease can be renewed by heartbeats that piled up while the **whole process** was frozen, for up to one lease; the freshness bound holds
-  while the delay of a heartbeat stays below about 480 ms ([section 5](5-failures.md)).
-- A zone that differs between nodes is detected and answered with SERVFAIL, not repaired automatically ([semantics](../design/semantics.md)).
-- Traffic is authenticated, not encrypted; the audit chain is not signed ([DS-03](../design/data-persistence-security.md) §8).
-- Membership is fixed; the failure of Ray's own control service was never measured, and no longer matters.
+- Un lease puede ser renovado por heartbeats que se acumularon mientras el **proceso entero** estaba congelado, durante hasta un lease; la cota de frescura se cumple mientras el retraso de un heartbeat se mantenga por debajo de unos 480 ms ([sección 5](5-failures.md)).
+- Una zona que difiere entre nodos se detecta y se responde con SERVFAIL, no se repara automáticamente ([semántica](../design/semantics.md)).
+- El tráfico está autenticado, no cifrado; la cadena de auditoría no está firmada ([DS-03](../design/data-persistence-security.md) §8).
+- La pertenencia es fija; el fallo del propio servicio de control de Ray nunca se midió, y ya no importa.
 
-## What we would tell ourselves at the start
+## Lo que nos diríamos a nosotros mismos al principio
 
-1. **Write the prediction before the run.** The most useful finding of Phase 1, that a failed call can still have done the write, came from
-   an experiment whose prediction was wrong.
-2. **The core is rarely where it breaks.** Two audits found nothing in the replication and a dozen ways to stop a node at its edges.
-3. **An optimisation can weaken a guarantee somewhere else.** Group commit shortened the memory of the deduplication table below the life
-   of a signed request.
-4. **Keep the failed runs.** They are the record of what the tests could and could not see.
-5. **A second implementation is a test.** Translating to Go against recorded Python behaviour found bugs in both.
+1. **Escribir la predicción antes de la corrida.** El hallazgo más útil de la Fase 1, que una llamada fallida aún puede haber hecho la escritura, vino de un experimento cuya predicción estaba equivocada.
+2. **Rara vez es el núcleo lo que se rompe.** Dos auditorías no encontraron nada en la replicación y una docena de maneras de detener un nodo en sus bordes.
+3. **Una optimización puede debilitar una garantía en otro lugar.** La confirmación en grupo acortó la memoria de la tabla de deduplicación por debajo de la vida de una solicitud firmada.
+4. **Conservar las corridas fallidas.** Son el registro de lo que las pruebas podían y no podían ver.
+5. **Una segunda implementación es una prueba.** Traducir a Go contra el comportamiento grabado de Python encontró bugs en ambos.
