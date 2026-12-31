@@ -1,0 +1,54 @@
+{
+  "name": "SC-11c a follower is paused for twelve seconds and wakes to a backlog of frames",
+  "nodes": 3,
+  "seed": 10,
+  "fault_ids": [
+    "F3",
+    "F11"
+  ],
+  "params": {
+    "stale_window_ms": 5000
+  },
+  "setup": [
+    {
+      "at": 0,
+      "do": "create_zone",
+      "zone": "example.test."
+    }
+  ],
+  "load": {
+    "writes_per_s": 4,
+    "queries_per_s": 40,
+    "names": [
+      "www.example.test."
+    ],
+    "pairs": true
+  },
+  "faults": [
+    {
+      "at": 2000,
+      "do": "pause",
+      "node": "$follower"
+    },
+    {
+      "at": 14000,
+      "do": "resume",
+      "node": "$follower"
+    }
+  ],
+  "end": 20000,
+  "expect": [
+    {
+      "check": "invariants"
+    },
+    {
+      "check": "accepted_at_least",
+      "count": 20
+    },
+    {
+      "check": "converged",
+      "within_ms": 2000,
+      "after": "resume"
+    }
+  ]
+}

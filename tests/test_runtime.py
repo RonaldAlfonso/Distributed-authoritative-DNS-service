@@ -265,6 +265,23 @@ class QueueTest(unittest.TestCase):
         runtime._handle_frame(runtime._inbox.get_nowait())
         self.assertEqual([(type(e).__name__, e.now_ms) for e in seen], [("Frame", 100.0)])
 
+    def test_a_backlog_longer_than_one_turn_is_taken_before_the_tick_and_with_the_times_it_arrived(self):
+        """A node that wakes from a long pause finds more frames than one turn takes. Every frame that arrived before the turn is handled before
+        the tick, so with the time it arrived; a frame left for after the tick would get its time and renew the lease with an old commit
+        (SC-11c, INV-6). The first frame that arrived after the turn began waits for the next turn."""
+        now = [100.0]
+        runtime = self.runtime(clock=lambda: now[0])
+        seen = []
+        runtime._core.handle = lambda event: seen.append(event) or []
+        for _ in range(200):
+            runtime.deliver(b"old heartbeat")
+        now[0] = 9500.0
+        runtime.deliver(b"newer")
+        runtime._handle_frame(runtime._inbox.get_nowait())
+        runtime._take_frames(9000.0)
+        self.assertEqual([e.now_ms for e in seen], [100.0] * 200)
+        self.assertEqual(runtime._held[1], b"newer")
+
     def test_the_clock_of_the_core_never_goes_back(self):
         now = [100.0]
         runtime = self.runtime(clock=lambda: now[0])
