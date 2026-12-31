@@ -188,7 +188,7 @@ stateDiagram-v2
 >
 > - **Hace falta consenso.** Una escritura condicional (`if_version`) es un compare-and-set, y eso no se puede construir sin consenso. Quedan fuera
 >   LWW, los CRDT y los quórums sin líder al estilo Dynamo, que solo dan leer y escribir.
-> - **Mayoría, no copias.** Con 2f+1 = 5 nodos, una escritura confirmada sobrevive a dos caídas. Un primario con copias asíncronas pierde lo
+> - **Mayoría, no copias.** Con 2f+1 = 5 nodos, una escritura confirmada sobrevive a dos caídas. Un número par no añade tolerancia: 4 nodos aguantan una caída, como 3; por eso el grupo es impar. Un primario con copias asíncronas pierde lo
 >   aceptado al promover una copia. La replicación en cadena necesita alguien que decida la cadena, y ese alguien ya necesita consenso.
 > - **Su costo no nos toca.** Toda escritura pasa por el líder, pero las escrituras son raras. Las consultas no pasan por Raft: cada nodo responde
 >   desde su copia, según su régimen.
