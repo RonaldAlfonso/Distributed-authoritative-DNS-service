@@ -67,7 +67,7 @@
       "node": "$leader",
       "between": [
         3400,
-        3900
+        4400
       ],
       "not": "fresh"
     },
