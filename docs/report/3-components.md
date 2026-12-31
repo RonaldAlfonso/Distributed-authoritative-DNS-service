@@ -10,6 +10,12 @@ output of their own: no clock, no socket, no file, no goroutine (`native/boundar
 way a process or a disk fails**: what it can do is meet bad input, which it refuses as a value, or a broken invariant, which stops the node and
 says why (the node core turns it into a `Stop` action). Their failure handling is about their inputs.
 
+**Two conventions of the tables.** C5 and C7 each name two Go packages (Raft and the replicated state; the operations and the admin core):
+one component of the [map](../architecture/component-map.md), whose Go code is split in two. And where an *Evidence* cell names a Python
+test file (`tests/test_zonestate.py`, `tests/test_resolver.py`, …), the Go package has its own tests ported from it, which name it, in
+`native/internal/<package>/*_test.go` (for example `internal/zone/zonestate_test.go`, `internal/resolver/resolver_test.go`,
+`internal/dnsserver/server_test.go`); the recorded cases in `tests/golden/` are replayed by both.
+
 | Layer | Components |
 |-------|------------|
 | The core: what the service decides | [C1 DNS data](#c1-dns-data-internaldns) · [C2 zones](#c2-zones-internalzone) · [C3 resolver](#c3-resolver-internalresolver) · [C4 node](#c4-node-internalnode) · [C5 Raft](#c5-raft-internalraft) · [C5 replicated state](#c5-replicated-state-internalstate) · [C6 store](#c6-store-internalstore) · [C7 operations](#c7-operations-internalops) · [C7 admin core](#c7-admin-core-internaladmin) · [C8 frames](#c8-frames-between-nodes-internalmsg-internalcanonical) |
@@ -81,6 +87,8 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 
 ## C5 Raft (`internal/raft`)
 
+> **How we got here.** The `ready` flag on heartbeats came from the first chaos run, where a restarted leader announced a commit it had not earned ([7](0-story.md#7-the-first-chaos-run-a-restarted-leader-announced-a-commit-it-had-not-earned)); S and Q are two timers because one timer doing both jobs deposed a leader paused for 300 ms in 6 runs of 10 ([11](0-story.md#11-second-audit-one-timer-was-doing-two-jobs)).
+
 | Field | |
 |-------|-|
 | **Responsibility** | Agree on one order of entries among the nodes: elections, log replication, commit, compaction and snapshots sent in chunks, the lease of a follower |
@@ -95,6 +103,8 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 | **Evidence** | 86 148 calls on 66 nodes in 10 chaos runs of the Python simulator give the same draws, writes, entries, messages and state in Go; the simulator's checks (election safety, leader completeness, state machine safety, lease, log matching) hold over 20 seeds in CI and 300 run by hand (`P18_SEEDS=300`); the checker finds a disk that lies and a broken lease |
 
 ## C5 replicated state (`internal/state`)
+
+> **How we got here.** The deduplication table keeps the last 100 000 operations by log order, with no clock, after a leader's clock a day ahead made a retry apply twice ([10](0-story.md#10-first-audit-no-invariant-broken-six-ways-to-stop-a-node)); the write limit protects it ([12](0-story.md#12-going-faster-broke-a-security-guarantee)).
 
 | Field | |
 |-------|-|
@@ -188,6 +198,8 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 
 ## A4 administrative endpoint (`internal/adminhttp`)
 
+> **How we got here.** A server of our own, not `net/http`, after a standard server starved the loop ([15](0-story.md#15-our-own-http-server)); only the records of writes wait for an fsync, after every refused request was found to cost one ([19](0-story.md#19-every-refused-request-cost-an-fsync)).
+
 | Field | |
 |-------|-|
 | **Responsibility** | Serve the administrative interface over HTTP/1.0: check each request, hand writes and reads to the node, answer, and keep the audit file; build the metrics document |
@@ -248,6 +260,8 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 
 ## A8 runtime (`internal/runtime`)
 
+> **How we got here.** The rule that a frame is handled with the time it arrived, before the tick, was found missing three times: on Ray, in Go's `select`, and in a backlog of more than 64 frames ([8](0-story.md#8-a-paused-node-woke-up-and-claimed-it-was-current-the-first-time), [18](0-story.md#18-go-as-a-translation-checked-against-python), [22](0-story.md#22-a-paused-node-claimed-it-was-current-the-third-time-and-a-judge-that-was-wrong-about-clocks)).
+
 | Field | |
 |-------|-|
 | **Responsibility** | Run the node core: give it events, carry out its actions, and keep every queue bounded. Build, start and stop the DNS server (A1) and the administrative endpoint (A4), and open the audit file on the node's own disk |
@@ -255,13 +269,15 @@ says why (the node core turns it into a `Stop` action). Their failure handling i
 | **Inputs → outputs** | Frames from the transport, requests from the admin endpoint, the clock → calls of the core; its actions → frames to the transport, replies to the waiting callers, the view for the DNS server, snapshots written by the loop |
 | **Owned state** | The inbox (1 024 frames), the administrative queue (256), a queue of 64 frames per peer, the published view, the callers waiting for an answer |
 | **Dependencies** | C4, A9, A5 and the store, A1, A4 (which calls back `Admin`, `Read`, `Stats` and `StoppedReason`: `*Runtime` is the `adminhttp.Node` it needs, and `adminhttp` does not import the runtime) |
-| **Protocol** | In each turn: up to 64 frames, then up to 32 requests (the writes among them as one batch), then a tick every 10 ms. A frame carries the time it arrived, and the core's clock never goes back |
+| **Protocol** | In each turn: every frame that arrived before the turn (normally at most 64; past that only frames older than the tick, so a backlog after a pause is never handled with the tick's time, SC-11c), then up to 32 requests (the writes among them as one batch), then a tick every 10 ms. A frame carries the time it arrived, and the core's clock never goes back |
 | **How it decides** | A full inbox drops the newest frame; a full administrative queue answers `rate_limited` at once; a newer AppendEntries replaces one still waiting for the same peer; a read the node cannot take is "no answer", never "not found" |
 | **Why** | One owner means the core needs no lock. Bounded queues turn overload into an explicit answer (C12) instead of memory growth. A goroutine per peer keeps a dead peer from holding up the others or the loop |
 | **Own failure / a dependency's** | A panic in the loop stops the node with the reason and answers every waiting caller; a transport that panics costs one frame, not its sender; a stop answers every caller at once |
 | **Evidence** | Three runtimes on real TCP, disks and DNS sockets: a change accepted by the leader is answered over UDP by every node; the same change POSTed over HTTP to the leader's endpoint is answered over DNS by every node, its retry is a duplicate, a follower answers 421 with the leader, and the leader's `audit.log` holds the records; the group goes on when its leader stops and the node catches up from its directory; every queue rule tested, with the race detector. Four mutations of the wiring of the endpoint (no start, no stop, no audit file, no stats) each fail a test |
 
 ## A9 transport between nodes (`internal/transport`)
+
+> **How we got here.** An idle connection is checked before each write because the kernel accepts the first write on a connection the peer has closed, and that lost frame cost a second election round ([14](0-story.md#14-our-own-frames-on-tcp-and-the-bug-ray-had-been-hiding)).
 
 | Field | |
 |-------|-|

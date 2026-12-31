@@ -4,6 +4,13 @@ The course asks this section to *identify the clients, the operations they need,
 frozen statement is the [behavioral contract](../architecture/behavioral-contract.md). This section is its short version. It holds for the
 Go service of 2027-01-01 exactly as it held for the Ray prototype: removing Ray changed how the service runs, not what a client can rely on.
 
+
+> **How we got here.** Three promises below were not first choices. Answering from each node's own copy, as Fresh, then Stale for W, then
+> not at all, replaced "answer only while current", which would have silenced DNS at every change of leader (episode [2](0-story.md#2-reads-cannot-wait-for-the-leader-three-regimes) of
+> [section 0](0-story.md)). The *unknown* outcome and the operation ID were forced by Ray, which reported a failed call whether or not the
+> write had happened, and ran writes twice when it retried ([5](0-story.md#5-a-call-in-flight-when-the-actor-dies-the-outcome-is-unknown)). The ceiling of 100 writes a second exists because a faster group
+> could forget an ID before a signed copy of the request expired ([12](0-story.md#12-going-faster-broke-a-security-guarantee)).
+
 ## 1.1 The service in one paragraph
 
 An authoritative DNS service for a set of zones, run by a fixed group of 3, 5, 7 or 9 independent nodes (5 by default, so that any two may fail
@@ -83,7 +90,7 @@ fail simultaneously*. With the default group of five nodes:
   as above. Section 5 of this report covers every pair of components, including the processes outside the group (the client, the harness).
 
 This is checked on the Go service with real containers: `tests/test_deploy.py`, `GoDockerDeploymentTest`, kills the leader and a second node at
-once and the other three elect a new leader and go on answering DNS (CI, job "Three containers").
+once and the other three elect a new leader and go on answering DNS (CI, the step "Five Go containers take writes and survive two failures at once").
 
 ## 1.6 What is not promised
 

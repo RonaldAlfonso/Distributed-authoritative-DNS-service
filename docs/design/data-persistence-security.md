@@ -2,12 +2,12 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team review |
+| Status | **Accepted** and built, in the Python and the Go node |
 | Issue | DS-03 |
-| Depends on | DS-01 ([ADR 0001](../adr/0001-replication-and-failure-model.md), proposed), DS-02 ([semantics](semantics.md), draft) |
+| Depends on | DS-01 ([ADR 0001](../adr/0001-replication-and-failure-model.md), accepted), DS-02 ([semantics](semantics.md), accepted) |
 | Date | 2026-11-15 |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending (pull request review) |
+| Reviewer | The other member, on each pull request that changed it |
 
 This document closes the technical details that the architecture needs: what a zone is in memory, what an administrative operation and a log entry look like, how the zone version relates to the SOA serial, what is written to disk and how a node recovers, and how the administrative interface is protected. Every format here is language-neutral, so the Python code of the first delivery and the Go code of the second can read each other's files and pass the same tests.
 

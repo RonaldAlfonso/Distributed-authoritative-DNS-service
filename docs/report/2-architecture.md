@@ -3,6 +3,13 @@
 The course asks this section to *diagram the nodes, the processes on each node, and their communication paths*, and, *for each responsibility
 Ray handled, to explain which component takes it over and how*. Everything here is the Go service in `native/`, as it runs in Docker.
 
+
+> **How we got here.** Each replacement of Ray in 2.4 has a failure behind it. Our own frames on TCP showed a bug Ray had hidden, the
+> first frame lost after a peer restarts, which made failover p99 3.8 s until it was fixed (episode [14](0-story.md#14-our-own-frames-on-tcp-and-the-bug-ray-had-been-hiding) of [section 0](0-story.md)).
+> Our own HTTP server came from a standard one that starved the node's loop with a thread per request ([15](0-story.md#15-our-own-http-server)). Docker lost its restart
+> policy, health check and name service after an audit of what it was deciding for us ([16](0-story.md#16-docker-may-run-the-processes-and-decide-nothing)). And the Go node is a translation of the
+> Python one, checked against its recorded behaviour, not a new design ([18](0-story.md#18-go-as-a-translation-checked-against-python)).
+
 ## 2.1 The deployed system
 
 A group is five containers by default (3, 7 or 9 on request), each with one process: the node. They are started by
@@ -58,7 +65,7 @@ A node is one Go process, `p18-node`, built from the standard library only into 
  (port 8800)         │                                                            ▼                          │
                      │                     ┌──────────── THE LOOP (1 goroutine) ──────────────┐             │
                      │   clock: Tick ────► │ owns the node core: Raft, state machine, store,   │             │
-                     │   every 10 ms       │ frames; takes ≤ 64 frames and ≤ 32 requests a turn│             │
+                     │   every 10 ms       │ frames; all waiting frames, ≤ 32 requests         │             │
                      │                     └──┬───────────┬──────────────┬─────────────┬──────┘             │
                      │       Send(peer,frame) │   Publish(view)    AdminReply       PrepareSnapshot           │
                      │                        ▼           ▼              ▼             ▼                     │
@@ -74,10 +81,10 @@ A node is one Go process, `p18-node`, built from the standard library only into 
 
 | Goroutines | Package | What they do |
 |------------|---------|--------------|
-| 1, the loop | `internal/runtime` | The only one that calls the node core. Each turn it takes up to 64 frames, up to 32 requests (writes taken together are one batch: one write of the log, one frame to each peer), and a tick every 10 ms; it carries out the actions the core returns |
+| 1, the loop | `internal/runtime` | The only one that calls the node core. Each turn it takes every frame that arrived before the turn (normally at most 64; more only after a pause, so that none is handled after the tick), up to 32 requests (writes taken together are one batch: one write of the log, one frame to each peer), and a tick every 10 ms; it carries out the actions the core returns |
 | 1 per peer | `internal/runtime` | Sends that peer's frames from a queue of 64; a newer AppendEntries replaces one still waiting. A peer that is down or slow delays only its own queue |
 | 1 + 1 per connection | `internal/transport` | Accepts the peers' connections and reads length-prefixed frames into the inbox |
-| 1 UDP reader + 1 worker per CPU + 1 TCP acceptor + 1 per connection (≤ 16) | `internal/dnsserver` (lane A) | Reads DNS queries and answers them from the published view, never touching the loop; when the queue of datagrams is full the reader answers REFUSED at once |
+| 1 UDP reader + 1 worker per CPU + 1 TCP acceptor + 1 per connection (≤ 150, 16 per address) | `internal/dnsserver` (lane A) | Reads DNS queries and answers them from the published view, never touching the loop; when the queue of datagrams is full the reader answers REFUSED at once |
 | 1 acceptor + 1 per connection until its head arrives (≤ 256) + 8 workers | `internal/adminhttp` (lane A) | A connection gets a worker only once its head has arrived. The worker checks the signature and the grant, waits for the loop's answer to a write or a read (at most 5 s for a read, then 503), and writes the audit record before it answers |
 | 1 at a time | `internal/runtime` | Encodes a snapshot off the loop, so a large state never stops the heartbeats |
 

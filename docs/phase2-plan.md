@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team review |
+| Status | **Done**. The plan of Phase 2 as written on 2026-12-15; what happened on the way is in [section 0 of the report](report/0-story.md) |
 | Issue | ST-02 (schedule), ST-01 (language) |
 | Date | 2026-12-15 |
 | Source of the requirements | The course site: [methodology](https://matcom.github.io/distributed-systems-2026/projects/methodology/), [schedule](https://matcom.github.io/distributed-systems-2026/course/schedule/), [P18](https://matcom.github.io/distributed-systems-2026/projects/p18-distributed-dns/). Read on 2026-12-15 |
@@ -43,7 +43,7 @@ The Phase 1 architecture was built so that Ray could be taken out (ADR 0002, rul
 | Fixed-width integers (P5) | Serials and counters masked with `0xFFFFFFFF`; RFC 1982 serial arithmetic | `uint32` and `uint64` in Go, no hidden overflow |
 | Errors are values (P7) | Public functions return a value or an error: `load_zone` gives `(zone, error)`, decoding gives an error value | Go's `(value, error)` without change |
 | Ray is already gone, in Python | Delivery 2 (PR #119, in `main` since 2026-12-15) runs the service with no Ray: `server.py` (one process per node), `tcptransport.py`, the control channel, `livecluster.py`, `deploy.py` with Docker. CI runs three real containers | Every component that replaces Ray is designed, built and tested. Go translates it too (section 3) |
-| Black-box tests | 36 scenarios as data; at level 3 the harness drives node processes through their ports and the control channel | The same scenarios judge the Go node, once the harness can start another executable (`--node-command`) |
+| Black-box tests | The scenarios as data; at level 3 the harness drives node processes through their ports and the control channel | The same scenarios judge the Go node, once the harness can start another executable (`--node-command`) |
 
 **What does not carry over one to one**, and must be handled on purpose:
 
@@ -110,7 +110,7 @@ Each lane writes its tests first from the golden files and from the Python tests
 | Unit | The golden files: DNS messages, frames, signed requests | `tests/golden/` |
 | Unit | The Python unit tests of each module, translated with it | `tests/test_*.py` |
 | Conformance | `dig` against a Go node | T2 |
-| Group | The 36 scenarios at level 3 on 5 Go processes, judged by the Python harness | `scenarios/`, `--node-command` |
+| Group | Every scenario that runs at level 3, on 5 Go processes, judged by the Python harness | `scenarios/`, `--node-command` |
 | Deploy | A group of Go containers in CI | the job "Three containers", moved to 5 and to the Go image |
 
 ## 7. Two failures at once

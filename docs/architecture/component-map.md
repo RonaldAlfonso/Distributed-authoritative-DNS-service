@@ -2,10 +2,10 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team discussion. Input of AR-01. The deliverable is [architecture](architecture.md) |
+| Status | **Built.** Started as the input of AR-01; kept up to date as the map of every component and its Go package |
 | Scope | First delivery (Python with Ray). Second delivery (the service without Ray, in Go) as a delta in section 2.7 |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending |
+| Reviewer | The other member, on each pull request that changed it |
 | Related issues | AR-01, ST-01, ST-02, RQ-01, DS-01, DS-02, DS-03, TS-01 |
 
 This draft lists every component the first delivery needs, which part each belongs to, what each depends on, and the order to build them. It feeds AR-01 (components and state owners) and ST-02 (schedule). It does not replace them.
@@ -138,7 +138,7 @@ The [Ray dependency map](ray-dependency-map.md) section 6 lists everything Ray d
 | A10 | `group-config` | `ray.get_actor(name)` in the namespace, and `was_current_actor_reconstructed` | The static list of members and their addresses (`--peer ID=HOST:PORT`); which nodes found the group (`--bootstrap`), so a node that starts again with no files joins and does not vote | Flags of `server.py`, the `meta` file | `internal/config` |
 | A11 | `launcher` | `ray.init`, `max_restarts`, `ray.kill`, `ray.shutdown` | Starts the N processes or containers with their configuration, stops, crashes (`SIGKILL`) and starts them again. The restart policy is decided by the deploy, not by the node | `adapters/livecluster.py` (tests), `adapters/deploy.py` (Docker) | Kept in Python: it is a tool and drives any node executable through `--node-command` |
 | A12 | `control` | `ray.get` on `status`, `observe`, `stats` and `fault`; `ping` and `pid` | A local channel for the harness only, with a token: status, fault commands, a DNS question with the regime, counters, stop. Not part of the contract | `adapters/control.py` | `internal/control` |
-| A13 | `admin-client` | `RayCluster.admin()`, which reached the leader through Ray | The administrator's client. Delivery 2 adds failover: a list of nodes, follow `not_leader` to the named leader, move on when a node does not answer, keep the operation ID so the retry is safe | `adapters/admin_client.py`, one node only today | Kept in Python: it is a client, not a node service |
+| A13 | `admin-client` | `RayCluster.admin()`, which reached the leader through Ray | The administrator's client. Delivery 2 adds failover: a list of nodes, follow `not_leader` to the named leader, move on when a node does not answer, keep the operation ID so the retry is safe | `adapters/admin_client.py` (`AdminClient` for one node, `FailoverClient` for the group; SC-16) | Kept in Python: it is a client, not a node service |
 
 **Retired:** A2 `ray-node` and A3 `ray-cluster`.
 

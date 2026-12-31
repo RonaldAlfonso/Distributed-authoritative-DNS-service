@@ -2,12 +2,12 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team review |
+| Status | **Accepted**: the requirements both deliveries were built and tested against |
 | Issue | RQ-01 |
 | Depends on | SA-02 ([DNS standards survey](../state-of-the-art/dns-standards.md)) |
 | Date | 2026-11-15 |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending (pull request review) |
+| Reviewer | The other member, on each pull request that changed it |
 
 This document turns the P18 entry of the course catalog into verifiable requirements and fixes the DNS subset the service implements. The catalog gives no dates and no grading rules, so nothing here is prioritized by a deadline.
 

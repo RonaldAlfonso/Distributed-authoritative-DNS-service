@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team review |
+| Status | **Current**: describes the Go node in Docker as handed in |
 | Audience | Whoever starts, watches and administers a group of nodes |
 | Needs | Docker (the `docker` command and a running daemon) and Python 3.10 or newer on the machine that starts the group |
 | Related | [architecture](architecture/architecture.md) section 2.5 (how a node runs), [DS-03](design/data-persistence-security.md) 7 and 8 (the administrative interface), [test plan](testing/test-plan.md) |
@@ -12,7 +12,7 @@ The service is a group of 3, 5, 7 or 9 nodes. Each node is one operating-system 
 **Two rules hold for everything in this document.**
 
 1. **Docker, without Compose.** Every container is started with one plain `docker run`, on one user-defined network made with `docker network create`. There is no Compose file and no orchestrator. `python -m p18.adapters.deploy` only builds those `docker` command lines (they are in `docker ps` and `docker inspect`). **Docker is used to run the processes and to give them a network, and for nothing else:** a node is told the fixed address of each peer (`--ip` on the network of the group, which is made with a range of our own: the one `--subnet` asks for, or the first free /24 of 172.16.0.0/12 that Docker accepts, since Docker takes `--ip` only on a network with a user-configured subnet), so no name is resolved by Docker's name service; there is no restart policy, so a node that dies stays dead until the operator, or a test, starts it; and the image has no health check. Who is a member, who is the leader, when a node is suspected and what happens then are decided by our code.
-2. **No third-party code.** The Go node uses the Go standard library and this repository, and nothing else: `native/go.mod` has no `require`, and the CI checks it. The launcher and the administrator's client use the Python standard library only, and so does the Python node (its image is the `python:3.10-slim` runtime plus `src/`; nothing is installed with `pip`; `tests/test_deploy.py`, `NoThirdPartyTest`, fails if a module it loads imports anything outside the standard library and `p18`). Ray is not part of the service: it is used only by the test harness at level 3 (`adapters/ray_node.py`, `cluster.py`).
+2. **No third-party code.** The Go node uses the Go standard library and this repository, and nothing else: `native/go.mod` has no `require`, and the CI checks it. The launcher and the administrator's client use the Python standard library only, and so does the Python node (its image is the `python:3.10-slim` runtime plus `src/`; nothing is installed with `pip`; `tests/test_deploy.py`, `NoThirdPartyTest`, fails if a module it loads imports anything outside the standard library and `p18`). Ray is not part of the service: it is used only by the older test harness of Phase 1, `scenario_cli --backend ray` (`adapters/ray_node.py`, `cluster.py`); level 3 runs on the processes of the service.
 
 ## 1. Start a group
 

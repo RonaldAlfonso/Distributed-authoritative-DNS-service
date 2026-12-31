@@ -10,9 +10,15 @@ a deployment, and prints the table below. Any run gives the same steps; the time
     cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
     PYTHONPATH=src python3 docs/report/trace_write.py
 
+
+> **How we got here.** Two steps of this trace exist because of failures. The retry that gets `"duplicate": true` and the same index is
+> the deduplication table, which Ray's behaviour forced on us (episode [5](0-story.md#5-a-call-in-flight-when-the-actor-dies-the-outcome-is-unknown) of [section 0](0-story.md)); it forgets by log order, not
+> by clock, since a leader with a clock a day ahead once made a retry apply twice ([10](0-story.md#10-first-audit-no-invariant-broken-six-ways-to-stop-a-node)). And a node that cannot answer about an
+> operation says 503, never 404, because "not found" invited a second write under a new ID ([13](0-story.md#13-a-timeout-answered-not-found)).
+
 ## 4.1 The run
 
-Five nodes, `n1` the leader in term 1, `n0` the follower the client speaks to. Times are milliseconds from the first request. *event* is the
+Five nodes, `n0` to `n4` (the live harness counts from `n0`; a deployment names them `n1` to `n5`), `n1` the leader in term 1, `n0` the follower the client speaks to. Times are milliseconds from the first request. *event* is the
 `op` event a node writes to its `events.jsonl`; *audit* is the record the endpoint writes to `audit.log`, with the time in whole
 milliseconds.
 
@@ -32,8 +38,8 @@ milliseconds.
 | 74.3 | client | n0 | `dig www.example.test. A`: NOERROR, aa, 192.0.2.10 |
 | 75.0 | event | n1 | replied to the retry: accepted, index 3, no new entry |
 | 75.1 | audit | n1 | seq 18, POST /v1/ops → 200 accepted |
-| 79.2 | client | n1 | retry answer: 200, `"duplicate": true`, index 3, version 3 |
 | 79.1 | audit | n0 | seq 17, GET /v1/ops/trace-www → 200 read |
+| 79.2 | client | n1 | retry answer: 200, `"duplicate": true`, index 3, version 3 |
 | 80.0 | client | n0 | GET /v1/ops/trace-www: accepted, index 3, principal `root` |
 
 ## 4.2 Step by step

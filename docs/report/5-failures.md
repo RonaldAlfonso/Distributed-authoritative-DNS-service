@@ -8,6 +8,13 @@ pair, to trace the same request through failure and recovery, say what the clien
 "Client-side functionality" is the contract of section 1: **DNS answers** from the nodes, by their regime, and **writes** through the leader,
 each ending in one of the four outcomes. Both must go on.
 
+
+> **How we got here.** The node that comes back with an empty disk and does not vote (P3, SC-15) is there because one once founded a
+> second history: Ray restarted it with the arguments of its first start (episode [6](0-story.md#6-ray-replays-a-restarted-actors-arguments-so-a-wiped-node-founded-a-second-history) of [section 0](0-story.md)). The pause scenarios
+> SC-11a, SC-11b and SC-11c, and SC-13b, each keep fixed one appearance of the same hazard, a heartbeat handled later than it arrived
+> renewing a lease on old data, found on Ray, in Go's `select`, and in a backlog after a long pause ([8](0-story.md#8-a-paused-node-woke-up-and-claimed-it-was-current-the-first-time), [18](0-story.md#18-go-as-a-translation-checked-against-python), [22](0-story.md#22-a-paused-node-claimed-it-was-current-the-third-time-and-a-judge-that-was-wrong-about-clocks), and
+> [the thread](0-story.md#the-thread-one-hazard-found-three-times)).
+
 ## 5.1 The components that can fail
 
 A group is five nodes (the default; why five and not three is in 5.4). Each node is **one process in one container** with its own directory, so
@@ -60,29 +67,35 @@ on real processes (level 3), and, for the Go service, on real Go processes and c
 
 | Group | Scenarios and tests | Runs on |
 |-------|--------------------|---------|
-| P1 | SC-14a, two followers of five crash at once [F1, F2] | Python: simulator in CI, processes on request |
-| P2 | SC-14b, the leader and a follower of five crash at once [F1, F2, F15]; SC-02 [F15]; `GoDockerDeploymentTest`: five Go containers run the demo writes, the leader and another are killed at once, the other three elect a leader in a later term, still answer DNS and take a new write, and the two come back on their files with that write | Python: simulator in CI, processes on request; **Go: processes on request (traced in 5.5), containers in CI** |
+| P1 | SC-14a, two followers of five crash at once [F1, F2] | Python: simulator in CI, processes on request; **Go: processes, 3 runs each ([campaign](../testing/campaign.md))** |
+| P2 | SC-14b, the leader and a follower of five crash at once [F1, F2, F15]; SC-02 [F15]; `GoDockerDeploymentTest`: five Go containers run the demo writes, the leader and another are killed at once, the other three elect a leader in a later term, still answer DNS and take a new write, and the two come back on their files with that write | Python: simulator in CI, processes on request; **Go: processes, 3 runs each (traced in 5.5), containers in CI** |
 | P2, P4 | `tests/test_go_live.py`: the live harness isolates the Go leader (a new one is elected, the old one stops being Fresh), heals, pauses a node (it answers no query), kills the leader and restarts it. `tests/test_livecluster.py` on Go nodes: signed writes, retries, a follower that names the leader, disk faults, restarts | **Go, processes, in CI** |
-| P3 | SC-09a to SC-09e (damaged files); SC-13a (failing disk); SC-15 (a node with an empty disk); SC-07a to SC-07h (a crash at each point of a write) | Python: simulator in CI, processes on request; the Go store replays the Python store's runs with power cuts and damaged files byte for byte (CI) |
-| P4 | SC-05a, SC-05b, SC-05c [F5, F6, F7, F11] | Python: simulator in CI, processes on request |
-| P5, P6 | SC-06 lossy network [F4, F9]; SC-11a and SC-11b paused follower and leader [F3]; SC-13b slow disk [F3]; SC-90, random faults over many seeds | Python: simulator in CI, processes on request |
-| P7 | SC-03 and SC-03b, a retry and a lost reply [F8, F9] | Python: simulator in CI, processes on request |
+| P3 | SC-09a to SC-09e (damaged files); SC-13a (failing disk); SC-15 (a node with an empty disk); SC-07a to SC-07h (a crash at each point of a write) | Python: simulator in CI, processes on request; **Go: processes, 3 runs each ([campaign](../testing/campaign.md))**; the Go store replays the Python store's runs with power cuts and damaged files byte for byte (CI) |
+| P4 | SC-05a, SC-05b, SC-05c [F5, F6, F7, F11] | Python: simulator in CI, processes on request; **Go: processes, 3 runs each ([campaign](../testing/campaign.md))** |
+| P5, P6 | SC-06 lossy network [F4, F9]; SC-11a, SC-11b and SC-11c paused follower and leader, and a pause long enough to leave a backlog [F3]; SC-13b slow disk [F3]; SC-90, random faults over many seeds | Python: simulator in CI, processes on request (SC-13b on processes only); **Go: processes, 3 runs each ([campaign](../testing/campaign.md))**; **Go: 80 SC-90 seeds on 3 and 5 nodes ([QA](../testing/qa.md))** |
+| P7 | SC-03 and SC-03b, a retry and a lost reply [F8, F9] | Python: simulator in CI, processes on request; **Go: processes, 3 runs each ([campaign](../testing/campaign.md))** |
 
-"In CI" means on every pull request: every scenario file runs on the simulator (`tests/test_scenarios.py`), six of them on real Python
-processes (`tests/test_scenarios_live.py`), and all of them on real processes with `P18_LEVEL3=all`; the last full set on the processes is in
-[results](../testing/results.md). Every scenario checks the invariants throughout (one leader per term, no committed entry lost, every node applies the same entries, every DNS
+"In CI" means on every pull request: every scenario file that runs at level 2 goes through the simulator (`tests/test_scenarios.py`; four
+files, SC-12a, SC-12b, SC-13b and SC-16, need real sockets and run on processes only), and six of them run on real Python processes
+(`tests/test_scenarios_live.py`). The full set on processes is run by hand (`P18_LEVEL3=all` for Python, `--node-command` for Go); the
+runs are in [results](../testing/results.md). Every scenario checks the invariants throughout (one leader per term, no committed entry lost, every node applies the same entries, every DNS
 answer matches the regime the node reported, no ID with two effects), and its own checks: writes accepted, a leader elected within a bound, the
 nodes Fresh again after recovery.
 
 The same scenario files run against Go processes through `--node-command`, unchanged (`scenario_cli --level 3 --node-command
-native/bin/p18-node`). The run of 2026-12-23, on macOS, is in [results](../testing/results.md):
-- All 34 that run at level 3 pass; SC-07c and SC-07d run only on the simulator. SC-16 is the pair of P2 seen from the administrator: the
+native/bin/p18-node`). Of the 37 files, 35 run at level 3; SC-07c and SC-07d need points inside one write and run only on the simulator.
+The runs of 2026-12-23 and 2026-12-30 (three runs of each file), on macOS, are in [results](../testing/results.md):
+- Every file that runs at level 3 passes. SC-16 is the pair of P2 seen from the administrator: the
   leader and the node the administrator uses fail together, and a write sent right after through the failover client (A13) is accepted
   once by the new leader.
 - SC-13b, a slow disk on a follower, found a bug of the Go runtime on its first runs: the follower answered Fresh behind the commit
   (INV-6) in 3 of 5 runs. The Go loop could handle a tick before frames that were already waiting, so a heartbeat that waited was taken
   as just arrived and renewed the lease with an old commit. The loop now takes the waiting frames first, as the Python runtime does, and
   SC-13b passes 10 of 10.
+- The same hazard came back on 2026-12-31, in both runtimes, found by a random-fault seed: a node that woke from a pause of 13 s found more
+  frames (130) than one turn of its loop takes (64), and the ones left over were handled after the tick. Every frame that arrived before
+  the turn is now taken first. SC-11c, a follower paused for 12 s, reproduces it: it failed 5 of 5 runs on Go and 2 of 2 on Python, and
+  passes them all now ([QA](../testing/qa.md); [section 0](0-story.md), episode 22).
 - SC-12a and SC-12b passed only after a change to the scenarios (#144). Before it they failed the same way with the Python node, so the
   cause was in the scenarios, not in the node:
   - SC-12a, the DNS flood, asked the node to refuse at least one query. A node now answers the whole flood of one generator (about
@@ -106,7 +119,7 @@ native/bin/p18-node`). The run of 2026-12-23, on macOS, is in [results](../testi
 The pair: **the leader and a follower crash at the same moment**, in a group of five (group P2, scenario SC-14b). It is the hardest pair
 for the service: it loses the only node that takes writes and a second copy of the data at once, and it leaves exactly a majority.
 
-The run is SC-14b on five Go processes, with the scenario file as it is:
+The run is SC-14b on five Go processes, with the scenario file as it is (the harness names the nodes `n0` to `n4`; a deployment names them `n1` to `n5`):
 
     cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
     PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node \
@@ -181,7 +194,7 @@ the deduplication table, which is replicated state and so survives the change of
   regime its node reported, no ID with two effects);
 - at least 20 writes accepted (40);
 - a leader among the three survivors within 3.5 s (1.1 s);
-- at least 20 authoritative answers on each survivor while the two were down (38 each);
+- at least 20 authoritative answers on each survivor while the two were down (38 or 39 each);
 - all five Fresh and converged within 8 s of the restart (0.2 s).
 
 Every check passed.

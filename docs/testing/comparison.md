@@ -17,8 +17,8 @@ the EDE codes, the admin API) is the one frozen in Phase 1, so nothing a client 
 | | Ray, Phase 1 | Go, Phase 2 |
 |--|--|--|
 | Scenarios | all pass (results.md, 2026-11-30) | 101 of 102 runs, then all; one check widened (campaign.md) |
-| A node dies | Ray starts the actor again (`max_restarts=-1`) with empty memory; our store recovers it from its files | the operator, a test or a supervisor starts the process again (the Docker deploy has no restart policy); it recovers from its files the same way |
-| Group membership | Ray's GCS knows the actors | fixed list in the configuration |
+| A node dies | Ray starts the actor again (`max_restarts=-1`) with empty memory; our store recovers it from its files | nobody, on purpose: the operator or a test starts the process again (the Docker deploy has no restart policy); it recovers from its files the same way |
+| Group membership | the fixed `peers` list; Ray's GCS knew the actors, and the service never read it | the fixed list in the configuration |
 | Messages between nodes | our frames inside Ray actor calls, fire and forget | length-prefixed frames over TCP, one connection per pair |
 | Outside the group | the Ray head (GCS) names, places and restarts every actor; its death was not measured (Ray dependency map) | nothing: any majority of the nodes is enough |
 
@@ -51,7 +51,7 @@ The last row is the difference that matters: with Ray every node depends on a co
 |--|--|--|
 | Start the runtime | `ray start` 5.9 s | none |
 | Start 5 nodes | 1.3 to 2.5 s after Ray is up | 0.7 s for every `docker run`, all Fresh in 1.8 to 2.3 s |
-| What a node needs | Python, Ray and its 18 wheels (67 MB for Ray alone on macOS arm64) | one static binary, 6.78 MB |
+| What a node needs | Python, Ray and its 18 wheels (67 MB for Ray alone on macOS arm64) | one static binary: 6.34 MB in the image (the Linux build of the image, 6 337 702 bytes; the macOS build is 6.78 MB) |
 | Container image | 211 MB (`p18-node`) | 6.34 MB (`p18-node-go`) |
 | Memory of a node | not measured | 6.6 to 11 MiB |
 | Third-party dependencies | Ray and what it pulls in | none (`go.mod` has no `require`) |

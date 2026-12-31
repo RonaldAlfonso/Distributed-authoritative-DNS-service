@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Proposed**. Pending confirmation of the delivery rules with the professor |
+| Status | **Accepted** and followed: the portable core ran on Ray in Phase 1 and was translated to Go for Phase 2 |
 | Date | 2026-11-15 |
 | Issue | ST-01 |
 | Depends on | none |
