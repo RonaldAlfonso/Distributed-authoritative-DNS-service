@@ -12,23 +12,23 @@ DNS** según el régimen y **escrituras** por el líder con uno de los cuatro re
 ## 5.1 Los componentes que pueden fallar
 
 Un grupo tiene cinco nodos por defecto (ver 5.4). Cada nodo es **un proceso en un contenedor** con su directorio, así que un par de
-procesos es un par de nodos. Pueden fallar aparte su **disco**, sus **enlaces de red**, su **reloj** y sus goroutines; fuera del grupo,
-los **clientes** y las **herramientas** (`deploy.py`, el arnés). Cada fallo cae en una de tres clases:
+procesos es un par de nodos. Pueden fallar aparte su **disco**, sus **enlaces de red**, su **reloj** y sus goroutines. Fuera del grupo
+fallan los **clientes** y las **herramientas** (`deploy.py`, el arnés). Cada fallo cae en una de tres clases:
 
 | Clase | Fallo de un componente | Ejemplo (fallo de la biblioteca del curso) | Lo que ve el grupo |
 |-------|--------------------------|----------------------------------------|---------------------|
-| **Fuera**: un nodo sale del grupo hasta que se recupera | **Caída** de un nodo | `docker kill`, `kill -9`, corte de corriente (F1, F2) | Calla; vuelve desde sus archivos |
-| | **Parada**: el nodo se detiene a sí mismo | Falla el disco (`fail_after`), se rompe un invariante | Proceso vivo que dice por qué; DNS Stale, luego SERVFAIL tras W |
-| | **Rechazo** al arrancar | Archivos dañados (byte invertido, estado duro perdido, instantáneas dañadas) | Sale con código 1 y espera a un operador; una cola truncada se repara |
-| | **Aislado**: fallan sus enlaces con los demás | Partición (F5, F6) | Los demás lo ven caído; DNS Stale y luego nada; sin escrituras |
-| | **Pausa**: el proceso está congelado | `SIGSTOP`, máquina virtual congelada (F3) | Calla; al reanudarse vuelve y, si era líder, renuncia |
-| **Degradado**: el nodo sigue en el grupo | Disco o red **lentos**, pérdida, duplicación, retardo | `slow`, `loss`, `delay` (F3, F4, F9) | Replicación más lenta; Raft reenvía; un líder sin mayoría durante Q renuncia |
-| | **Deriva del reloj** dentro de la cota | `drift` de hasta 2 % | Nada: ningún temporizador se compara entre nodos |
-| | **Falla una goroutine** | Pánico de un worker DNS, un manejador HTTP o un emisor; conexión rota | Se recupera en el sitio (un SERVFAIL, una trama perdida, una conexión reabierta) y se reporta |
-| **Externo** al grupo | Falla un **cliente** | El cliente muere tras enviar una escritura (F8) | Nada; el cliente queda en Unknown hasta preguntar |
-| | Falla una **herramienta** | `deploy.py` o el arnés mueren | Nada: no hay supervisor |
+| **Fuera**: un nodo sale del grupo hasta que se recupera | **Caída** de un nodo | `docker kill`, `kill -9`, corte de corriente (F1, F2) | Deja de responder y vuelve desde sus archivos |
+| | **Parada**: el nodo se detiene a sí mismo | Falla el disco (`fail_after`), se rompe un invariante | El proceso sigue vivo e informa del motivo. DNS responde Stale y, tras W, SERVFAIL |
+| | **Rechazo** al arrancar | Archivos dañados (byte invertido, estado duro perdido, instantáneas dañadas) | Sale con código 1 y espera a un operador. Una cola truncada se repara |
+| | **Aislado**: fallan sus enlaces con los demás | Partición (F5, F6) | Los demás lo ven caído. DNS responde Stale y luego nada. No acepta escrituras |
+| | **Pausa**: el proceso está congelado | `SIGSTOP`, máquina virtual congelada (F3) | Deja de responder. Al reanudarse vuelve y, si era líder, renuncia |
+| **Degradado**: el nodo sigue en el grupo | Disco o red **lentos**, pérdida, duplicación, retardo | `slow`, `loss`, `delay` (F3, F4, F9) | La replicación es más lenta y Raft reenvía. Un líder sin mayoría durante Q renuncia |
+| | **Deriva del reloj** dentro de la cota | `drift` de hasta 2 % | Nada, porque ningún temporizador se compara entre nodos |
+| | **Falla una goroutine** | Pánico de un trabajador DNS, un manejador HTTP o un emisor, o una conexión rota | Se recupera en el sitio (un SERVFAIL, una trama perdida, una conexión reabierta) y se reporta |
+| **Externo** al grupo | Falla un **cliente** | El cliente muere tras enviar una escritura (F8) | Nada. El cliente queda en Unknown hasta que pregunta |
+| | Falla una **herramienta** | `deploy.py` o el arnés mueren | Nada, porque no hay supervisor |
 
-Un fallo en la goroutine del bucle se convierte en **Parada**: es "Fuera".
+Un fallo en la goroutine del bucle se convierte en una **Parada**, de la clase Fuera.
 
 ## 5.2 Por qué se cubre cada par
 
@@ -37,13 +37,13 @@ líder, confirma escrituras y mantiene los leases de quienes responden DNS. Los 
 
 | Grupo | El par | Por qué el servicio continúa | Lo que observa un cliente | Recuperación |
 |-------|----------|------------------------|------------------------|----------|
-| **P1** | Dos **Fuera**, ninguno el líder | El líder conserva mayoría: no hay elección | DNS Fresh sin cortes; escrituras Accepted. Los caídos responden según su clase | Vuelven desde sus archivos, se ponen al día (entradas o instantánea) y pasan a Fresh (C10) |
-| **P2** | Dos **Fuera**, uno el líder | Elección en 1 a 2 s (Pre-Vote). Toda mayoría se solapa con la que confirmó cada entrada y un candidato sin ellas no gana: nada aceptado se pierde (C1, C9) | DNS Stale (con AA) durante la elección, luego Fresh. Escrituras: 503 `no_leader`, 421 con el nuevo líder o Unknown; reintentar da un solo efecto (C4) | Como P1; el antiguo líder ve el término mayor y sigue |
-| **P3** | Dos **Fuera** en el **mismo** nodo (proceso caído y disco dañado) | Un solo nodo fuera | Como un fallo individual | Espera a un operador si sus archivos no son fiables (C11); con disco vacío no vota hasta ponerse al día (DS-03 6.5) |
-| **P4** | Dos enlaces cortados: dos nodos de un lado, tres del otro | El lado de tres es P1 o P2 | Mayoría: P1 o P2. Minoría: sin escrituras (Refused o Unknown, C13); DNS Stale durante W, luego SERVFAIL (C8) | Al sanar, la minoría sigue a la mayoría; Pre-Vote evitó que subiera el término |
-| **P5** | Uno **Fuera** y uno **Degradado** | Queda mayoría sana | P1 o P2, quizás más lento; un líder sin mayoría durante Q renuncia (P2) | Como P1 o P2 |
-| **P6** | Dos **Degradados** | Ningún nodo fuera | Escrituras más lentas, quizás una elección; DNS según régimen | Nada que recuperar |
-| **P7** | Cualquier fallo y uno **Externo**, o dos **Externos** | Al grupo solo le afecta el primero | El cliente conoce su resultado con `GET /v1/ops/{id}` o reenviando el mismo ID (F8) | El cliente reintenta; los nodos no necesitan herramientas |
+| **P1** | Dos **Fuera**, ninguno el líder | El líder conserva mayoría: no hay elección | DNS responde Fresh sin cortes y las escrituras son Accepted. Los caídos responden según su clase | Vuelven desde sus archivos, se ponen al día (entradas o instantánea) y pasan a Fresh (C10) |
+| **P2** | Dos **Fuera**, uno el líder | Hay elección en 1 a 2 s (Pre-Vote). Toda mayoría se solapa con la que confirmó cada entrada y un candidato sin ellas no gana: nada aceptado se pierde (C1, C9) | DNS Stale (con AA) durante la elección, luego Fresh. Las escrituras reciben 503 `no_leader`, 421 con el nuevo líder o Unknown. Reintentar produce un solo efecto (C4) | Como en P1. El antiguo líder ve el término mayor y pasa a seguidor |
+| **P3** | Dos **Fuera** en el **mismo** nodo (proceso caído y disco dañado) | Solo queda un nodo fuera | Como un fallo individual | Espera a un operador si sus archivos no son fiables (C11). Con el disco vacío no vota hasta ponerse al día (DS-03 6.5) |
+| **P4** | Dos enlaces cortados: dos nodos de un lado, tres del otro | El lado de tres es P1 o P2 | En la mayoría, como P1 o P2. En la minoría no hay escrituras (Refused o Unknown, C13) y DNS responde Stale durante W y luego SERVFAIL (C8) | Al reparar la partición, la minoría sigue a la mayoría; Pre-Vote evitó que subiera el término |
+| **P5** | Uno **Fuera** y uno **Degradado** | Queda mayoría sana | Como P1 o P2, quizás más lento. Un líder sin mayoría durante Q renuncia (P2) | Como P1 o P2 |
+| **P6** | Dos **Degradados** | Ningún nodo fuera | Escrituras más lentas y quizás una elección. DNS responde según el régimen | Nada que recuperar |
+| **P7** | Cualquier fallo y uno **Externo**, o dos **Externos** | Al grupo solo le afecta el primero | El cliente conoce su resultado con `GET /v1/ops/{id}` o reenviando el mismo ID (F8) | El cliente reintenta. Los nodos no necesitan herramientas |
 
 **Pares agrupados.** Caída y corte de corriente solo difieren en lo que conserva el disco (C1, C11). Pausa y aislamiento se ven igual
 desde fuera; al reanudar, un líder en pausa renuncia ante el término mayor. Un nodo lento se pone al día como uno que vuelve.
@@ -69,7 +69,7 @@ y seis por procesos Python (`tests/test_scenarios_live.py`); el resto se lanza a
 comprueban los invariantes del veredicto de 5.5 y sus metas. Contra Go corren sin cambios 35 de 37 archivos
 (SC-07c y SC-07d solo en el simulador), y en las corridas del 2026-12-23 y 2026-12-30 ([resultados](../testing/results.md)) todos pasan.
 Hallazgos:
-- SC-13b y SC-11c reprodujeron el peligro del latido tardío del recuadro inicial: un tick procesado antes que tramas en espera, o
+- SC-13b y SC-11c reprodujeron el peligro del latido tardío del recuadro inicial: un tic procesado antes que las tramas en espera, o
   tras una pausa larga, dejaba a un seguidor Fresh por detrás de la confirmación (INV-6). SC-13b pasó de fallar 3 de 5 a pasar 10 de 10;
   SC-11c, de fallar 5 de 5 en Go y 2 de 2 en Python a pasar todas ([QA](../testing/qa.md); [sección 0](0-story.md), episodio 22).
 - SC-16 (P2 visto desde el administrador): con el cliente con conmutación (A13) el nuevo líder acepta la escritura una vez.
@@ -80,26 +80,26 @@ Hallazgos:
 
 | Caso | Por qué queda fuera, y qué pasa |
 |------|--------------------------------------|
-| **Un grupo de tres.** Dos fallos dejan un nodo: no hay mayoría | Escrituras detenidas (C13); DNS Stale durante W, luego SERVFAIL. Por eso `deploy up` crea cinco |
+| **Un grupo de tres.** Dos fallos dejan un solo nodo, sin mayoría | Las escrituras se detienen (C13) y DNS responde Stale durante W y luego SERVFAIL. Por eso `deploy up` crea cinco |
 | **La máquina.** `deploy.py` pone los cinco contenedores en un host compartido | La regla cuenta procesos y nodos. `p18-node` recibe las direcciones de sus pares y puede ir uno por máquina; solo el lanzador es de un host |
 | **Un nodo que miente, o un disco que confirma una escritura que no hizo** | Fuera del modelo (ADR 0001 sección 5.2): Raft tolera caídas, no mentiras. El verificador del simulador muestra que lo notaría |
 | **Un reloj más allá de la cota, o un congelamiento del proceso entero** | Un latido leído tras un congelamiento puede renovar un lease sobre datos viejos hasta L (límite conocido; 7.1 indica cómo cerrarlo) |
-| **Dos fallos uno tras otro, más rápido de lo que se recupera un nodo** | Cubierto: nunca hay más de dos fuera a la vez; un tercero excede la regla |
+| **Dos fallos uno tras otro, más rápido de lo que se recupera un nodo** | Está cubierto: nunca hay más de dos fuera a la vez. Un tercero excede la regla |
 
 ## 5.5 Un par seguido a través del fallo y la recuperación
 
 El par más difícil: **el líder y un seguidor caen a la vez** en un grupo de cinco (P2, SC-14b). Se pierde el único nodo que acepta
-escrituras y una copia, y queda justo una mayoría. Cinco procesos Go, escenario tal cual (nodos `n0` a `n4`; un despliegue usa `n1` a `n5`):
+escrituras y una copia, y queda justo una mayoría. Lo ejecutamos con cinco procesos Go y el escenario sin cambios (nodos `n0` a `n4`; un despliegue usa `n1` a `n5`):
 
     cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
     PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node \
         docs/testing/scenarios/sc-14b-leader-and-a-follower-crash-at-once.json
 
 La evidencia queda en `runs/<time>-sc-14b-...-L3-1/` (`history.jsonl`, `events-<node>.jsonl`, `faults.jsonl`, `verdict.json`).
-Corrida del 2026-12-22, en ms desde que el grupo quedó estable.
+La corrida es del 2026-12-22; los tiempos están en ms desde que el grupo quedó estable.
 
 **La carga.** Durante 20 s un cliente escribe dos veces por segundo (`load-N` pone `www.example.test.` en `10.1.0.N`; `pair-N` escribe
-dos nombres que deben verse juntos). Sin respuesta prueba otro nodo; con 421 va al líder nombrado; siempre con el mismo ID. Cada nodo
+dos nombres que deben verse juntos). Si no recibe respuesta, prueba otro nodo; si recibe 421, va al líder nombrado. Siempre usa el mismo ID. Cada nodo
 recibe diez consultas `www.example.test. A` por segundo.
 
 ### La línea de tiempo
@@ -107,22 +107,22 @@ recibe diez consultas `www.example.test. A` por segundo.
 | ms | Lo que pasa | Lo que responde DNS |
 |---:|--------------|------------------|
 | 0 a 3000 | `n4` es líder del término 1. Últimas escrituras: `load-4` (índice 6, en 2025) y `pair-5` (índice 7, en 2522), confirmadas | Todos: NOERROR, aa, Fresh, `10.1.0.4` |
-| 3001 | **SIGKILL a `n4` (líder) y `n0` (seguidor) juntos.** Sus archivos quedan | `n1`, `n2`, `n3`: Fresh por el último lease |
-| hacia 3300 | Sin latido durante L (300 ms), ya no pueden probar que están al día | NOERROR, aa, `10.1.0.4`, **Stale**, dentro de W |
-| 3518, 3759 | `load-6` y `pair-7` van a `n4` (sin respuesta) y luego a `n2` y `n1`: 421 nombrando aún a `n4` | |
+| 3001 | **SIGKILL a `n4` (líder) y `n0` (seguidor) juntos.** Sus archivos quedan | `n1`, `n2` y `n3` siguen Fresh por el último lease |
+| hacia 3300 | Tras L (300 ms) sin latido, ya no pueden probar que están al día | NOERROR, aa, `10.1.0.4`, **Stale**, dentro de W |
+| 3518, 3759 | `load-6` y `pair-7` van a `n4` (sin respuesta) y luego a `n2` y `n1`, que responden 421 y aún nombran a `n4` | |
 | 3960 a 3966 | Tras 1 s sin `n4`, lo olvidan como líder (`role`, `leader: null`) y conceden Pre-Votes | Stale |
 | 4015 | Vence el temporizador de `n2` (1 a 2 s). Con el Pre-Vote de `n1` y `n3` se presenta en el **término 2** | Stale |
 | 4055 | `n2` es **líder del término 2** con tres de cinco votos, 1054 ms tras la caída. Tiene las entradas 1 a 7, como cada votante | |
 | 4061, 4065 | `n1` y `n3` siguen a `n2` | |
-| hacia 4100 | `n2` confirma el no-op del término 2 (índice 8); solo entonces acepta escrituras | `n2` Fresh (4103); `n1` y `n3` (4302) |
-| 4266, 4294 | `load-8` en `n1` y `pair-7` en `n3`: 421 nombrando a `n2` | |
+| hacia 4100 | `n2` confirma el no-op del término 2 (índice 8); solo entonces acepta escrituras | `n2` pasa a Fresh a 4103; `n1` y `n3`, a 4302 |
+| 4266, 4294 | `load-8` llega a `n1` y `pair-7` a `n3`; ambos responden 421 y nombran a `n2` | |
 | 4522 a 4563 | `n2` acepta `pair-9`, `load-8`, `load-6` y `pair-7` (índices 9 a 12), cada una una vez con su ID original | `10.1.0.6` desde 4603 |
-| 4055 a 10000 | Tres nodos aceptan cada escritura, 2 por segundo | `n1`, `n2`, `n3`: Fresh, 38 o 39 respuestas cada uno (una Stale en `n1` y en `n3` en el cambio) |
+| 4055 a 10000 | Tres nodos aceptan cada escritura, 2 por segundo | `n1`, `n2` y `n3` responden Fresh, 38 o 39 veces cada uno (una respuesta Stale en `n1` y otra en `n3` durante el cambio) |
 | 10002 | **`n4` y `n0` arrancan sobre sus archivos**, recuperan registro, término y voto, y esperan | |
 | 10104 | Sus datos tienen 7 s, más que W (5 s): arrancan Expired | `n0`, `n4`: **SERVFAIL**, error extendido 24 |
 | 10153 | Reciben `AppendEntries` de `n2` (término 2); `n4` pasa a seguidor. `n2` les envía las entradas desde la 8 | |
-| 10301 | Al día y con lease: convergencia 192 ms tras el reinicio | `n0`, `n4`: Fresh, `10.1.0.20`, como los demás |
-| 10400 a 20000 | Cinco nodos, un líder, escrituras aceptadas | Todos: Fresh, 64 respuestas cada uno |
+| 10301 | Están al día y tienen lease: convergen 192 ms tras el reinicio | `n0`, `n4`: Fresh, `10.1.0.20`, como los demás |
+| 10400 a 20000 | Cinco nodos, un líder, escrituras aceptadas | Todos responden Fresh, 64 veces cada uno |
 
 ### Lo que recibió el cliente
 

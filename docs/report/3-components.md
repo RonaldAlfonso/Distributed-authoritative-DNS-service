@@ -4,8 +4,8 @@ Cada perfil responde, en el orden que pide el curso, qué hace el componente, d�
 dependencias tiene, cómo decide y por qué, y cómo maneja los fallos. La evidencia de todos va en una tabla al final. A13, A12 y T4, que no forman parte del servicio desplegado, se describen en un párrafo.
 
 **El núcleo** (C1 a C8) corre en la goroutine del bucle (el códec DNS, el resolvedor y la vista, en las goroutines DNS, sobre valores
-inmutables) y no hace entrada ni salida (`native/boundary_test.go`). Por eso **no falla como un proceso o un disco**: rechaza una
-entrada mala como un valor, o una invariante rota detiene el nodo con el motivo (acción `Stop`).
+inmutables) y no hace entrada ni salida (`native/boundary_test.go`). Por eso **no falla como un proceso o un disco**: devuelve una
+entrada inválida como un valor de error, y si se rompe una invariante detiene el nodo con el motivo (acción `Stop`).
 
 C5 y C7 son un componente del [mapa](../architecture/component-map.md) cada uno, con el código Go en dos paquetes. Las pruebas de Python
 citadas (`tests/test_zonestate.py`, `tests/test_resolver.py`, …) tienen sus versiones portadas en `native/internal/<package>/*_test.go`
@@ -15,7 +15,7 @@ reproducen `tests/golden/`.
 | Capa | Componentes |
 |-------|------------|
 | El núcleo: lo que el servicio decide | [C1 datos DNS](#c1-datos-dns-internaldns) · [C2 zonas](#c2-zonas-internalzone) · [C3 resolvedor](#c3-resolvedor-internalresolver) · [C4 nodo](#c4-nodo-internalnode) · [C5 Raft](#c5-raft-internalraft) · [C5 estado replicado](#c5-estado-replicado-internalstate) · [C6 almacén](#c6-almacén-internalstore) · [C7 operaciones](#c7-operaciones-internalops) · [C7 núcleo de administración](#c7-núcleo-de-administración-internaladmin) · [C8 tramas](#c8-tramas-entre-nodos-internalmsg-internalcanonical) |
-| Los adaptadores: cómo toca el mundo | [A1 servidor DNS](#a1-servidor-dns-internaldnsserver) · [A4 punto de acceso de administración](#a4-punto-de-acceso-administrativo-internaladminhttp) · [A5 disco](#a5-disco-internalfsstore) · [A6 eventos](#a6-eventos-y-errores-internalobs) · [A7 proceso del nodo](#a7-proceso-del-nodo-cmdp18-node-y-a10-configuración-internalconfig) · [A8 entorno de ejecución](#a8-entorno-de-ejecución-internalruntime) · [A9 transporte](#a9-transporte-entre-nodos-internaltransport) |
+| Los adaptadores: cómo se conecta con el exterior | [A1 servidor DNS](#a1-servidor-dns-internaldnsserver) · [A4 punto de acceso de administración](#a4-punto-de-acceso-administrativo-internaladminhttp) · [A5 disco](#a5-disco-internalfsstore) · [A6 eventos](#a6-eventos-y-errores-internalobs) · [A7 proceso del nodo](#a7-proceso-del-nodo-cmdp18-node-y-a10-configuración-internalconfig) · [A8 entorno de ejecución](#a8-entorno-de-ejecución-internalruntime) · [A9 transporte](#a9-transporte-entre-nodos-internaltransport) |
 | Fuera de los nodos, mantenido en Python | [A13 cliente de administración](#a13-cliente-de-administración-p18adaptersadmin_client) |
 | Solo para pruebas | [A12 canal de control](#a12-canal-de-control-internalcontrol) · [T4 envoltorios de fallos](#t4-envoltorios-de-fallos-internalfaults) |
 
@@ -91,29 +91,29 @@ sequenceDiagram
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Nombres de dominio, códec DNS y formas canónicas (RFC 4034 §6) para hashes y comparaciones |
-| **Ubicación** | Cada nodo: lo usan el resolvedor (goroutines DNS) y la máquina de estados (bucle) |
-| **Entradas → salidas** | Bytes ↔ mensaje tipado (o error), con compresión de nombres; valor → bytes canónicos y resumen de 256 bits |
-| **Estado propio** | Ninguno: todo valor es inmutable |
-| **Dependencias** | Solo la biblioteca estándar |
-| **Protocolo** | RFC 1035 §4.1–4.2 y RFC 2181; nombres comparados sin distinguir mayúsculas, conservando su grafía |
-| **Cómo decide** | Nunca entra en pánico. Punteros solo hacia atrás, como máximo 8 por nombre más 64; etiquetas de 1 a 63 octetos, nombres de hasta 255 |
-| **Por qué** | Lee bytes de cualquiera: los bucles acotados impiden una denegación de servicio y los errores como valores aíslan cada paquete |
-| **Fallo propio / de una dependencia** | Solo entrada mala: un error, que C3 convierte en FORMERR o en silencio |
+| **Responsabilidad** | Maneja los nombres de dominio, el códec DNS y las formas canónicas (RFC 4034 §6) que se usan en hashes y comparaciones. |
+| **Ubicación** | Corre en cada nodo. Lo usan el resolvedor, en las goroutines DNS, y la máquina de estados, en el bucle. |
+| **Entradas → salidas** | Bytes ↔ mensaje tipado (o error), con compresión de nombres. Valor → bytes canónicos y resumen de 256 bits. |
+| **Estado propio** | Ninguno, porque todo valor es inmutable. |
+| **Dependencias** | Solo la biblioteca estándar. |
+| **Protocolo** | Sigue RFC 1035 §4.1–4.2 y RFC 2181. Los nombres se comparan sin distinguir mayúsculas, pero conservan su grafía. |
+| **Cómo decide** | Nunca entra en pánico. Los punteros solo apuntan hacia atrás, como máximo 8 por nombre más 64. Las etiquetas miden de 1 a 63 octetos y los nombres, hasta 255. |
+| **Por qué** | Lee bytes de cualquier origen. Los bucles acotados impiden una denegación de servicio, y devolver los errores como valores aísla cada paquete. |
+| **Fallo propio / de una dependencia** | Solo puede recibir una entrada inválida. Devuelve un error, que C3 convierte en FORMERR o en silencio. |
 
 ## C2 zonas (`internal/zone`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | La zona como valor inmutable, sus reglas de validez y su hash (carril B); los archivos maestros (carril A) |
-| **Ubicación** | Cada nodo: la construye el bucle, la lee el resolvedor |
-| **Entradas → salidas** | Conjuntos de registros → zona o regla violada (`cname_conflict`, `soa_invalid`, ...); cambio → zona nueva que comparte lo no tocado; zona → hash |
-| **Estado propio** | Ninguno; cada zona guarda la suma acumulada de los resúmenes de sus conjuntos |
-| **Dependencias** | C1 |
-| **Protocolo** | SHA-256 sobre `P18-ZH2`, ápice, número de conjuntos y suma módulo 2^256 de sus resúmenes: no depende del orden |
-| **Cómo decide** | Un cambio comprueba solo lo que puede romper (conjunto nuevo, máximo 10 000 registros, propietario); deduplica conservando la primera grafía |
-| **Por qué** | Inmutable: se lee sin cerrojo. Hash aditivo: dos resúmenes por cambio, tan barato que viaja en cada latido |
-| **Fallo propio / de una dependencia** | Una regla violada es un valor con código, que da un Rejected idéntico en todos los nodos |
+| **Responsabilidad** | Representa la zona como valor inmutable, con sus reglas de validez y su hash (carril B). También lee los archivos maestros (carril A). |
+| **Ubicación** | Corre en cada nodo. El bucle construye las zonas y el resolvedor las lee. |
+| **Entradas → salidas** | Conjuntos de registros → zona o regla violada (`cname_conflict`, `soa_invalid`, ...). Cambio → zona nueva que comparte lo no modificado. Zona → hash. |
+| **Estado propio** | Ninguno. Cada zona guarda la suma acumulada de los resúmenes de sus conjuntos. |
+| **Dependencias** | C1. |
+| **Protocolo** | El hash es SHA-256 sobre `P18-ZH2`, el ápice, el número de conjuntos y la suma módulo 2^256 de sus resúmenes, así que no depende del orden. |
+| **Cómo decide** | Un cambio comprueba solo lo que puede romper: el conjunto nuevo, el máximo de 10 000 registros y el propietario. Al deduplicar conserva la primera grafía. |
+| **Por qué** | Al ser inmutable, se lee sin cerrojo. El hash aditivo recalcula dos resúmenes por cambio, y es tan barato que viaja en cada latido. |
+| **Fallo propio / de una dependencia** | Una regla violada es un valor con código, que produce el mismo Rejected en todos los nodos. |
 
 ## C3 resolvedor (`internal/resolver`)
 
@@ -138,36 +138,36 @@ stateDiagram-v2
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Consulta y hora → respuesta (o ninguna), a partir de la vista del nodo |
-| **Ubicación** | Cada nodo, en las goroutines de A1; lee la vista publicada, nunca el bucle |
-| **Entradas → salidas** | Vista, hora, consulta y si llegó por UDP → respuesta; nada ante un datagrama truncado o una respuesta. `Refused` arma el REFUSED de A1 con la cola llena |
-| **Estado propio** | Ninguno: la vista es inmutable |
-| **Dependencias** | C1, C2, la vista de C4 |
-| **Protocolo** | RFC 1035, 2181, 2308, 8020, 6891 (EDNS(0), anuncia 1 232 octetos) y 8914. Hasta 512 octetos por UDP (o lo anunciado, máximo 1 232) y 65 535 por TCP |
-| **Cómo decide** | **Primero el régimen:** Starting → SERVFAIL; fuera de zona → REFUSED; Expired o zona divergente → SERVFAIL; Fresh y Stale responden. **Luego la zona:** datos, NODATA o NXDOMAIN; CNAME hasta 16 eslabones. Si no cabe, recorta adicionales y conjuntos enteros, con TC |
-| **Por qué** | El régimen hace visible el contrato (C7, C8). Una función pura de una vista inmutable responde en paralelo sin cerrojo ni cambios a medias, y se comparó con Python byte a byte |
-| **Fallo propio / de una dependencia** | Solo entrada mala: FORMERR, NOTIMP, BADVERS o REFUSED según el caso; nunca entra en pánico |
+| **Responsabilidad** | Convierte una consulta y la hora en una respuesta, o en ninguna, a partir de la vista del nodo. |
+| **Ubicación** | Corre en cada nodo, en las goroutines de A1. Lee la vista publicada y nunca el bucle. |
+| **Entradas → salidas** | Vista, hora, consulta y si llegó por UDP → respuesta. No responde a un datagrama truncado ni a una respuesta. `Refused` construye el REFUSED que A1 envía con la cola llena. |
+| **Estado propio** | Ninguno, porque la vista es inmutable. |
+| **Dependencias** | C1, C2 y la vista de C4. |
+| **Protocolo** | Sigue RFC 1035, 2181, 2308, 8020, 6891 (EDNS(0), anuncia 1 232 octetos) y 8914. Responde hasta 512 octetos por UDP (o lo anunciado, máximo 1 232) y 65 535 por TCP. |
+| **Cómo decide** | **Primero mira el régimen.** En Starting responde SERVFAIL; fuera de zona, REFUSED; en Expired o con la zona divergente, SERVFAIL. Fresh y Stale responden. **Luego mira la zona:** devuelve datos, NODATA o NXDOMAIN, y sigue un CNAME hasta 16 eslabones. Si la respuesta no cabe, recorta los adicionales y conjuntos enteros, y marca TC. |
+| **Por qué** | El régimen hace visible el contrato (C7, C8). Una función pura de una vista inmutable responde en paralelo sin cerrojos ni cambios a medias. Se comparó con Python byte a byte. |
+| **Fallo propio / de una dependencia** | Solo recibe entradas inválidas, a las que responde FORMERR, NOTIMP, BADVERS o REFUSED según el caso. Nunca entra en pánico. |
 
 ## C4 nodo (`internal/node`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Función de eventos a acciones que une Raft, estado, almacén y tramas: acepta escrituras, calcula el régimen, publica la vista, compara hashes, toma instantáneas |
-| **Ubicación** | Cada nodo, solo en el bucle |
+| **Responsabilidad** | Es la función de eventos a acciones que une Raft, estado, almacén y tramas. Acepta escrituras, calcula el régimen, publica la vista, compara hashes y toma instantáneas. |
+| **Ubicación** | Corre en cada nodo, solo en el bucle. |
 | **Entradas → salidas** | Tic, trama, lote administrativo, lectura, instantánea lista → tramas, respuestas, vista, instantánea, detenerse |
-| **Estado propio** | Raft y máquina de estados; solicitudes en espera; zonas divergentes; cubo de fichas de escritura; última hora al día |
-| **Dependencias** | C5, C6, C7 operaciones, C8; reloj, aleatoriedad y disco solo como puertos |
-| **Protocolo** | Solo escribe un líder que confirmó una entrada de su término. Un ID ya visto devuelve el resultado registrado; un lote es una escritura y una trama por par |
-| **Cómo decide** | **Al día hasta:** seguidor, fin del lease (si aplicó lo anunciado); líder, (mayoría − 1)-ésimo acuse + S. **Unknown** si pierde el liderazgo o no aplica en 5 s. **Instantánea** cada 1 000 entradas |
-| **Por qué** | Una función pura se conduce con simulador y trazas: así se probó Go igual a Python. El régimen sale de lo que el propio nodo sabe |
-| **Fallo propio / de una dependencia** | Error de disco o invariante rota: se detiene con el motivo. Líder sin mayoría: deja de estar fresco tras S y renuncia tras Q |
+| **Estado propio** | Raft y la máquina de estados, las solicitudes en espera, las zonas divergentes, el cubo de fichas de escritura y la última hora en que estuvo al día. |
+| **Dependencias** | C5, C6, C7 operaciones y C8. Usa el reloj, la aleatoriedad y el disco solo como puertos. |
+| **Protocolo** | Solo escribe un líder que confirmó una entrada de su término. Un ID ya visto devuelve el resultado registrado. Un lote cuenta como una escritura y una trama por par. |
+| **Cómo decide** | **Al día:** un seguidor lo está hasta que vence su lease, si aplicó lo anunciado; el líder, mientras una mayoría lo haya confirmado dentro de S. **Unknown:** si pierde el liderazgo o no aplica en 5 s. **Instantánea:** cada 1 000 entradas. |
+| **Por qué** | Una función pura se conduce con un simulador y con trazas, y así se comprobó que Go se comporta igual que Python. El régimen se calcula con lo que el propio nodo sabe. |
+| **Fallo propio / de una dependencia** | Ante un error de disco o una invariante rota, se detiene con el motivo. Un líder sin mayoría deja de estar fresco tras S y renuncia tras Q. |
 
 ## C5 Raft (`internal/raft`)
 
 > **Cómo llegamos aquí.** La marca `ready` vino de un líder reiniciado que anunció una confirmación no ganada ([7](0-story.md#7-la-primera-corrida-de-caos-un-líder-reiniciado-anunció-una-confirmación-que-no-se-había-ganado)). S y Q son dos temporizadores porque uno solo depuso a un líder pausado 300 ms en 6 corridas de 10 ([11](0-story.md#11-segunda-auditoría-un-temporizador-hacía-dos-trabajos)).
 
 **Los papeles de un nodo en Raft.** Con Pre-Vote un nodo pregunta si lo votarían antes de subir el término, así que uno que estuvo aislado
-no tumba al líder al volver.
+no depone al líder al volver.
 
 ```mermaid
 stateDiagram-v2
@@ -183,14 +183,14 @@ stateDiagram-v2
   Líder --> Seguidor: Q sin respuesta de una mayoría, o término mayor
 ```
 
-> **Por qué Raft.** Nuestro caso: escrituras administrativas raras, consultas DNS constantes, reglas que cruzan registros (un CNAME va solo,
+> **Por qué Raft.** Nuestro caso tiene escrituras administrativas raras, consultas DNS constantes, reglas que cruzan registros (un CNAME va solo,
 > `if_version`) y dos fallos a la vez.
 >
 > - **Hace falta consenso.** Una escritura condicional (`if_version`) es un compare-and-set, y eso no se puede construir sin consenso. Quedan fuera
->   LWW, los CRDT y los quórums sin líder al estilo Dynamo, que solo dan leer y escribir.
+>   LWW, los CRDT y los quórums sin líder al estilo Dynamo, que solo ofrecen lectura y escritura.
 > - **Mayoría, no copias.** Con 2f+1 = 5 nodos, una escritura confirmada sobrevive a dos caídas. Un número par no añade tolerancia: 4 nodos aguantan una caída, como 3; por eso el grupo es impar. Un primario con copias asíncronas pierde lo
 >   aceptado al promover una copia. La replicación en cadena necesita alguien que decida la cadena, y ese alguien ya necesita consenso.
-> - **Su costo no nos toca.** Toda escritura pasa por el líder, pero las escrituras son raras. Las consultas no pasan por Raft: cada nodo responde
+> - **Su costo no nos afecta.** Toda escritura pasa por el líder, pero las escrituras son raras. Las consultas no pasan por Raft: cada nodo responde
 >   desde su copia, según su régimen.
 > - **Raft y no VR o Multi-Paxos.** Resuelven lo mismo. Raft tiene publicado completo lo que necesitábamos (elección, instantáneas, Pre-Vote) y
 >   separa la elección de la replicación, así que el simulador comprobó cada invariante por separado.
@@ -201,15 +201,15 @@ stateDiagram-v2
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Un único orden de entradas: elección, replicación, confirmación, instantáneas y lease del seguidor |
-| **Ubicación** | Cada nodo, en el bucle |
+| **Responsabilidad** | Mantiene un único orden de entradas: elección, replicación, confirmación, instantáneas y lease del seguidor. |
+| **Ubicación** | Corre en cada nodo, en el bucle. |
 | **Entradas → salidas** | Tic, mensajes, propuestas → mensajes, entradas confirmadas en orden, escrituras al almacén |
-| **Estado propio** | En disco: término, voto, registro. En memoria: papel, confirmación, índices por seguidor, lease, acuses |
-| **Dependencias** | Puerto de almacenamiento (duradero al retornar), plazos aleatorios, instantáneas del nodo |
-| **Protocolo** | PreVote, RequestVote, AppendEntries (con la marca de líder listo), InstallSnapshot en fragmentos de 256 KiB con SHA-256. Un líder nuevo queda listo al confirmar su no-op |
-| **Cómo decide** | Elección tras 1 a 2 s sin líder, si una mayoría votaría. Voto en disco antes de enviarlo. Confirma con mayoría y término actual. Lease: L desde un latido de líder listo; líder al día con mayoría dentro de S, renuncia tras Q |
-| **Por qué** | Seguridad demostrable caso por caso y tolerancia a cualquier minoría caída. S + L < E_min: el lease vence antes de que pueda haber otro líder (DS-02 sección 3) |
-| **Fallo propio / de una dependencia** | Un fallo de almacenamiento lo detiene antes de enviar nada que dependa de él. Pérdida, duplicado y desorden de mensajes son parte del protocolo |
+| **Estado propio** | En disco guarda término, voto y registro. En memoria, papel, confirmación, índices por seguidor, lease y acuses. |
+| **Dependencias** | Un puerto de almacenamiento (duradero al retornar), plazos aleatorios y las instantáneas del nodo. |
+| **Protocolo** | Usa PreVote, RequestVote, AppendEntries (con la marca de líder listo) e InstallSnapshot en fragmentos de 256 KiB con SHA-256. Un líder nuevo queda listo al confirmar su no-op. |
+| **Cómo decide** | Convoca una elección tras 1 a 2 s sin líder, si una mayoría lo votaría. Guarda el voto en disco antes de enviarlo. Confirma con una mayoría y en el término actual. El lease de un seguidor dura L desde un latido de líder listo. El líder está al día si una mayoría respondió dentro de S, y renuncia tras Q. |
+| **Por qué** | Su seguridad se demuestra caso por caso y tolera la caída de cualquier minoría. Con S + L < E_min, el lease vence antes de que pueda haber otro líder (DS-02 sección 3). |
+| **Fallo propio / de una dependencia** | Un fallo de almacenamiento lo detiene antes de enviar nada que dependa de él. La pérdida, el duplicado y el desorden de mensajes son parte del protocolo. |
 
 ## C5 estado replicado (`internal/state`)
 
@@ -217,71 +217,71 @@ stateDiagram-v2
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Aplicar las entradas confirmadas a las zonas de forma determinista; deduplicar; serializar el estado como instantánea |
-| **Ubicación** | Cada nodo, en el bucle |
-| **Entradas → salidas** | Entrada → resultado (applied, no_change, rechazo o el de un duplicado); estado → instantánea en JSON canónico, idéntica en todos los nodos |
-| **Estado propio** | Zonas (máximo 64) y los últimos 100 000 IDs, por índice del registro |
-| **Dependencias** | C1, C2, C7 operaciones, JSON canónico |
-| **Protocolo** | Entrada = ID, principal, hora y operación normalizada. Versión de zona = índice de su último cambio; serial del SOA = ese índice módulo 2^32 |
-| **Cómo decide** | Solo usa entrada y estado. Un lote se aplica entero o nada. ID repetido igual → primer resultado; distinto → `id_reused`. Defecto al aplicar → `internal_error` en todos |
-| **Por qué** | Determinismo: mismas entradas, mismas zonas. Olvidar por índice y no por reloj: todos olvidan los mismos IDs |
-| **Fallo propio / de una dependencia** | Una entrada fuera de orden detiene el nodo. Entradas o instantáneas dañadas se rechazan; una instantánea se valida entera antes de usarse |
+| **Responsabilidad** | Aplica las entradas confirmadas a las zonas de forma determinista, deduplica y serializa el estado como instantánea. |
+| **Ubicación** | Corre en cada nodo, en el bucle. |
+| **Entradas → salidas** | Entrada → resultado (applied, no_change, rechazo o el de un duplicado). Estado → instantánea en JSON canónico, idéntica en todos los nodos. |
+| **Estado propio** | Las zonas (máximo 64) y los últimos 100 000 IDs, por índice del registro. |
+| **Dependencias** | C1, C2, C7 operaciones y JSON canónico. |
+| **Protocolo** | Una entrada lleva ID, principal, hora y operación normalizada. La versión de una zona es el índice de su último cambio, y el serial del SOA es ese índice módulo 2^32. |
+| **Cómo decide** | Solo usa la entrada y el estado. Un lote se aplica entero o no se aplica. Un ID repetido con la misma operación devuelve el primer resultado, y con otra, `id_reused`. Un defecto al aplicar da `internal_error` en todos los nodos. |
+| **Por qué** | Por determinismo, las mismas entradas producen las mismas zonas. Se olvida por índice y no por reloj para que todos olviden los mismos IDs. |
+| **Fallo propio / de una dependencia** | Una entrada fuera de orden detiene el nodo. Las entradas o instantáneas dañadas se rechazan, y una instantánea se valida entera antes de usarse. |
 
 ## C6 almacén (`internal/store`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Los archivos del nodo (estado duro, registro, instantáneas, pista, `meta`) y la recuperación al arrancar (DS-03 sección 6) |
-| **Ubicación** | Cada nodo, en el bucle, a través de `FileStore` |
-| **Entradas → salidas** | Escrituras de Raft → registros duraderos al retornar; al arrancar, archivos → estado restaurado y reparaciones hechas |
-| **Estado propio** | Los archivos bajo `<data>/store` |
-| **Dependencias** | `FileStore` (A5, o uno en memoria en pruebas) |
-| **Protocolo** | Registro: longitud, CRC-32 y carga. Instantánea: `P18SNAP1`, longitud, cuerpo y SHA-256. Segmentos de 8 MiB; se conservan dos instantáneas |
-| **Cómo decide** | Vuelca y borra en un orden que nunca deja huecos. Al arrancar **comprueba todo antes de reparar**: corta una cola rota; un daño en medio detiene el nodo |
-| **Por qué** | No votar ni responder desde archivos no confiables (C11) y conservarlos intactos para el diagnóstico |
-| **Fallo propio / de una dependencia** | Una escritura fallida vuelve a Raft, que detiene el nodo. Tras una caída, la recuperación repara la cola o rechaza |
+| **Responsabilidad** | Gestiona los archivos del nodo (estado duro, registro, instantáneas, pista, `meta`) y la recuperación al arrancar (DS-03 sección 6). |
+| **Ubicación** | Corre en cada nodo, en el bucle, a través de `FileStore`. |
+| **Entradas → salidas** | Escrituras de Raft → registros duraderos al retornar. Al arrancar, archivos → estado restaurado y reparaciones hechas. |
+| **Estado propio** | Los archivos bajo `<data>/store`. |
+| **Dependencias** | `FileStore` (A5, o uno en memoria en las pruebas). |
+| **Protocolo** | Un registro lleva longitud, CRC-32 y carga. Una instantánea lleva `P18SNAP1`, longitud, cuerpo y SHA-256. Los segmentos miden 8 MiB y se conservan dos instantáneas. |
+| **Cómo decide** | Vuelca y borra en un orden que nunca deja huecos. Al arrancar **comprueba todo antes de reparar**: corta una cola rota, pero un daño en medio detiene el nodo. |
+| **Por qué** | Evita votar o responder desde archivos no confiables (C11) y los conserva intactos para el diagnóstico. |
+| **Fallo propio / de una dependencia** | Una escritura fallida vuelve a Raft, que detiene el nodo. Tras una caída, la recuperación repara una cola rota o se niega a usar los archivos. |
 
 ## C7 operaciones (`internal/ops`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Operaciones administrativas tipadas y normalizadas: zonas, conjuntos de registros, lotes de hasta 100 |
-| **Ubicación** | Cada nodo: las construye A4, las aplica la máquina de estados |
-| **Entradas → salidas** | JSON → operación o motivo de rechazo; operación → bytes canónicos y SHA-256 |
-| **Estado propio** | Ninguno |
-| **Dependencias** | C1, C2, JSON canónico |
-| **Protocolo** | Valores deduplicados y ordenados; serial del SOA del cliente a 0; rdata en hexadecimal |
-| **Cómo decide** | Solicitudes equivalentes dan los mismos bytes; lo que depende de la zona lo decide la máquina de estados |
-| **Por qué** | Normalizar en el borde hace exacta la deduplicación de C4 y C5 |
-| **Fallo propio / de una dependencia** | Solo entrada mala, rechazada con el motivo |
+| **Responsabilidad** | Define las operaciones administrativas tipadas y normalizadas: zonas, conjuntos de registros y lotes de hasta 100. |
+| **Ubicación** | Corre en cada nodo. A4 las construye y la máquina de estados las aplica. |
+| **Entradas → salidas** | JSON → operación o motivo de rechazo. Operación → bytes canónicos y SHA-256. |
+| **Estado propio** | Ninguno. |
+| **Dependencias** | C1, C2 y JSON canónico. |
+| **Protocolo** | Los valores se deduplican y ordenan, el serial del SOA que envía el cliente se pone a 0 y el rdata va en hexadecimal. |
+| **Cómo decide** | Las solicitudes equivalentes producen los mismos bytes. Lo que depende de la zona lo decide la máquina de estados. |
+| **Por qué** | Normalizar en el borde hace exacta la deduplicación de C4 y C5. |
+| **Fallo propio / de una dependencia** | Solo recibe entradas inválidas, que rechaza con el motivo. |
 
 ## C7 núcleo de administración (`internal/admin`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | La interfaz administrativa como valores: operaciones y respuestas, firmas, claves y permisos, límite de fallos, auditoría encadenada, HTTP/1.0 |
-| **Ubicación** | Cada nodo, en las goroutines de A4; las claves se leen al arrancar |
-| **Entradas → salidas** | Cuerpo → operación; resultado → respuesta de DS-03 7.1; solicitud firmada → identidad, o `too_large`, `unauthenticated`, `bad_time`; permiso → sí o no; solicitud → línea de auditoría encadenada |
-| **Estado propio** | Solo los fallos por dirección (`FailureLimit`, máximo 4 096), que guarda A4 |
-| **Dependencias** | C1, C7 operaciones, JSON canónico |
-| **Protocolo** | DS-03 8: HMAC-SHA256 en `X-P18-Signature` sobre método, ruta, hora, clave y hash del cuerpo; respuesta firmada en `X-P18-Response-Signature`. Claves en `admin-keys.json` con permisos `read`, `write`, `zone_admin`. Cuerpo de hasta 256 KiB |
-| **Cómo decide** | Orden de DS-03 8.2: tamaño, clave, firma (tiempo constante), hora a menos de 300 s. 20 fallos en un minuto bloquean la dirección un minuto. El archivo de claves se rechaza entero ante un defecto; una cabecera ambigua, con su código HTTP |
-| **Por qué** | Un MAC por solicitud evita certificados; campos de forma única y respuesta ligada a su solicitud impiden colisiones y reproducciones. Una repetición lleva el mismo ID, con un solo efecto (C4) |
-| **Fallo propio / de una dependencia** | Solo entrada mala. La cadena delata una línea cambiada, borrada o insertada, pero no está firmada ni detecta cortes al final |
+| **Responsabilidad** | Expresa la interfaz administrativa como valores: operaciones y respuestas, firmas, claves y permisos, límite de fallos, auditoría encadenada y HTTP/1.0. |
+| **Ubicación** | Corre en cada nodo, en las goroutines de A4. Las claves se leen al arrancar. |
+| **Entradas → salidas** | Cuerpo → operación. Resultado → respuesta de DS-03 7.1. Solicitud firmada → identidad, o `too_large`, `unauthenticated`, `bad_time`. Permiso → sí o no. Solicitud → línea de auditoría encadenada. |
+| **Estado propio** | Solo los fallos por dirección (`FailureLimit`, máximo 4 096), que guarda A4. |
+| **Dependencias** | C1, C7 operaciones y JSON canónico. |
+| **Protocolo** | Sigue DS-03 8: HMAC-SHA256 en `X-P18-Signature` sobre método, ruta, hora, clave y hash del cuerpo, y respuesta firmada en `X-P18-Response-Signature`. Las claves están en `admin-keys.json`, con permisos `read`, `write` y `zone_admin`. El cuerpo admite hasta 256 KiB. |
+| **Cómo decide** | Comprueba en el orden de DS-03 8.2: tamaño, clave, firma (en tiempo constante) y hora, con menos de 300 s de diferencia. Con 20 fallos en un minuto, la dirección queda bloqueada un minuto. Un defecto en el archivo de claves lo invalida entero, y una cabecera ambigua se rechaza con su código HTTP. |
+| **Por qué** | Un MAC por solicitud evita los certificados. Los campos de forma única y la respuesta ligada a su solicitud impiden colisiones y reproducciones. Una repetición lleva el mismo ID y tiene un solo efecto (C4). |
+| **Fallo propio / de una dependencia** | Solo recibe entradas inválidas. La cadena delata una línea cambiada, borrada o insertada, pero no está firmada ni detecta cortes al final. |
 
 ## C8 tramas entre nodos (`internal/msg`, `internal/canonical`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | El protocolo entre nodos: los ocho mensajes de Raft como tramas; JSON canónico |
-| **Ubicación** | Cada nodo, en el bucle |
-| **Entradas → salidas** | Mensaje → trama; trama → mensaje y emisor, o motivo de descarte (`bad_mac`, `wrong_cluster`, ...) |
-| **Estado propio** | Secuencia propia; por par, último número de arranque y secuencia vistos |
-| **Dependencias** | La máquina de estados, para validar la operación de una entrada |
-| **Protocolo** | Cabecera de 12 bytes (`P18N`), cuerpo JSON canónico (grupo, emisor, arranque, secuencia) y HMAC-SHA256 con la clave del clúster |
-| **Cómo decide** | Descarta tramas de otro grupo, con MAC malo, no canónicas o de un proceso anterior del par. Un latido repetido no extiende el lease |
-| **Por qué** | Una codificación exacta define MAC y hashes y permite comparar byte a byte; el número de arranque separa las vidas de un par |
-| **Fallo propio / de una dependencia** | Las tramas malas se descartan y cuentan; Raft tolera la pérdida |
+| **Responsabilidad** | Define el protocolo entre nodos: los ocho mensajes de Raft como tramas, y el JSON canónico. |
+| **Ubicación** | Corre en cada nodo, en el bucle. |
+| **Entradas → salidas** | Mensaje → trama. Trama → mensaje y emisor, o motivo de descarte (`bad_mac`, `wrong_cluster`, ...). |
+| **Estado propio** | Su propia secuencia y, por cada par, el último número de arranque y la última secuencia vistos. |
+| **Dependencias** | La máquina de estados, para validar la operación de una entrada. |
+| **Protocolo** | Cada trama lleva una cabecera de 12 bytes (`P18N`), un cuerpo en JSON canónico (grupo, emisor, arranque, secuencia) y un HMAC-SHA256 con la clave del clúster. |
+| **Cómo decide** | Descarta las tramas de otro grupo, con MAC incorrecto, no canónicas o de un proceso anterior del par. Un latido repetido no extiende el lease. |
+| **Por qué** | Una codificación exacta define el MAC y los hashes y permite comparar byte a byte. El número de arranque separa las vidas de un par. |
+| **Fallo propio / de una dependencia** | Las tramas inválidas se descartan y se cuentan, y Raft tolera la pérdida. |
 
 ---
 
@@ -289,73 +289,73 @@ stateDiagram-v2
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Servir DNS por UDP y TCP a través de C3 y aguantar cualquier carga |
-| **Ubicación** | Cada nodo: lector UDP, un trabajador por CPU, aceptador TCP. Solo comparte la vista con el bucle |
-| **Entradas → salidas** | Consultas → respuestas desde la dirección consultada; contadores para `/v1/metrics` |
-| **Estado propio** | Sockets, cola de 1 024 datagramas, conexiones TCP, contadores |
-| **Dependencias** | C3; la vista de A8 y el reloj |
-| **Protocolo** | DNS por UDP y TCP (RFC 1035 4.2). Origen fijado con `IP_PKTINFO`/`IPV6_RECVPKTINFO` (R3.11) |
-| **Cómo decide** | Cola llena → REFUSED inmediato. TCP: 150 conexiones, 16 por dirección; cierra las inactivas (2 s sin datos, 10 s inactiva). Cada consulta usa la vista y la hora del momento |
-| **Por qué** | La inundación le cuesta al que inunda (C12, R3.12). Un resolvedor ignora respuestas que vienen de otra dirección |
-| **Fallo propio / de una dependencia** | Nada termina el servicio: un pánico responde SERVFAIL; los fallos de red se reintentan con espera de 50 ms a 1 s; todo va a A6 |
+| **Responsabilidad** | Sirve DNS por UDP y TCP a través de C3 y resiste cualquier carga. |
+| **Ubicación** | Corre en cada nodo con un lector UDP, un trabajador por CPU y un aceptador TCP. Solo comparte la vista con el bucle. |
+| **Entradas → salidas** | Consultas → respuestas desde la dirección consultada, y contadores para `/v1/metrics`. |
+| **Estado propio** | Sockets, una cola de 1 024 datagramas, conexiones TCP y contadores. |
+| **Dependencias** | C3, la vista de A8 y el reloj. |
+| **Protocolo** | DNS por UDP y TCP (RFC 1035 4.2). Fija el origen con `IP_PKTINFO`/`IPV6_RECVPKTINFO` (R3.11). |
+| **Cómo decide** | Con la cola llena responde REFUSED de inmediato. Por TCP admite 150 conexiones, 16 por dirección, y cierra las inactivas (2 s sin datos, 10 s inactiva). Cada consulta usa la vista y la hora del momento. |
+| **Por qué** | La inundación perjudica a quien inunda (C12, R3.12). Un resolvedor ignora las respuestas que llegan desde otra dirección. |
+| **Fallo propio / de una dependencia** | Nada detiene el servicio: un pánico responde SERVFAIL, y los fallos de red se reintentan con esperas de 50 ms a 1 s. Todo se registra en A6. |
 
 ## A4 punto de acceso administrativo (`internal/adminhttp`)
 
-> **Cómo llegamos aquí.** Un servidor propio, no `net/http`, porque el estándar dejó sin tiempo al bucle ([15](0-story.md#15-nuestro-propio-servidor-http)). Solo los registros de escrituras esperan un fsync, tras descubrir que cada rechazo costaba uno ([19](0-story.md#19-cada-solicitud-rechazada-costaba-un-fsync)).
+> **Cómo llegamos aquí.** Un servidor propio, no `net/http`, porque el estándar dejó sin tiempo al bucle ([15](0-story.md#15-nuestro-propio-servidor-http)). Solo los registros de escrituras esperan un fsync, tras descubrir que cada rechazo implicaba uno ([19](0-story.md#19-cada-solicitud-rechazada-costaba-un-fsync)).
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Servir la interfaz administrativa por HTTP/1.0: comprobar, pasar al nodo, responder, auditar; construir las métricas |
-| **Ubicación** | Cada nodo: un aceptador y 8 trabajadores; llega al bucle solo por A8 |
-| **Entradas → salidas** | `GET /v1/status`, `/v1/metrics`, `/v1/zones`, `/v1/ops/{id}` y `POST /v1/ops` → JSON de DS-03 7.1, firmado; una línea de `audit.log` por solicitud |
-| **Estado propio** | Cola de 32 conexiones, 256 cabeceras pendientes (32 por dirección), fallos por dirección, caché de 8 zonas, archivo de auditoría |
-| **Dependencias** | C7; A8 (`Admin`, `Read`, `Stats`, `StoppedReason`); A5 |
-| **Protocolo** | Una escritura resulta aceptada, rechazada, denegada (`not_leader` con el líder, `no_leader`, `not_ready`, `rate_limited`) o desconocida (se resuelve con `/v1/ops/{id}`). Bytes idénticos a los del nodo Python |
-| **Cómo decide** | Dirección bloqueada → 429 sin leer; cabecera y clave antes del cuerpo; luego firma, hora, permiso y nodo. Lectura sin respuesta en 5 s → 503, nunca 404. Escrituras auditadas con fsync antes de responder; lecturas y rechazos en el volcado siguiente (≤ 1 s). Auditoría rotada a 64 MiB, máximo 8 archivos |
-| **Por qué** | Un 404 invitaría a reenviar con otro ID (C4). Ninguna respuesta sale sin su registro, y los rechazos se registran sin costar fsyncs. La sobrecarga se convierte en un 429 (C12) |
-| **Fallo propio / de una dependencia** | Pánico → 500, registrado (A6). Auditoría irreparable → 500 para todo lo siguiente. Un cliente lento tiene 5 s para la cabecera y 10 s por cuerpo detenido |
+| **Responsabilidad** | Sirve la interfaz administrativa por HTTP/1.0: comprueba, pasa al nodo, responde y audita. También construye las métricas. |
+| **Ubicación** | Corre en cada nodo con un aceptador y 8 trabajadores. Solo llega al bucle a través de A8. |
+| **Entradas → salidas** | `GET /v1/status`, `/v1/metrics`, `/v1/zones`, `/v1/ops/{id}` y `POST /v1/ops` → JSON de DS-03 7.1, firmado. Una línea de `audit.log` por solicitud. |
+| **Estado propio** | Una cola de 32 conexiones, 256 cabeceras pendientes (32 por dirección), los fallos por dirección, una caché de 8 zonas y el archivo de auditoría. |
+| **Dependencias** | C7, A8 (`Admin`, `Read`, `Stats`, `StoppedReason`) y A5. |
+| **Protocolo** | Una escritura resulta aceptada, rechazada, denegada (`not_leader` con el líder, `no_leader`, `not_ready`, `rate_limited`) o desconocida (se resuelve con `/v1/ops/{id}`). Los bytes son idénticos a los del nodo Python. |
+| **Cómo decide** | Una dirección bloqueada recibe 429 sin que se lea su solicitud. Comprueba cabecera y clave antes del cuerpo, y después firma, hora, permiso y nodo. Una lectura sin respuesta en 5 s da 503, nunca 404. Las escrituras se auditan con fsync antes de responder; las lecturas y los rechazos, en el volcado siguiente (≤ 1 s). La auditoría rota a 64 MiB, con un máximo de 8 archivos. |
+| **Por qué** | Un 404 invitaría a reenviar con otro ID (C4). Ninguna respuesta sale sin su registro, y los rechazos se registran sin requerir fsync. La sobrecarga se convierte en un 429 (C12). |
+| **Fallo propio / de una dependencia** | Un pánico da 500 y queda registrado (A6). Si la auditoría no se puede reparar, todo lo siguiente recibe 500. Un cliente lento tiene 5 s para la cabecera y 10 s cada vez que el cuerpo se detiene. |
 
 ## A5 disco (`internal/fsstore`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | El puerto `FileStore` sobre un directorio real |
-| **Ubicación** | Cada nodo: lo usan el almacén y la auditoría de A4 |
+| **Responsabilidad** | Implementa el puerto `FileStore` sobre un directorio real. |
+| **Ubicación** | Corre en cada nodo. Lo usan el almacén y la auditoría de A4. |
 | **Entradas → salidas** | Llamadas → archivos, duraderos cuando `Flush` o `Replace` retornan |
-| **Estado propio** | Hasta 8 descriptores abiertos; directorios ya sincronizados |
-| **Dependencias** | El sistema operativo y su disco |
-| **Protocolo** | DS-03 6.3: sincroniza con el mismo descriptor que escribió, y los directorios; `Replace` escribe `<path>.tmp` y renombra |
-| **Cómo decide** | Pasados 8 archivos, sincroniza y cierra el más antiguo, para no perder su error |
-| **Por qué** | En Linux un error diferido se reporta una sola vez, al descriptor abierto; un renombrado sin sincronizar puede deshacerse |
-| **Fallo propio / de una dependencia** | Todo fallo se devuelve, sin reintento; el almacén detiene el nodo |
+| **Estado propio** | Hasta 8 descriptores abiertos y los directorios ya sincronizados. |
+| **Dependencias** | El sistema operativo y su disco. |
+| **Protocolo** | Sigue DS-03 6.3: sincroniza con el mismo descriptor que escribió, y también los directorios. `Replace` escribe `<path>.tmp` y renombra. |
+| **Cómo decide** | Con más de 8 archivos abiertos, sincroniza y cierra el más antiguo para no perder su error. |
+| **Por qué** | En Linux, un error diferido se informa una sola vez, al descriptor abierto, y un renombrado sin sincronizar puede deshacerse. |
+| **Fallo propio / de una dependencia** | Devuelve todo fallo sin reintentar, y el almacén detiene el nodo. |
 
 ## A6 eventos y errores (`internal/obs`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Eventos JSON hacia `<data>/events.jsonl` y la salida estándar; eventos de error |
-| **Ubicación** | Cada nodo, desde cualquier goroutine |
-| **Entradas → salidas** | Registro → línea con hora; fallo → evento `error` |
-| **Estado propio** | Archivo, tamaño y conteos |
-| **Dependencias** | El disco |
-| **Protocolo** | Un JSON por línea; el juez de escenarios sigue cada operación por su ID |
-| **Cómo decide** | Rota a `.1` antes de 64 MiB; máximo 20 eventos de error por segundo |
-| **Por qué** | Son la evidencia de una corrida, pero nunca deben frenar al nodo |
-| **Fallo propio / de una dependencia** | Nunca falla: lo que no se escribe se cuenta |
+| **Responsabilidad** | Escribe eventos JSON en `<data>/events.jsonl` y en la salida estándar, incluidos los eventos de error. |
+| **Ubicación** | Corre en cada nodo y se usa desde cualquier goroutine. |
+| **Entradas → salidas** | Registro → línea con hora. Fallo → evento `error`. |
+| **Estado propio** | El archivo, su tamaño y los conteos. |
+| **Dependencias** | El disco. |
+| **Protocolo** | Un JSON por línea. El juez de escenarios sigue cada operación por su ID. |
+| **Cómo decide** | Rota a `.1` antes de 64 MiB y emite como máximo 20 eventos de error por segundo. |
+| **Por qué** | Los eventos son la evidencia de una corrida, pero nunca deben frenar al nodo. |
+| **Fallo propio / de una dependencia** | Nunca falla: lo que no logra escribir se cuenta. |
 
 ## A7 proceso del nodo (`cmd/p18-node`) y A10 configuración (`internal/config`)
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | El nodo como proceso: configurarse, recuperarse, abrir puertos y correr hasta la orden de parar |
-| **Ubicación** | Un proceso por nodo, uno por contenedor |
+| **Responsabilidad** | Ejecuta el nodo como proceso: se configura, se recupera, abre puertos y corre hasta recibir la orden de parar. |
+| **Ubicación** | Un proceso por nodo, uno por contenedor. |
 | **Entradas → salidas** | Banderas de `server.py` (`--id`, `--peer`, `--bootstrap`, `--data`, ...) → nodo en marcha, línea `ready` y estado de salida |
-| **Estado propio** | Ninguno propio |
-| **Dependencias** | Todos los adaptadores; los archivos bajo `--data` |
-| **Protocolo** | [node-process.md](../architecture/node-process.md): sale con 0 ante SIGTERM/SIGINT, 1 con archivos no confiables o nodo detenido, 2 ante configuración inválida |
-| **Cómo decide** | Rechaza claves legibles por otros y temporizadores que violan S + L < E_min o S ≤ Q < E_min. Un nodo detenido sigue en pie para explicar por qué |
-| **Por qué** | La misma interfaz que el nodo Python permite el mismo arnés y despliegue. El grupo es la configuración (A10) |
-| **Fallo propio / de una dependencia** | Una caída es una caída: el siguiente proceso se recupera de `--data`, sin `--bootstrap` |
+| **Estado propio** | Ninguno. |
+| **Dependencias** | Todos los adaptadores y los archivos bajo `--data`. |
+| **Protocolo** | Según [node-process.md](../architecture/node-process.md), sale con 0 ante SIGTERM/SIGINT, con 1 ante archivos no confiables o un nodo detenido, y con 2 ante una configuración inválida. |
+| **Cómo decide** | Rechaza claves legibles por otros y temporizadores que violen S + L < E_min o S ≤ Q < E_min. Un nodo detenido sigue en pie para explicar por qué. |
+| **Por qué** | Usar la misma interfaz que el nodo Python permite el mismo arnés y el mismo despliegue. La configuración define el grupo (A10). |
+| **Fallo propio / de una dependencia** | Una caída se trata como tal: el siguiente proceso se recupera de `--data`, sin `--bootstrap`. |
 
 ## A8 entorno de ejecución (`internal/runtime`)
 
@@ -363,47 +363,47 @@ stateDiagram-v2
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Ejecutar el núcleo con colas acotadas; arrancar y detener A1 y A4; abrir la auditoría |
-| **Ubicación** | Cada nodo: el bucle, una goroutine emisora por par y una para instantáneas |
-| **Entradas → salidas** | Tramas, solicitudes y reloj → núcleo; acciones → tramas, respuestas, vista, instantáneas |
-| **Estado propio** | Buzón de 1 024 tramas, cola administrativa de 256, 64 tramas por par, vista publicada |
-| **Dependencias** | C4, A9, A5, A1, A4 (`*Runtime` es el `adminhttp.Node`) |
-| **Protocolo** | Por vuelta: las tramas llegadas, con su hora de llegada y antes del tic (SC-11c); hasta 32 solicitudes en lote; un tic cada 10 ms. El reloj del núcleo nunca retrocede |
-| **Cómo decide** | Buzón lleno: descarta lo más nuevo. Cola administrativa llena: `rate_limited`. Un AppendEntries nuevo reemplaza al pendiente del mismo par |
-| **Por qué** | Un solo dueño evita cerrojos; las colas acotadas responden a la sobrecarga (C12); un par muerto no frena a los demás |
-| **Fallo propio / de una dependencia** | Pánico en el bucle: detiene el nodo y responde a todos. Pánico del transporte: cuesta una trama |
+| **Responsabilidad** | Ejecuta el núcleo con colas acotadas, arranca y detiene A1 y A4, y abre la auditoría. |
+| **Ubicación** | Corre en cada nodo: el bucle, una goroutine emisora por par y una para instantáneas. |
+| **Entradas → salidas** | Tramas, solicitudes y reloj → núcleo. Acciones → tramas, respuestas, vista, instantáneas. |
+| **Estado propio** | Un buzón de 1 024 tramas, una cola administrativa de 256, 64 tramas por par y la vista publicada. |
+| **Dependencias** | C4, A9, A5, A1 y A4 (`*Runtime` es el `adminhttp.Node`). |
+| **Protocolo** | En cada vuelta maneja las tramas llegadas, con su hora de llegada y antes del tic (SC-11c). Agrupa hasta 32 solicitudes en un lote y genera un tic cada 10 ms. El reloj del núcleo nunca retrocede. |
+| **Cómo decide** | Con el buzón lleno descarta lo más nuevo. Con la cola administrativa llena responde `rate_limited`. Un AppendEntries nuevo reemplaza al pendiente del mismo par. |
+| **Por qué** | Un solo dueño evita los cerrojos, las colas acotadas responden a la sobrecarga (C12) y un par caído no frena a los demás. |
+| **Fallo propio / de una dependencia** | Un pánico en el bucle detiene el nodo y responde a todos los que esperan. Un pánico del transporte solo pierde una trama. |
 
 ## A9 transporte entre nodos (`internal/transport`)
 
-> **Cómo llegamos aquí.** Una conexión inactiva se comprueba antes de escribir porque el sistema operativo acepta la primera escritura en una conexión cerrada por el par, y esa trama perdida costó una segunda ronda de elección ([14](0-story.md#14-nuestras-propias-tramas-sobre-tcp-y-el-bug-que-ray-había-ocultado)).
+> **Cómo llegamos aquí.** Una conexión inactiva se comprueba antes de escribir porque el sistema operativo acepta la primera escritura en una conexión cerrada por el par, y esa trama perdida provocó una segunda ronda de elección ([14](0-story.md#14-nuestras-propias-tramas-sobre-tcp-y-el-error-que-ray-había-ocultado)).
 
 | Campo | |
 |-------|-|
-| **Responsabilidad** | Mover tramas entre nodos por TCP |
-| **Ubicación** | Cada nodo: un emisor por par y un servidor con una goroutine por conexión |
+| **Responsabilidad** | Mueve tramas entre nodos por TCP. |
+| **Ubicación** | Corre en cada nodo con un emisor por par y un servidor con una goroutine por conexión. |
 | **Entradas → salidas** | `Send(peer, frame)` → bytes; bytes → `Deliver(frame)` al buzón de A8 |
-| **Estado propio** | Una conexión por par; último intento fallido |
-| **Dependencias** | La red |
-| **Protocolo** | Longitud de 4 bytes big-endian y la trama; nada de vuelta |
-| **Cómo decide** | Reabre antes de escribir una conexión cerrada por el par; reintenta una vez; un par caído cuesta como máximo 0.5 s y un intento cada 0.25 s; máximo 64 conexiones |
-| **Por qué** | Sin la primera regla se perdía el primer voto tras un reinicio. `Send` nunca falla: Raft reenvía |
-| **Fallo propio / de una dependencia** | Lo perdido se cuenta; una aceptación fallida se reintenta con espera de hasta 1 s |
+| **Estado propio** | Una conexión por par y el último intento fallido. |
+| **Dependencias** | La red. |
+| **Protocolo** | Cada trama va precedida de su longitud en 4 bytes big-endian. No hay respuesta. |
+| **Cómo decide** | Antes de escribir, reabre una conexión que el par haya cerrado, y reintenta una vez. Un par caído retrasa como máximo 0.5 s, con un intento cada 0.25 s. Admite hasta 64 conexiones. |
+| **Por qué** | Sin la primera regla se perdía el primer voto tras un reinicio. `Send` nunca falla, porque Raft reenvía. |
+| **Fallo propio / de una dependencia** | Lo perdido se cuenta. Una aceptación fallida se reintenta con esperas de hasta 1 s. |
 
 ---
 
 ## A13 cliente de administración (`p18.adapters.admin_client`)
 
 Fuera del grupo, en Python: solo habla HTTP, y A4 responde igual byte a byte (`python3 -m p18.adapters.admin_client`). Firma cada
-intento, verifica cada respuesta y busca el nodo que acepta: sigue a `not_leader`, deja al final los nodos mudos o no confiables y
-reintenta `no_leader`, `rate_limited` y Unknown con el mismo `{"id", "op"}` (espera de 0.25 s a 2 s, plazo de 60 s). Reenviar es seguro
-porque el ID se aplica como máximo una vez (C4, C5); sin la firma, un "aceptada" podría ser falso. Sale con 0 (2xx), 1 (otra respuesta
-verificada) o 2 (ninguna confiable).
+intento, verifica cada respuesta y busca el nodo que acepta: sigue a `not_leader`, deja al final los nodos que no responden o no son
+confiables, y reintenta `no_leader`, `rate_limited` y Unknown con el mismo `{"id", "op"}` (espera de 0.25 s a 2 s, plazo de 60 s).
+Reenviar es seguro porque el ID se aplica como máximo una vez (C4, C5); sin la firma, un "aceptada" podría ser falso. Sale con 0 (2xx),
+1 (otra respuesta verificada) o 2 (ninguna confiable).
 
 ## A12 canal de control (`internal/control`)
 
 Solo para pruebas: existe únicamente con `--faults --control HOST:PORT --control-token-file F`, nunca en un despliegue. Da al arnés el
 estado, el DNS con régimen, los fallos, los contadores y la parada de un nodo, con una solicitud JSON por línea. El token, de un archivo
-privado, se compara en tiempo constante antes de mirar la orden.
+privado, se compara en tiempo constante antes de leer la orden.
 
 ## T4 envoltorios de fallos (`internal/faults`)
 
@@ -418,23 +418,23 @@ a byte, los casos grabados del nodo Python en `tests/golden/`.
 
 | Componente | Evidencia |
 |------------|-----------|
-| C1 datos DNS | 4 061 mensajes y 3 000 rdata iguales en Go y Python, textos de error incluidos (`core-cases.jsonl.gz`); fuzzing |
-| C2 zonas | Hashes y resultados de 40 corridas iguales a Python; `test_zonestate.py`; mutaciones de la regla CNAME y del hash detectadas |
-| C3 resolvedor | 9 814 consultas con semilla dan los mismos bytes en Go y Python (`resolver-cases.jsonl.gz`); 48 pruebas de `test_resolver.py`; 4 mutaciones detectadas; fuzzing, 2.6 millones de ejecuciones |
-| C4 nodo | 31 045 eventos del simulador de Python dan las mismas acciones, tramas y archivos en Go; tres nodos Go sobreviven a la caída del líder; 14 mutaciones detectadas |
-| C5 Raft | 86 148 llamadas en 10 corridas de caos, idénticas en Go; invariantes del simulador en 20 semillas en CI y 300 a mano (`P18_SEEDS=300`) |
-| C5 estado replicado | 40 corridas y 548 instantáneas, casi todas dañadas, iguales a Python; mutaciones del tope, del principal y del serial detectadas |
-| C6 almacén | 40 corridas con cortes y daños: **los mismos bytes en cada archivo** en Go; 2 400 copias dañadas se leen igual; nada devuelto se pierde (20 semillas de 150 pasos) |
-| C7 operaciones | 3 000 operaciones dan los mismos bytes, o el mismo rechazo, que en Python |
-| C7 núcleo de administración | 18 931 casos iguales en Go y Python (`admin-cases.jsonl.gz`); 3 vectores de firma, también con `openssl`; 16 mutaciones detectadas; fuzzing |
-| C8 tramas entre nodos | 40 000 tramas dañadas reciben el mismo veredicto en Go y Python; 11 tramas de referencia; fuzzing |
-| A1 servidor DNS | `test_frontend.py` y DNS-32 a DNS-35, DNS-41; Go y Python iguales en 221 consultas; sin la información de paquete fallan 4 pruebas; detector de carreras |
-| A4 punto de acceso administrativo | 109 pruebas sobre sockets (SEC-01 a SEC-09); 5 396 solicitudes iguales byte a byte a Python (`endpoint-cases.jsonl.gz`); 43 de 44 mutaciones detectadas; fuzzing, 4.3 millones: nunca un 500 |
-| A5 disco | Contrato del puerto en disco y en memoria; orden de sincronización; detector de carreras; recuperación entre procesos |
-| A6 eventos y errores | `test_jsonl_sink.py` y `test_error_hook.py`, portadas |
-| A7 proceso del nodo, A10 | Procesos reales: estados 0, 1 y 2; nueva elección tras matar al líder; cinco nodos en vivo (`tests/test_go_live.py`) |
-| A8 entorno de ejecución | Tres entornos reales: un POST al líder se sirve por DNS en cada nodo, el reintento es duplicado, un seguidor responde 421; recuperación tras parar al líder; detector de carreras; 4 mutaciones detectadas |
-| A9 transporte entre nodos | La primera trama llega tras cinco reinicios seguidos; 1 600 tramas de 8 emisores llegan; quitar cada regla rompe una prueba |
-| A13 cliente de administración | `test_admin_client.py`; 20 pruebas de conmutación, incluida la caída del líder; 20 mutaciones detectadas |
-| A12 canal de control | Pausa, reanuda y detiene un proceso real; rechaza tokens malos; el arnés conduce cinco nodos Go en CI |
-| T4 envoltorios de fallos | `test_faults.py`, `test_filefaults.py`, `test_control.py`; una caída antes del estado duro deja el voto sin escribir |
+| C1 datos DNS | 4 061 mensajes y 3 000 rdata dan lo mismo en Go y en Python, incluidos los textos de error (`core-cases.jsonl.gz`). También se probó con fuzzing. |
+| C2 zonas | Los hashes y resultados de 40 corridas son iguales a Python, y pasa `test_zonestate.py`. Se detectan las mutaciones de la regla CNAME y del hash. |
+| C3 resolvedor | 9 814 consultas con semilla dan los mismos bytes en Go y Python (`resolver-cases.jsonl.gz`). Pasan 48 pruebas de `test_resolver.py`, se detectan 4 mutaciones y el fuzzing suma 2.6 millones de ejecuciones. |
+| C4 nodo | 31 045 eventos del simulador de Python dan en Go las mismas acciones, tramas y archivos. Tres nodos Go sobreviven a la caída del líder, y se detectan 14 mutaciones. |
+| C5 Raft | 86 148 llamadas en 10 corridas de caos son idénticas en Go. Los invariantes del simulador se comprueban con 20 semillas en CI y 300 a mano (`P18_SEEDS=300`). |
+| C5 estado replicado | 40 corridas y 548 instantáneas, casi todas dañadas, dan lo mismo que en Python. Se detectan las mutaciones del tope, del principal y del serial. |
+| C6 almacén | En 40 corridas con cortes y daños, Go deja **los mismos bytes en cada archivo**. 2 400 copias dañadas se leen igual, y nada devuelto se pierde (20 semillas de 150 pasos). |
+| C7 operaciones | 3 000 operaciones dan los mismos bytes, o el mismo rechazo, que en Python. |
+| C7 núcleo de administración | 18 931 casos son iguales en Go y Python (`admin-cases.jsonl.gz`). Hay 3 vectores de firma, comprobados también con `openssl`, se detectan 16 mutaciones y se usa fuzzing. |
+| C8 tramas entre nodos | 40 000 tramas dañadas reciben el mismo veredicto en Go y Python. Hay 11 tramas de referencia y se usa fuzzing. |
+| A1 servidor DNS | Pasan `test_frontend.py` y DNS-32 a DNS-35 y DNS-41, y Go y Python coinciden en 221 consultas. Sin la información de paquete fallan 4 pruebas. Se usa el detector de carreras. |
+| A4 punto de acceso administrativo | Pasan 109 pruebas sobre sockets (SEC-01 a SEC-09), y 5 396 solicitudes son iguales byte a byte a Python (`endpoint-cases.jsonl.gz`). Se detectan 43 de 44 mutaciones, y 4.3 millones de casos de fuzzing nunca dan un 500. |
+| A5 disco | Se prueban el contrato del puerto en disco y en memoria, el orden de sincronización y la recuperación entre procesos, con el detector de carreras. |
+| A6 eventos y errores | Pasan `test_jsonl_sink.py` y `test_error_hook.py`, portadas. |
+| A7 proceso del nodo, A10 | Con procesos reales se comprueban los estados 0, 1 y 2 y la nueva elección tras matar al líder. Cinco nodos corren en vivo (`tests/test_go_live.py`). |
+| A8 entorno de ejecución | En tres entornos reales, un POST al líder se sirve por DNS en cada nodo, el reintento se trata como duplicado y un seguidor responde 421. Se recupera tras parar al líder, pasa el detector de carreras y se detectan 4 mutaciones. |
+| A9 transporte entre nodos | La primera trama llega tras cinco reinicios seguidos, y llegan 1 600 tramas de 8 emisores. Quitar cualquier regla rompe una prueba. |
+| A13 cliente de administración | Pasan `test_admin_client.py` y 20 pruebas de conmutación, incluida la caída del líder. Se detectan 20 mutaciones. |
+| A12 canal de control | Pausa, reanuda y detiene un proceso real, y rechaza tokens inválidos. El arnés conduce cinco nodos Go en CI. |
+| T4 envoltorios de fallos | Pasan `test_faults.py`, `test_filefaults.py` y `test_control.py`. Una caída antes del estado duro deja el voto sin escribir. |
