@@ -8,6 +8,8 @@ El PDF en formato LNCS es [informe.pdf](informe.pdf), y se genera con `python3 d
 
 Las secciones 1 a 5 siguen la plantilla del curso. La sección 6 explica cómo evolucionó el diseño: los errores que aparecieron y las decisiones que tomamos a partir de ellos.
 
+La tabla relaciona cada sección de la plantilla con su archivo y su estado.
+
 | # | Sección de la plantilla | Archivo | Estado |
 |---|-------------------------|---------|--------|
 | 1 | Servicio y garantías | [1-service.md](1-service.md) | Escrita |
@@ -18,7 +20,7 @@ Las secciones 1 a 5 siguen la plantilla del curso. La sección 6 explica cómo e
 | 6 | Evolución del diseño (fuera de la plantilla) | [6-evolution.md](6-evolution.md) | Escrita |
 | | Registro de decisiones | [decisions.md](decisions.md) | Escrito |
 
-## Dónde está la evidencia
+## Evidencia
 
 - **Go equivale a Python**, comparado sobre entradas grabadas: trazas de Raft (86 148 llamadas), del almacenamiento (40 corridas con cortes de
   energía), del nodo (31 045 eventos) y casos de la máquina de estados y del códec DNS (12 473). Los datos están en `tests/golden/` y las pruebas en

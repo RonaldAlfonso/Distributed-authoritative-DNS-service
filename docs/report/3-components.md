@@ -1,9 +1,27 @@
 # 3. Perfiles de los componentes
 
-Cada perfil responde, en el orden que pide el curso, qué hace el componente, dónde corre, qué recibe y produce, qué estado y
-dependencias tiene, cómo decide y por qué, y cómo maneja los fallos. La evidencia de todos va en una tabla al final. A13, A12 y T4, que no forman parte del servicio desplegado, se describen en un párrafo.
+Esta sección describe los componentes del servicio en tres partes. Primero, dos figuras dan la visión de conjunto: cómo se conectan
+los componentes dentro de un nodo y qué camino sigue una escritura. Después, cada componente tiene un perfil que responde, en el orden
+que pide el curso, qué hace, dónde corre, qué recibe y produce, qué estado y dependencias tiene, cómo decide y por qué, y cómo maneja los
+fallos. Al final, una tabla reúne la evidencia de que cada componente cumple su perfil. A13, A12 y T4, que no forman parte del servicio
+desplegado, se describen en un párrafo cada uno.
 
-**El núcleo** (C1 a C8) corre en la goroutine del bucle (el códec DNS, el resolvedor y la vista, en las goroutines DNS, sobre valores
+Los componentes se agrupan en cuatro capas. **El núcleo**, que contiene lo que el servicio decide, reúne
+[C1 datos DNS](#c1-datos-dns-internaldns), [C2 zonas](#c2-zonas-internalzone), [C3 resolvedor](#c3-resolvedor-internalresolver),
+[C4 nodo](#c4-nodo-internalnode), [C5 Raft](#c5-raft-internalraft), [C5 estado replicado](#c5-estado-replicado-internalstate),
+[C6 almacén](#c6-almacén-internalstore), [C7 operaciones](#c7-operaciones-internalops),
+[C7 núcleo de administración](#c7-núcleo-de-administración-internaladmin) y
+[C8 tramas](#c8-tramas-entre-nodos-internalmsg-internalcanonical). **Los adaptadores**, que conectan el núcleo con el exterior, son
+[A1 servidor DNS](#a1-servidor-dns-internaldnsserver),
+[A4 punto de acceso administrativo](#a4-punto-de-acceso-administrativo-internaladminhttp), [A5 disco](#a5-disco-internalfsstore),
+[A6 eventos](#a6-eventos-y-errores-internalobs),
+[A7 proceso del nodo](#a7-proceso-del-nodo-cmdp18-node-y-a10-configuración-internalconfig),
+[A8 entorno de ejecución](#a8-entorno-de-ejecución-internalruntime) y [A9 transporte](#a9-transporte-entre-nodos-internaltransport).
+**Fuera de los nodos**, y mantenido en Python, está [A13 cliente de administración](#a13-cliente-de-administración-p18adaptersadmin_client).
+**Solo para pruebas** existen [A12 canal de control](#a12-canal-de-control-internalcontrol) y
+[T4 envoltorios de fallos](#t4-envoltorios-de-fallos-internalfaults).
+
+El núcleo (C1 a C8) corre en la goroutine del bucle (el códec DNS, el resolvedor y la vista, en las goroutines DNS, sobre valores
 inmutables) y no hace entrada ni salida (`native/boundary_test.go`). Por eso **no falla como un proceso o un disco**: devuelve una
 entrada inválida como un valor de error, y si se rompe una invariante detiene el nodo con el motivo (acción `Stop`).
 
@@ -11,13 +29,6 @@ C5 y C7 son un componente del [mapa](../architecture/component-map.md) cada uno,
 citadas (`tests/test_zonestate.py`, `tests/test_resolver.py`, …) tienen sus versiones portadas en `native/internal/<package>/*_test.go`
 (por ejemplo `internal/zone/zonestate_test.go`, `internal/resolver/resolver_test.go`, `internal/dnsserver/server_test.go`), y ambas
 reproducen `tests/golden/`.
-
-| Capa | Componentes |
-|-------|------------|
-| El núcleo: lo que el servicio decide | [C1 datos DNS](#c1-datos-dns-internaldns) · [C2 zonas](#c2-zonas-internalzone) · [C3 resolvedor](#c3-resolvedor-internalresolver) · [C4 nodo](#c4-nodo-internalnode) · [C5 Raft](#c5-raft-internalraft) · [C5 estado replicado](#c5-estado-replicado-internalstate) · [C6 almacén](#c6-almacén-internalstore) · [C7 operaciones](#c7-operaciones-internalops) · [C7 núcleo de administración](#c7-núcleo-de-administración-internaladmin) · [C8 tramas](#c8-tramas-entre-nodos-internalmsg-internalcanonical) |
-| Los adaptadores: cómo se conecta con el exterior | [A1 servidor DNS](#a1-servidor-dns-internaldnsserver) · [A4 punto de acceso de administración](#a4-punto-de-acceso-administrativo-internaladminhttp) · [A5 disco](#a5-disco-internalfsstore) · [A6 eventos](#a6-eventos-y-errores-internalobs) · [A7 proceso del nodo](#a7-proceso-del-nodo-cmdp18-node-y-a10-configuración-internalconfig) · [A8 entorno de ejecución](#a8-entorno-de-ejecución-internalruntime) · [A9 transporte](#a9-transporte-entre-nodos-internaltransport) |
-| Fuera de los nodos, mantenido en Python | [A13 cliente de administración](#a13-cliente-de-administración-p18adaptersadmin_client) |
-| Solo para pruebas | [A12 canal de control](#a12-canal-de-control-internalcontrol) · [T4 envoltorios de fallos](#t4-envoltorios-de-fallos-internalfaults) |
 
 **Cómo encajan.** La figura muestra un nodo por dentro. Una consulta DNS nunca entra al bucle: A1 y C3 leen la vista que el bucle
 publica. Una escritura sí entra: A4 comprueba firma y permiso, y en el bucle Raft la replica y la guarda en disco.
@@ -89,6 +100,10 @@ sequenceDiagram
 
 ## C1 datos DNS (`internal/dns`)
 
+C1 traduce entre los bytes que viajan por la red y los mensajes DNS que usa el resto del servicio, y calcula las formas canónicas
+de los hashes y las comparaciones. Corre en cada nodo, y lo usan tanto el resolvedor como la máquina de estados. Como lee bytes de
+cualquier origen, nunca entra en pánico: acota sus bucles y devuelve los errores como valores.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Maneja los nombres de dominio, el códec DNS y las formas canónicas (RFC 4034 §6) que se usan en hashes y comparaciones. |
@@ -102,6 +117,10 @@ sequenceDiagram
 | **Fallo propio / de una dependencia** | Solo puede recibir una entrada inválida. Devuelve un error, que C3 convierte en FORMERR o en silencio. |
 
 ## C2 zonas (`internal/zone`)
+
+C2 representa cada zona como un valor inmutable, con sus reglas de validez y su hash. Corre en cada nodo: el bucle construye las
+zonas y el resolvedor las lee. Al ser inmutable, se lee sin cerrojo, y su hash aditivo es tan barato de recalcular que viaja en cada
+latido.
 
 | Campo | |
 |-------|-|
@@ -136,6 +155,10 @@ stateDiagram-v2
   Expired --> Fresh: lease, y aplicado lo anunciado
 ```
 
+C3 decide qué respuesta recibe cada consulta DNS a partir de la vista del nodo y de la hora. Corre en cada nodo, en las goroutines
+de A1, y lee la vista publicada sin pasar nunca por el bucle. Primero mira el régimen de la figura anterior y luego la zona; al ser una
+función pura sobre una vista inmutable, responde en paralelo sin cerrojos.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Convierte una consulta y la hora en una respuesta, o en ninguna, a partir de la vista del nodo. |
@@ -149,6 +172,10 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Solo recibe entradas inválidas, a las que responde FORMERR, NOTIMP, BADVERS o REFUSED según el caso. Nunca entra en pánico. |
 
 ## C4 nodo (`internal/node`)
+
+C4 es el centro de cada nodo: recibe los eventos (tics, tramas, solicitudes) y decide las acciones, uniendo Raft, el estado
+replicado, el almacén y las tramas. Corre solo en el bucle. Al ser una función pura, se conduce con un simulador y con trazas, y así se
+comprobó que Go se comporta igual que Python.
 
 | Campo | |
 |-------|-|
@@ -197,6 +224,10 @@ stateDiagram-v2
 > - **Probado antes de comprometernos.** 2000 corridas del prototipo con semilla, con particiones, caídas y deriva de reloj, sin romper un
 >   invariante ([ADR 0001](../adr/0001-replication-and-failure-model.md) §8).
 
+C5 Raft mantiene un único orden de entradas en todo el grupo: elige un líder, replica las entradas y las confirma cuando una
+mayoría las tiene. Corre en cada nodo, en el bucle. Su seguridad se demuestra caso por caso y tolera la caída de cualquier minoría, por
+las razones del recuadro anterior.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Mantiene un único orden de entradas: elección, replicación, confirmación, instantáneas y lease del seguidor. |
@@ -210,6 +241,10 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Un fallo de almacenamiento lo detiene antes de enviar nada que dependa de él. La pérdida, el duplicado y el desorden de mensajes son parte del protocolo. |
 
 ## C5 estado replicado (`internal/state`)
+
+El estado replicado aplica a las zonas las entradas que Raft confirma, de modo que todos los nodos llegan al mismo resultado. Corre
+en cada nodo, en el bucle. Es determinista y olvida los IDs por índice del registro, no por reloj, para que todos los nodos olviden los
+mismos.
 
 | Campo | |
 |-------|-|
@@ -225,6 +260,10 @@ stateDiagram-v2
 
 ## C6 almacén (`internal/store`)
 
+C6 guarda en disco lo que el nodo debe conservar (estado duro, registro e instantáneas) y lo recupera al arrancar. Corre en cada
+nodo, en el bucle, a través de `FileStore`. Al arrancar comprueba todo antes de reparar nada, para no votar ni responder desde archivos
+no confiables.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Gestiona los archivos del nodo (estado duro, registro, instantáneas, pista, `meta`) y la recuperación al arrancar (DS-03 sección 6). |
@@ -238,6 +277,10 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Una escritura fallida vuelve a Raft, que detiene el nodo. Tras una caída, la recuperación repara una cola rota o se niega a usar los archivos. |
 
 ## C7 operaciones (`internal/ops`)
+
+C7 operaciones define las operaciones administrativas que el servicio acepta y las normaliza. Corre en cada nodo: A4 las construye
+y la máquina de estados las aplica. Normalizar en el borde hace que dos solicitudes equivalentes produzcan los mismos bytes, y así la
+deduplicación es exacta.
 
 | Campo | |
 |-------|-|
@@ -253,6 +296,10 @@ stateDiagram-v2
 
 ## C7 núcleo de administración (`internal/admin`)
 
+El núcleo de administración reúne las reglas de la interfaz administrativa: firmas, claves y permisos, límite de fallos y
+auditoría. Corre en cada nodo, en las goroutines de A4. Usa un MAC por solicitud en lugar de certificados, y liga cada respuesta a su
+solicitud para impedir colisiones y reproducciones.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Expresa la interfaz administrativa como valores: operaciones y respuestas, firmas, claves y permisos, límite de fallos, auditoría encadenada y HTTP/1.0. |
@@ -266,6 +313,10 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Solo recibe entradas inválidas. La cadena delata una línea cambiada, borrada o insertada, pero no está firmada ni detecta cortes al final. |
 
 ## C8 tramas entre nodos (`internal/msg`, `internal/canonical`)
+
+C8 define el protocolo entre nodos: cómo viajan los ocho mensajes de Raft como tramas autenticadas. Corre en cada nodo, en el
+bucle. Usa una codificación exacta, el JSON canónico, porque de ella dependen el MAC y los hashes, y un número de arranque que separa
+las vidas de cada par.
 
 | Campo | |
 |-------|-|
@@ -283,6 +334,10 @@ stateDiagram-v2
 
 ## A1 servidor DNS (`internal/dnsserver`)
 
+A1 recibe las consultas DNS por UDP y TCP y las responde a través de C3. Corre en cada nodo con sus propias goroutines y solo
+comparte la vista con el bucle. Está pensado para resistir cualquier carga: con la cola llena responde REFUSED de inmediato, de modo que
+la inundación perjudica a quien inunda.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Sirve DNS por UDP y TCP a través de C3 y resiste cualquier carga. |
@@ -296,6 +351,10 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Nada detiene el servicio: un pánico responde SERVFAIL, y los fallos de red se reintentan con esperas de 50 ms a 1 s. Todo se registra en A6. |
 
 ## A4 punto de acceso administrativo (`internal/adminhttp`)
+
+A4 es la entrada de los administradores: recibe las solicitudes HTTP, las comprueba, las pasa al nodo, responde y las audita.
+Corre en cada nodo con un aceptador y 8 trabajadores, y solo llega al bucle a través de A8. Ninguna respuesta sale sin su registro, y la
+sobrecarga se convierte en un 429.
 
 | Campo | |
 |-------|-|
@@ -311,6 +370,10 @@ stateDiagram-v2
 
 ## A5 disco (`internal/fsstore`)
 
+A5 lleva al disco real lo que piden el almacén y la auditoría de A4, mediante el puerto `FileStore`. Corre en cada nodo.
+Sincroniza con el mismo descriptor que escribió, y también los directorios, porque en Linux un error diferido se informa una sola vez y
+un renombrado sin sincronizar puede deshacerse.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Implementa el puerto `FileStore` sobre un directorio real. |
@@ -324,6 +387,10 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Devuelve todo fallo sin reintentar, y el almacén detiene el nodo. |
 
 ## A6 eventos y errores (`internal/obs`)
+
+A6 registra lo que ocurre en el nodo como eventos JSON, incluidos los errores. Corre en cada nodo y se usa desde cualquier
+goroutine. Los eventos son la evidencia de una corrida, pero nunca deben frenar al nodo; por eso A6 nunca falla y cuenta lo que no logra
+escribir.
 
 | Campo | |
 |-------|-|
@@ -339,6 +406,9 @@ stateDiagram-v2
 
 ## A7 proceso del nodo (`cmd/p18-node`) y A10 configuración (`internal/config`)
 
+A7 ejecuta el nodo como proceso, y A10 le da su configuración. Hay un proceso por nodo, uno por contenedor. Usa la misma interfaz
+que el nodo Python, de modo que sirven el mismo arnés y el mismo despliegue.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Ejecuta el nodo como proceso: se configura, se recupera, abre puertos y corre hasta recibir la orden de parar. |
@@ -353,6 +423,9 @@ stateDiagram-v2
 
 ## A8 entorno de ejecución (`internal/runtime`)
 
+A8 ejecuta el núcleo: mantiene el bucle y las colas, y arranca y detiene A1 y A4. Corre en cada nodo. Un solo dueño evita los
+cerrojos, y las colas acotadas responden a la sobrecarga sin que un par caído frene a los demás.
+
 | Campo | |
 |-------|-|
 | **Responsabilidad** | Ejecuta el núcleo con colas acotadas, arranca y detiene A1 y A4, y abre la auditoría. |
@@ -366,6 +439,10 @@ stateDiagram-v2
 | **Fallo propio / de una dependencia** | Un pánico en el bucle detiene el nodo y responde a todos los que esperan. Un pánico del transporte solo pierde una trama. |
 
 ## A9 transporte entre nodos (`internal/transport`)
+
+A9 mueve las tramas entre los nodos por TCP. Corre en cada nodo, con un emisor por par y un servidor. `Send` nunca falla, porque
+Raft reenvía lo perdido, y antes de escribir reabre una conexión que el par haya cerrado, porque sin esa regla se perdía el primer voto
+tras un reinicio.
 
 | Campo | |
 |-------|-|
@@ -401,10 +478,11 @@ Solo para pruebas (`--faults`): inyectan fallos en el transporte, el reloj, el d
 `pause`, `crash_at`, `fail_after`, ...), con la misma interfaz que los de Python, así que los escenarios corren sin cambios. Una semilla
 hace repetible cada corrida. Llegan a donde un proxy no llega: el disco y el reloj.
 
-## Evidencia de cada componente
+## Evidencia por componente
 
-Cada fila resume la prueba de que el componente hace lo que dice su perfil. "Igual a Python" significa que el paquete Go reproduce, byte
-a byte, los casos grabados del nodo Python en `tests/golden/`.
+La tabla siguiente reúne la prueba de que cada componente hace lo que dice su perfil. Cada fila es un componente, en el
+mismo orden que los perfiles, y la columna Evidencia resume las pruebas y sus cifras. Gran parte de la evidencia compara Go con Python:
+cuando una fila dice que ambos dan lo mismo, el paquete Go reproduce, byte a byte, los casos grabados del nodo Python en `tests/golden/`.
 
 | Componente | Evidencia |
 |------------|-----------|

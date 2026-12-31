@@ -6,11 +6,13 @@ los que se comportan igual, y seguimos un par representativo. La funcionalidad d
 DNS** según el régimen y **escrituras** por el líder con uno de los cuatro resultados.
 
 
-## 5.1 Los componentes que pueden fallar
+## 5.1 Modelo de fallos
 
-Un grupo tiene cinco nodos por defecto (ver 5.4). Cada nodo es **un proceso en un contenedor** con su directorio, así que un par de
+En esta sección, los códigos C1 a C13 remiten a las garantías de la sección 1.4. Un grupo tiene cinco nodos por defecto (ver 5.4). Cada nodo es **un proceso en un contenedor** con su directorio, así que un par de
 procesos es un par de nodos. Pueden fallar aparte su **disco**, sus **enlaces de red**, su **reloj** y sus goroutines. Fuera del grupo
-fallan los **clientes** y las **herramientas** (`deploy.py`, el arnés). Cada fallo cae en una de tres clases:
+fallan los **clientes** y las **herramientas** (`deploy.py`, el arnés). La tabla clasifica estos fallos en tres clases según su efecto
+sobre el grupo. Cada fila es un tipo de fallo: la primera columna da la clase (indicada solo en su primera fila), la segunda nombra el
+fallo, la tercera da ejemplos tomados de la biblioteca de fallos del curso y la última describe lo que observa el resto del grupo.
 
 | Clase | Fallo de un componente | Ejemplo (fallo de la biblioteca del curso) | Lo que ve el grupo |
 |-------|--------------------------|----------------------------------------|---------------------|
@@ -27,10 +29,12 @@ fallan los **clientes** y las **herramientas** (`deploy.py`, el arnés). Cada fa
 
 Un fallo en la goroutine del bucle se convierte en una **Parada**, de la clase Fuera.
 
-## 5.2 Por qué se cubre cada par
+## 5.2 Cobertura de cada par de componentes
 
 **Cada fallo individual saca del grupo a lo sumo un nodo.** Un par saca a lo sumo dos de cinco y quedan tres: una mayoría que elige
-líder, confirma escrituras y mantiene los leases de quienes responden DNS. Los pares forman siete grupos:
+líder, confirma escrituras y mantiene los leases de quienes responden DNS. Los pares posibles se reúnen en siete grupos, P1 a P7,
+según la clase de cada fallo y según si afecta al líder. Cada fila es un grupo: indica qué par lo forma, por qué el servicio continúa,
+qué observa un cliente y cómo se recupera el grupo.
 
 | Grupo | El par | Por qué el servicio continúa | Lo que observa un cliente | Recuperación |
 |-------|----------|------------------------|------------------------|----------|
@@ -45,11 +49,12 @@ líder, confirma escrituras y mantiene los leases de quienes responden DNS. Los 
 **Pares agrupados.** Caída y corte de corriente solo difieren en lo que conserva el disco (C1, C11). Pausa y aislamiento se ven igual
 desde fuera; al reanudar, un líder en pausa renuncia ante el término mayor. Un nodo lento se pone al día como uno que vuelve.
 
-## 5.3 Cómo se verifica
+## 5.3 Verificación
 
 Cada grupo es un escenario del plan de pruebas (ids del curso entre corchetes), ejecutado en el simulador (nivel 2, tiempo exacto), en
-procesos reales (nivel 3) y, para Go, en procesos y contenedores Go. "Py" es simulador en CI y procesos a petición; "Go ×3" son tres
-corridas en procesos Go.
+procesos reales (nivel 3) y, para Go, en procesos y contenedores Go. Cada fila de la tabla es un grupo de pares de 5.2: la segunda
+columna da los escenarios y pruebas que lo ejercitan y la tercera, dónde se ejecutan. "Py" es simulador en CI y procesos a petición;
+"Go ×3" son tres corridas en procesos Go.
 
 | Grupo | Escenarios y pruebas | Se ejecuta en |
 |-------|--------------------|---------|
@@ -73,17 +78,22 @@ Hallazgos:
 - SC-12a y SC-12b fallaban igual con Python: el error era de los escenarios, corregidos en el PR #144 (SC-12a ya no exige rechazar
   consultas, pues el nodo responde unas 120 000 en 4 s; SC-12b va firmado para no bloquear 127.0.0.1, y recibe 429).
 
-## 5.4 Lo que no se cubre, y por qué
+## 5.4 Casos excluidos
 
-| Caso | Por qué queda fuera, y qué pasa |
-|------|--------------------------------------|
-| **Un grupo de tres.** Dos fallos dejan un solo nodo, sin mayoría | Las escrituras se detienen (C13) y DNS responde Stale durante W y luego SERVFAIL. Por eso `deploy up` crea cinco |
-| **La máquina.** `deploy.py` pone los cinco contenedores en un host compartido | La regla cuenta procesos y nodos. `p18-node` recibe las direcciones de sus pares y puede ir uno por máquina; solo el lanzador es de un host |
-| **Un nodo que miente, o un disco que confirma una escritura que no hizo** | Fuera del modelo (ADR 0001 sección 5.2): Raft tolera caídas, no mentiras. El verificador del simulador muestra que lo notaría |
-| **Un reloj más allá de la cota, o un congelamiento del proceso entero** | Un latido leído tras un congelamiento puede renovar un lease sobre datos viejos hasta L (límite conocido; 7.1 indica cómo cerrarlo) |
-| **Dos fallos uno tras otro, más rápido de lo que se recupera un nodo** | Está cubierto: nunca hay más de dos fuera a la vez. Un tercero excede la regla |
+Los casos siguientes quedan fuera de la garantía de dos fallos, o se aclaran aquí porque podrían parecer excluidos:
 
-## 5.5 Un par seguido a través del fallo y la recuperación
+- **Un grupo de tres.** Dos fallos dejan un solo nodo, sin mayoría. Las escrituras se detienen (C13) y DNS responde Stale durante W y
+  luego SERVFAIL. Por eso `deploy up` crea cinco.
+- **La máquina.** `deploy.py` pone los cinco contenedores en un host compartido. La regla cuenta procesos y nodos. `p18-node` recibe las
+  direcciones de sus pares y puede ir uno por máquina; solo el lanzador es de un host.
+- **Un nodo que miente, o un disco que confirma una escritura que no hizo.** Está fuera del modelo (ADR 0001 sección 5.2): Raft tolera
+  caídas, no mentiras. El verificador del simulador muestra que lo notaría.
+- **Un reloj más allá de la cota, o un congelamiento del proceso entero.** Un latido leído tras un congelamiento puede renovar un lease
+  sobre datos viejos hasta L (límite conocido; 7.1 indica cómo cerrarlo).
+- **Dos fallos uno tras otro, más rápido de lo que se recupera un nodo.** Está cubierto: nunca hay más de dos fuera a la vez. Un tercero
+  excede la regla.
+
+## 5.5 Caso de estudio: caída simultánea del líder y un seguidor
 
 El par más difícil: **el líder y un seguidor caen a la vez** en un grupo de cinco (P2, SC-14b). Se pierde el único nodo que acepta
 escrituras y una copia, y queda justo una mayoría. Lo ejecutamos con cinco procesos Go y el escenario sin cambios (nodos `n0` a `n4`; un despliegue usa `n1` a `n5`):
@@ -99,7 +109,11 @@ La corrida es del 2026-12-22; los tiempos están en ms desde que el grupo quedó
 dos nombres que deben verse juntos). Si no recibe respuesta, prueba otro nodo; si recibe 421, va al líder nombrado. Siempre usa el mismo ID. Cada nodo
 recibe diez consultas `www.example.test. A` por segundo.
 
-### La línea de tiempo
+### Cronología
+
+La tabla sigue la ejecución en orden. Cada fila es un instante o un intervalo, en ms desde que el grupo quedó estable: la segunda
+columna describe lo que ocurre en el grupo y la tercera, lo que responden las consultas DNS en ese momento. Una celda vacía en la
+tercera columna indica que las respuestas DNS no cambian respecto de la fila anterior.
 
 | ms | Lo que pasa | Lo que responde DNS |
 |---:|--------------|------------------|
@@ -121,13 +135,13 @@ recibe diez consultas `www.example.test. A` por segundo.
 | 10301 | Están al día y tienen lease: convergen 192 ms tras el reinicio | `n0`, `n4`: Fresh, `10.1.0.20`, como los demás |
 | 10400 a 20000 | Cinco nodos, un líder, escrituras aceptadas | Todos responden Fresh, 64 veces cada uno |
 
-### Lo que recibió el cliente
+### Respuestas recibidas por el cliente
 
 - 45 respuestas para 40 operaciones (zona y 39 escrituras): **40 aceptadas**, una vez cada una, y **5 `not_leader`** (una al inicio,
   cuatro en el cambio de líder), aceptadas luego con el mismo ID.
 - Ningún Unknown y nada perdido: `load-4` y `pair-5`, aceptadas por `n4` justo antes de morir, están en todos los nodos.
 
-### Por qué ocurrió así
+### Análisis
 
 **Nada confirmado se perdió:** una escritura aceptada está en tres discos, dos caídas dejan al menos uno, y solo gana un candidato con
 registro tan completo como el de sus votantes. **La elección esperó a que el líder desapareciera:** sin un tiempo de espera de silencio

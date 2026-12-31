@@ -88,8 +88,7 @@ En la última semana, la revisión mostró que cada registro de auditoría, incl
 disco del registro de Raft. Ahora solo las escrituras aceptadas hacen fsync y el resto se vuelve durable en menos de un segundo, en
 segmentos de 64 MiB, como máximo 8 (#147, #149; [DS-03](../design/data-persistence-security.md) §8.5). La comparación con Ray mostró
 también escrituras más lentas en Go: 63 por segundo frente a 211. La causa era el disco, no el lenguaje: en macOS, `File.Sync` usa
-`F_FULLFSYNC` (3.96 ms frente a 0.05 ms). En DNS, Go responde con un p99 de 0.32 ms frente a 4.36 ms ([comparación](../testing/comparison.md);
-#152).
+`F_FULLFSYNC` (3.96 ms frente a 0.05 ms). En DNS, Go responde con un p99 de 0.32 ms frente a 4.36 ms ([comparación](../testing/comparison.md); #152).
 
 ## 6.6 Método de verificación
 

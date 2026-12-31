@@ -8,10 +8,12 @@ puertos de un despliegue. Los pasos no varían; los tiempos, en milisegundos, s�
     PYTHONPATH=src python3 docs/report/trace_write.py
 
 
-## 4.1 La corrida
+## 4.1 Ejecución trazada
 
 Los nodos son `n0` a `n4` (un despliegue los llama `n1` a `n5`). `n1` es el líder del término 1 y `n0` es el seguidor al que se dirige el
-cliente. Los tiempos están en ms desde la primera solicitud; *event* viene de `events.jsonl` y *audit* de `audit.log`.
+cliente. La tabla reúne, en orden temporal, lo que registraron el cliente y los nodos durante la ejecución. Cada fila es un hecho
+observado: la columna *ms* da el instante, en ms desde la primera solicitud; *fuente* indica quién lo registró (*client* es el script,
+*event* viene de `events.jsonl` y *audit* de `audit.log`); *nodo* es el nodo implicado, y la última columna describe el hecho.
 
 | ms | fuente | nodo | qué ocurre |
 |---:|--------|------|------|
@@ -33,7 +35,7 @@ cliente. Los tiempos están en ms desde la primera solicitud; *event* viene de `
 | 79.2 | client | n1 | respuesta al reintento: 200, `"duplicate": true`, índice 3, versión 3 |
 | 80.0 | client | n0 | GET /v1/ops/trace-www: aceptada, índice 3, principal `root` |
 
-## 4.2 Paso a paso
+## 4.2 Recorrido por los componentes
 
 Cada paso nombra los componentes de la sección 3 que actúan.
 
@@ -77,10 +79,11 @@ y devuelve el resultado marcado `duplicate`, sin índice nuevo. El mismo ID con 
 **11. Cualquier nodo sabe qué fue de la escritura.** `GET /v1/ops/trace-www` en `n0` lee su copia de la tabla, que es estado
 replicado.
 
-## 4.3 Dónde deja al cliente un fallo en este camino
+## 4.3 Efecto de un fallo durante la operación
 
 La confirmación del paso 7 decide: antes no queda nada escrito, después la escritura está hecha. Con el mismo ID el cliente averigua
-cuál ocurrió.
+cuál ocurrió. La tabla recorre los puntos del camino donde puede ocurrir un fallo. Cada fila indica qué falla y en qué momento, qué
+respuesta recibe el cliente y por qué ningún caso deja la escritura aplicada dos veces ni perdida tras confirmarse.
 
 | El fallo | Qué recibe el cliente | Por qué es seguro |
 |-------------|----------------------|----------------|

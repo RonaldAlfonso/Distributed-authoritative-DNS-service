@@ -3,10 +3,13 @@
 Esta sección muestra los nodos, sus procesos y sus vías de comunicación, y quién asume cada responsabilidad de Ray. Describe el servicio en Go de `native/` en Docker.
 
 
-## 2.1 El sistema desplegado
+## 2.1 Despliegue
 
 Por defecto hay cinco contenedores (3, 7 o 9 si se pide), con un proceso nodo en cada uno. `python -m p18.adapters.deploy up` los inicia con `docker run` en una red propia,
 sin Compose, orquestador, reinicio ni comprobación de salud ([operación](../operations.md)). Docker solo ejecuta procesos y proporciona la red; el resto lo decide nuestro código.
+
+El diagrama muestra los cinco contenedores dentro de su red Docker, los clientes y los archivos en la máquina anfitriona, y los puertos por los
+que cada cliente llega a los nodos.
 
 ```mermaid
 flowchart LR
@@ -30,6 +33,9 @@ flowchart LR
   keys -. "montaje de solo lectura /keys" .- n1
 ```
 
+La tabla resume qué expone cada nodo. Cada fila es un punto de acceso o un recurso, con el puerto o directorio donde se encuentra y quién puede
+llegar a él. Solo DNS y administración se publican en el anfitrión; el puerto entre pares queda dentro de la red.
+
 | Qué | Dónde | Quién llega a ello |
 |------|-------|----------------|
 | DNS, UDP y TCP | 5353, publicado en 127.0.0.1:5301–5305 | cualquier cliente DNS |
@@ -40,9 +46,12 @@ flowchart LR
 
 Los pares se indican por línea de comandos (`--peer n2=172.x.y.11:7000`), sin nombres de Docker. Qué nodos están vivos se sabe por las tramas.
 
-## 2.2 Dentro de un nodo
+## 2.2 Estructura interna de un nodo
 
 `p18-node` es un binario estático de Go que solo usa la biblioteca estándar; la imagen consiste en ese binario (unos 6 MB). Una sola goroutine posee la lógica; las demás se comunican con ella por colas acotadas.
+
+El diagrama muestra un nodo por dentro: por dónde entran las tramas de los pares, las solicitudes administrativas y las consultas DNS, las colas
+que las separan del bucle y lo que el bucle produce.
 
 ```
                      ┌─────────────────────────────── p18-node (un proceso) ────────────────────────────────┐
@@ -68,6 +77,9 @@ Los pares se indican por línea de comandos (`--peer n2=172.x.y.11:7000`), sin n
                      └───────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+La tabla enumera las goroutines de un nodo. Cada fila indica cuántas hay, en qué paquete están y qué hacen; en los dos paquetes del carril A
+se indica además ese carril. Solo el bucle llama al núcleo, y el servidor DNS responde sin pasar por él.
+
 | Goroutines | Paquete | Qué hacen |
 |------------|---------|--------------|
 | 1, el bucle | `internal/runtime` | Es la única que llama al núcleo. Procesa tramas, lotes de hasta 32 solicitudes y un tic cada 10 ms |
@@ -82,7 +94,10 @@ falla si el núcleo importa `net`, `os`, `time`, `sync` o un adaptador. Por eso 
 
 **La vista aísla al DNS.** Tras cada evento el bucle publica una vista inmutable (zonas, hasta cuándo está al día, zonas divergentes). DNS la lee por un puntero atómico, sin cerrojo.
 
-## 2.3 Las vías de comunicación
+## 2.3 Canales de comunicación
+
+Un nodo se comunica por cinco canales. Cada fila de la tabla es un canal, con su origen y destino, el protocolo, la forma de autenticación y
+los límites que lo acotan. Todos los canales tienen límites explícitos; el último solo existe en las pruebas.
 
 | Origen y destino | Protocolo | Autenticación | Acotado por |
 |-----------|----------|----------------|------------|
@@ -92,9 +107,10 @@ falla si el núcleo importa `net`, `os`, `time`, `sync` o un adaptador. Por eso 
 | Nodo a su disco | puerto `FileStore` | CRC-32 en registros, SHA-256 en instantáneas | segmentos de 8 MiB, dos instantáneas |
 | Arnés de pruebas al nodo | canal de control, JSON por línea | token privado, tiempo constante | solo con `--faults --control` |
 
-## 2.4 Qué hacía Ray, y qué lo hace ahora
+## 2.4 Sustitución de las responsabilidades de Ray
 
-En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) enumera con evidencia lo que Ray hacía; la tabla dice quién lo hace ahora.
+En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) enumera con evidencia lo que Ray hacía; la tabla indica quién lo hace ahora. Cada fila es una responsabilidad, con la forma en que la resolvía Ray en
+la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre paréntesis (A7, C8, T4…) remiten a los componentes de la sección 2.5.
 
 | Responsabilidad que manejaba Ray | Fase 1 (Ray) | Ahora | Cómo |
 |----------------------------|---------------|-----|-----|
@@ -114,7 +130,11 @@ En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../
 
 **No hizo falta:** planificación de tareas, almacén de objetos, ubicación ni autoescalado. Un grupo fijo de réplicas no mueve nada; la ubicación se reduce a un contenedor por nodo.
 
-## 2.5 Las partes, y quién las construyó
+## 2.5 Componentes y responsables
+
+La tabla asigna cada componente a una capa, a su paquete de Go y al carril de trabajo del equipo que lo construyó (A o B). El núcleo (C1 a
+C8) es puro y no hace E/S; los adaptadores (A) lo conectan con la red, el disco y el proceso. Una celda vacía en la columna Capa indica que la
+fila pertenece a la misma capa que la anterior.
 
 | Capa | Componentes | Paquete de Go | Carril |
 |-------|------------|------------|------|
@@ -133,7 +153,7 @@ En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../
 | Solo pruebas | A12 canal de control; T4 envoltorios de fallos | `internal/control`, `internal/faults` | B |
 | Se mantienen en Python | A11 lanzador (`deploy.py`, `livecluster.py`), A13 cliente admin, el arnés de escenarios | `src/p18/adapters` | A13: A |
 
-## 2.6 Cómo sabemos que Ray no volvió
+## 2.6 Verificación de la ausencia de Ray
 
 - `go.mod` no tiene `require` (`TestOnlyTheStandardLibrary`).
 - La imagen parte de `FROM scratch`: contiene un binario estático y nada en lo que delegar.
