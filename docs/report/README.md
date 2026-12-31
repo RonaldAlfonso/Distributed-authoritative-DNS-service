@@ -41,4 +41,5 @@ The report cites evidence that a reader can run. The main pieces:
 [Operations](../operations.md) (how to run the group) ·
 [Phase 2 plan](../phase2-plan.md) ·
 [Fault campaign](../testing/campaign.md) (Phase 3: a record for each fault, on the Go node) ·
-[Ray and native compared](../testing/comparison.md) (the same experiments on both)
+[Ray and native compared](../testing/comparison.md) (the same experiments on both) ·
+[QA of the Go node](../testing/qa.md) (random faults, DNS against the reference, false failures)
