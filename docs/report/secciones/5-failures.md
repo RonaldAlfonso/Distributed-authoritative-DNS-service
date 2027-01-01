@@ -75,26 +75,26 @@ columna da los escenarios y pruebas que lo ejercitan y la tercera, dónde se eje
 
 | Grupo | Escenarios y pruebas | Se ejecuta en |
 |-------|--------------------|---------|
-| P1 | SC-14a, dos seguidores caen a la vez [F1, F2] | Py; **Go ×3 ([campaña](../testing/campaign.md))** |
+| P1 | SC-14a, dos seguidores caen a la vez [F1, F2] | Py; **Go ×3 ([campaña](../../testing/campaign.md))** |
 | P2 | SC-14b, líder y seguidor caen a la vez [F1, F2, F15]; SC-02 [F15]; `GoDockerDeploymentTest`: se matan líder y otro de cinco contenedores Go, los tres restantes eligen líder y aceptan una escritura, y los dos vuelven con ella | Py; **Go ×3 (seguido en 5.5), contenedores en CI** |
 | P2, P4 | `tests/test_go_live.py`: aísla, sana, pausa, mata y reinicia nodos Go. `tests/test_livecluster.py` sobre Go: escrituras firmadas, reintentos, redirección, fallos de disco | **Go, procesos, en CI** |
-| P3 | SC-09a a SC-09e (archivos dañados); SC-13a (disco que falla); SC-15 (disco vacío); SC-07a a SC-07h (caída en cada punto de una escritura) | Py; **Go ×3 ([campaña](../testing/campaign.md))**; el almacenamiento Go reproduce byte a byte el de Python ante cortes y daños (CI) |
-| P4 | SC-05a, SC-05b, SC-05c [F5, F6, F7, F11] | Py; **Go ×3 ([campaña](../testing/campaign.md))** |
-| P5, P6 | SC-06 red con pérdidas [F4, F9]; SC-11a a SC-11c pausas [F3] (SC-11c solo en el QA, 5 de 5); SC-13b disco lento [F3]; SC-90 fallos aleatorios | Py (SC-13b solo procesos); **Go ×3 ([campaña](../testing/campaign.md))**; **Go: 80 semillas de SC-90 en 3 y 5 nodos ([QA](../testing/qa.md))** |
-| P7 | SC-03 y SC-03b, reintento y respuesta perdida [F8, F9] | Py; **Go ×3 ([campaña](../testing/campaign.md))** |
+| P3 | SC-09a a SC-09e (archivos dañados); SC-13a (disco que falla); SC-15 (disco vacío); SC-07a a SC-07h (caída en cada punto de una escritura) | Py; **Go ×3 ([campaña](../../testing/campaign.md))**; el almacenamiento Go reproduce byte a byte el de Python ante cortes y daños (CI) |
+| P4 | SC-05a, SC-05b, SC-05c [F5, F6, F7, F11] | Py; **Go ×3 ([campaña](../../testing/campaign.md))** |
+| P5, P6 | SC-06 red con pérdidas [F4, F9]; SC-11a a SC-11c pausas [F3] (SC-11c solo en el QA, 5 de 5); SC-13b disco lento [F3]; SC-90 fallos aleatorios | Py (SC-13b solo procesos); **Go ×3 ([campaña](../../testing/campaign.md))**; **Go: 80 semillas de SC-90 en 3 y 5 nodos ([QA](../../testing/qa.md))** |
+| P7 | SC-03 y SC-03b, reintento y respuesta perdida [F8, F9] | Py; **Go ×3 ([campaña](../../testing/campaign.md))** |
 
 En cada pull request los escenarios pasan por el simulador (`tests/test_scenarios.py`; SC-12a, SC-12b, SC-13b y SC-16 solo en procesos)
 y seis por procesos Python (`tests/test_scenarios_live.py`); el resto se lanza a mano (`P18_LEVEL3=all`, `--node-command`). Todos
 comprueban los invariantes del simulador (un líder por término, ninguna entrada confirmada perdida, ningún ID con dos efectos, cada respuesta
 en el régimen de su nodo) y sus propias metas. Contra Go corren sin cambios 35 de 37 archivos
 (SC-07c y SC-07d solo en el simulador). La corrida del 2026-12-23 ejecutó 34 y todos pasaron; la campaña del 2026-12-30 repitió cada uno
-tres veces y pasaron 101 de 102 (el fallo de SC-05a se explica en la sección 6.6) ([resultados](../testing/results.md)). SC-11c, añadido
+tres veces y pasaron 101 de 102 (el fallo de SC-05a se explica en la sección 6.6) ([resultados](../../testing/results.md)). SC-11c, añadido
 después, se comprobó en el QA (5 de 5).
 Hallazgos:
 - SC-13b y SC-11c reprodujeron el peligro del latido tardío: un nodo que procesa tarde un latido viejo cree tener un lease que ya venció.
   Un tic procesado antes que las tramas en espera, o
   tras una pausa larga, dejaba a un seguidor Fresh por detrás de la confirmación (INV-6). SC-13b pasó de fallar 3 de 5 a pasar 10 de 10;
-  SC-11c, de fallar 5 de 5 en Go y 2 de 2 en Python a pasar todas ([QA](../testing/qa.md); [sección 6.4](6-evolution.md#64-elección-y-frescura-de-las-lecturas)).
+  SC-11c, de fallar 5 de 5 en Go y 2 de 2 en Python a pasar todas ([QA](../../testing/qa.md); [sección 6.4](6-evolution.md#64-elección-y-frescura-de-las-lecturas)).
 - SC-16 (P2 visto desde el administrador): con el cliente con conmutación (A13) el nuevo líder acepta la escritura una vez.
 
 ## 5.4 Casos excluidos
@@ -205,16 +205,16 @@ Además de las pruebas automáticas, el repositorio incluye una consola web (`ui
 Docker y muestra en vivo lo que ocurre: el papel y el régimen de cada nodo, las tramas que envían, el atraso de cada seguidor, los eventos que
 escriben y cuánto tarda cada escritura en aplicarse en cada nodo. Nada está simulado: los datos salen del estado firmado de cada nodo, de sus
 archivos de eventos y de Docker. Cada fallo de esta sección es una tarjeta que muestra el comando real antes de ejecutarlo, de modo que la
-consola sirve para ver el comportamiento descrito aquí y para comprobarlo a mano. El [README](../../README.md) explica cómo arrancarla
+consola sirve para ver el comportamiento descrito aquí y para comprobarlo a mano. El [README](../../../README.md) explica cómo arrancarla
 (`python3 ui/server.py`, con Python 3.10 o superior).
 
 La figura muestra el mapa un segundo después de la tarjeta "Dos fallas a la vez", que mata al líder y a un seguidor juntos, como en 5.5. Los dos
 nodos caídos aparecen tachados; los tres supervivientes, que son mayoría, ya eligieron a `n4` como líder del término 3 y siguen en régimen Fresh.
 
-![El mapa de la consola tras matar a la vez al líder y a un seguidor](../images/consola/02-dos-fallas.png)
+![El mapa de la consola tras matar a la vez al líder y a un seguidor](../../images/consola/02-dos-fallas.png)
 
 Los eventos de los nodos explican cómo se llegó ahí. Leídos de abajo arriba: los seguidores dejan de oír al líder del término 2, `n4` se
 postula en el término 3 y gana 4 ms después, y los demás lo siguen. La primera escritura posterior llega a `n2`, que la rechaza porque no es el
 líder; el cliente la reenvía a `n4`, que la añade al registro en el índice 10, la aplica y responde `accepted`, y los seguidores la aplican.
 
-![Los eventos de la elección y de la primera escritura posterior](../images/consola/03-eventos-eleccion.png)
+![Los eventos de la elección y de la primera escritura posterior](../../images/consola/03-eventos-eleccion.png)

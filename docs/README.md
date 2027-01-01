@@ -8,9 +8,9 @@ translated from.
 | **Run it** | The [README](../README.md) of the repository, then [operations](operations.md): start a group, administer it, break it, check it |
 | **Understand or assess it** | The [architecture report](report/README.md), sections 1 to 5: the guarantees, the architecture without Ray, each component, one write from end to end, and two failures at once |
 | **Know what a client can rely on** | The [behavioral contract](architecture/behavioral-contract.md) |
-| **Know why it is built this way** | The [decision record](report/decisions.md) for the summary, then [ADR 0001](adr/0001-replication-and-failure-model.md) (replication and failure model) and [ADR 0002](adr/0002-language-and-tooling.md) (language and tooling) |
+| **Know why it is built this way** | The [decision record](report/secciones/decisions.md) for the summary, then [ADR 0001](adr/0001-replication-and-failure-model.md) (replication and failure model) and [ADR 0002](adr/0002-language-and-tooling.md) (language and tooling) |
 | **See the evidence** | The [test plan](testing/test-plan.md) (what is claimed and how it is checked), the [scenarios](testing/scenarios/README.md) and the [results](testing/results.md); then the [fault campaign](testing/campaign.md) (a record for each fault of the course library), the [comparison with Ray](testing/comparison.md) and the [QA of the Go node](testing/qa.md) (random faults, the DNS server against the reference, false failures in Docker) |
-| **Change the code** | [CONTRIBUTING](../CONTRIBUTING.md), then the profile of the component in the [report, section 3](report/3-components.md) |
+| **Change the code** | [CONTRIBUTING](../CONTRIBUTING.md), then the profile of the component in the [report, section 3](report/secciones/3-components.md) |
 | **See the Phase 1 delivery** | [Phase 1](phase1.md): the Ray prototype and its five artifacts |
 
 ## Which document says what

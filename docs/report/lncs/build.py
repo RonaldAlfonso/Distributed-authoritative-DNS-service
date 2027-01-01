@@ -1,11 +1,12 @@
-"""Build the LNCS edition of the report (informe.pdf) from the Markdown sections.
+"""Build the whole report, as one Markdown file (informe.md) and as the LNCS edition (informe.pdf), from the sections.
 
-The Markdown files in docs/report/ are the source; this script only typesets them. It needs pandoc and tectonic
+The Markdown files in docs/report/secciones/ are the source; this script only joins and typesets them. It needs pandoc and tectonic
 (brew install pandoc tectonic) and, to draw the Mermaid diagram, Google Chrome. Run it from anywhere:
 
     python3 docs/report/lncs/build.py
 
-What it does, per section: it replaces the Mermaid block by the drawn figure, turns links between sections into links
+informe.md is the sections one after the other, under the title, authors and abstract of main.tex, with links between
+sections turned into links inside the file and the references of main.tex at the end. For the PDF, per section, it replaces the Mermaid block by the drawn figure, turns links between sections into links
 inside the PDF and links to other files of the repository into links to GitHub, sets each table's column widths from its
 contents, and converts the result to LaTeX with pandoc. main.tex holds the LNCS front matter and includes the sections. llncs.cls is Springer's class, version 2.26 from CTAN
 (macros/latex/contrib/llncs, CC BY 4.0), kept here so the build needs nothing else.
@@ -20,6 +21,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPORT = os.path.dirname(HERE)
+SECTIONS_DIR = os.path.join(REPORT, "secciones")
 ROOT = os.path.dirname(os.path.dirname(REPORT))
 REPO_URL = "https://github.com/RonaldAlfonso/Distributed-authoritative-DNS-service"
 SECTIONS = ["1-service.md", "2-architecture.md", "3-components.md", "4-operation.md", "5-failures.md",
@@ -55,7 +57,7 @@ def rewrite_links(text, name, tops):
         path, _, anchor = target.partition("#")
         if path in tops:
             return f"[{label}](#{anchor or tops[path]})"
-        full = os.path.normpath(os.path.join(REPORT, path))
+        full = os.path.normpath(os.path.join(SECTIONS_DIR, path))
         rel = os.path.relpath(full, ROOT).replace(os.sep, "/")
         kind = "tree" if os.path.isdir(full) else "blob"
         return f"[{label}]({REPO_URL}/{kind}/main/{rel}{'#' + anchor if anchor else ''})"
@@ -136,7 +138,7 @@ document.head.appendChild(st);document.title='done';}});</script></body></html>"
 
 
 def convert(name, tops):
-    with open(os.path.join(REPORT, name), encoding="utf-8") as f:
+    with open(os.path.join(SECTIONS_DIR, name), encoding="utf-8") as f:
         text = f.read()
     for k, block in enumerate(re.findall(r"```mermaid\n(.*?)```", text, flags=re.S)):
         pdf = os.path.join(BUILD, f"{name[:-3]}-mermaid-{k}.pdf")
@@ -145,7 +147,7 @@ def convert(name, tops):
         text = text.replace(f"```mermaid\n{block}```", f"![](build/{os.path.basename(pdf)})", 1)
     # A picture of the repository is found by its path from the report, whatever folder pandoc and tectonic run in.
     text = re.sub(r"!\[([^\]]*)\]\((?!build/|[a-z]+:)([^)\s]+)\)",
-                  lambda m: f"![{m.group(1)}]({os.path.normpath(os.path.join(REPORT, m.group(2)))})", text)
+                  lambda m: f"![{m.group(1)}]({os.path.normpath(os.path.join(SECTIONS_DIR, m.group(2)))})", text)
     text = rewrite_links(text, name, tops)
     src = os.path.join(BUILD, name)
     with open(src, "w", encoding="utf-8") as f:
@@ -157,13 +159,69 @@ def convert(name, tops):
     return tex
 
 
+def latex_to_markdown(text, keys):
+    """The few LaTeX forms of main.tex's front matter and references, in Markdown."""
+    text = re.sub(r"~?\\cite\{([^}]*)\}", lambda m: " [" + ", ".join(str(keys.index(k.strip()) + 1) for k in m.group(1).split(",")) + "]", text)
+    text = re.sub(r"\\url\{([^}]*)\}", r"<\1>", text)
+    text = text.replace("~", " ").replace("--", "–").replace("\\\\", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def front_and_back():
+    """Title, authors, abstract, keywords and references, read from main.tex so that both editions say the same."""
+    tex = open(os.path.join(HERE, "main.tex"), encoding="utf-8").read()
+    items = re.findall(r"\\bibitem\{([^}]*)\}(.*?)(?=\\bibitem|\\end\{thebibliography\})", tex, flags=re.S)
+    keys = [k for k, _ in items]
+    title = latex_to_markdown(re.search(r"\\title\{(.*?)\}\n", tex).group(1), keys)
+    authors = latex_to_markdown(re.search(r"\\author\{(.*?)\}\n", tex).group(1).replace("\\and", "y"), keys)
+    institute = [latex_to_markdown(p, keys) for p in re.search(r"\\institute\{(.*?)\}\n", tex, flags=re.S).group(1).split("\\\\")]
+    abstract = re.search(r"\\begin\{abstract\}(.*?)\\keywords", tex, flags=re.S).group(1)
+    keywords = re.search(r"\\keywords\{(.*?)\}", tex).group(1).split("\\and")
+    front = (f"# {title}\n\n**{authors}**  \n" + "  \n".join(institute) + "\n\n"
+             "> Este archivo reúne las secciones de [secciones/](secciones/) en un solo documento y lo genera "
+             "`python3 docs/report/lncs/build.py`: no se edita a mano. La edición LNCS es [informe.pdf](informe.pdf).\n\n"
+             f"**Resumen.** {latex_to_markdown(abstract, keys)}\n\n"
+             f"**Palabras clave:** {', '.join(latex_to_markdown(k, keys) for k in keywords)}.\n")
+    back = "## Referencias\n\n" + "\n".join(f"{i}. {latex_to_markdown(t, keys)}" for i, (_, t) in enumerate(items, 1)) + "\n"
+    return front, back
+
+
+def write_markdown(tops):
+    """informe.md: every section in order, one heading level down, with links written from docs/report/."""
+
+    def fix(m):
+        bang, label, target = m.groups()
+        if re.match(r"[a-z]+:", target) or target.startswith("#"):
+            return m.group(0)
+        path, _, anchor = target.partition("#")
+        if path in tops and not bang:
+            return f"[{label}](#{anchor or tops[path]})"
+        rel = os.path.relpath(os.path.normpath(os.path.join(SECTIONS_DIR, path)), REPORT).replace(os.sep, "/")
+        return f"{bang}[{label}]({rel}{'#' + anchor if anchor else ''})"
+
+    front, back = front_and_back()
+    parts = [front]
+    for name in SECTIONS:
+        lines, fence = [], False
+        for line in open(os.path.join(SECTIONS_DIR, name), encoding="utf-8").read().rstrip("\n").split("\n"):
+            if line.startswith("```"):
+                fence = not fence
+            lines.append("#" + line if not fence and re.match(r"#+ ", line) else line)
+        parts.append(re.sub(r"(!?)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)", fix, "\n".join(lines)) + "\n")
+    parts.append(back)
+    with open(os.path.join(REPORT, "informe.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(parts))
+    print("wrote", os.path.relpath(os.path.join(REPORT, "informe.md"), ROOT))
+
+
 def main():
     for tool in ("pandoc", "tectonic"):
         if not shutil.which(tool):
             raise SystemExit(f"{tool} is not installed: brew install pandoc tectonic")
     os.makedirs(BUILD, exist_ok=True)
-    tops = {name: first_heading(os.path.join(REPORT, name)) for name in SECTIONS}
-    tops["README.md"] = tops["1-service.md"]
+    tops = {name: first_heading(os.path.join(SECTIONS_DIR, name)) for name in SECTIONS}
+    write_markdown(tops)
+    tops["../README.md"] = tops["1-service.md"]
     for name in SECTIONS:
         convert(name, tops)
     subprocess.run(["tectonic", "--keep-logs", "--outdir", BUILD, os.path.join(HERE, "main.tex")], check=True, cwd=HERE)

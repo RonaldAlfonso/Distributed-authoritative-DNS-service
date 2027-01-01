@@ -2,7 +2,7 @@
 
 14 issues in 4 milestones. Every issue ends in a document under `docs/`. An issue is done when its deliverable is in the repo and another team member has reviewed it through a pull request.
 
-State on 2026-11-30: the twelve issues of M0, M1 and M2 are closed and their tasks are done. In M3, ST-01 and ST-02 are open: the language of the second delivery is not decided, and the schedule is [schedule.md](schedule.md).
+State on 2026-11-30: the twelve issues of M0, M1 and M2 are closed and their tasks are done. In M3, ST-01 and ST-02 were still open then. Both are now closed: [ADR 0002](adr/0002-language-and-tooling.md) chose Go for the second delivery, and the schedule is [schedule.md](schedule.md) for Phase 1 and the [plan of Phase 2](phase2-plan.md) after it.
 
 ---
 

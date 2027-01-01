@@ -2,7 +2,7 @@
 
 Phase 1 ran the node of the service in Python on Ray. Phase 2 replaced Ray with the Go node `p18-node`, which uses only the standard
 library. This page puts the two side by side on the same scenarios and experiments. What Ray did and what replaced it is in the
-[Ray dependency map](../architecture/ray-dependency-map.md); the choices are in [decisions.md](../report/decisions.md).
+[Ray dependency map](../architecture/ray-dependency-map.md); the choices are in [decisions.md](../report/secciones/decisions.md).
 
 **The machines differ.** The Ray numbers were measured on 2026-11-30 on a Linux laptop (15 GB, Python 3.10, Ray 2.60); the Go numbers on
 2026-12-30 on a Mac (arm64, 10 cores, 24 GB, Go 1.27.5). Both use the same harness, the same scenario files and the same checks. A small
