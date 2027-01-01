@@ -4,7 +4,10 @@ El DNS (*Domain Name System*) traduce nombres como `www.example.test` en datos q
 AAAA), alias (CNAME), servidores de correo (MX), servidores de nombres (NS) o texto (TXT). Los nombres se agrupan en **zonas**, cada una con
 los nombres que cuelgan de un dominio. Un servidor **autoritativo** es la fuente oficial de una zona: no pregunta a otros servidores, sino que
 responde con los datos que guarda y lo indica con la bandera AA. Cuando un cliente necesita un nombre de la zona, su resolvedor termina
-preguntándole a él.
+preguntándole a él. Cada zona tiene un registro **SOA** (*Start of Authority*) que la identifica y lleva su número de **serie**, que aumenta con
+cada versión de la zona; el SOA dice también cuánto tiempo puede un resolvedor recordar que un nombre no existe. Toda respuesta DNS lleva un
+código: NOERROR (hay respuesta, aunque puede venir vacía), NXDOMAIN (el nombre no existe en la zona), SERVFAIL (el servidor no puede responder
+en este momento) o REFUSED (el servidor se niega a responder).
 
 Si ese servidor es una sola máquina, su caída deja sin respuesta todos los nombres de la zona, y la pérdida de su disco borra la zona. El
 objetivo del proyecto es un servicio autoritativo repartido en varios nodos que siga respondiendo consultas aunque fallen dos nodos
@@ -79,7 +82,10 @@ fue fresco; entonces pasa a Expired. Ese instante se guarda en disco, de modo qu
 en Starting, comprueba sus archivos, recupera término, voto, registro e instantánea, y entra en Stale o Expired según ese instante. El líder le
 envía las entradas que le faltan (o una instantánea, si ya las descartó) y, cuando las aplica y recibe un lease, el nodo pasa a Fresh.
 
-Una consulta fuera de las zonas recibe REFUSED; un nombre inexistente, NXDOMAIN con SOA. Un nodo saturado responde REFUSED sin encolar.
+Una consulta está **fuera de zona** cuando el nombre no pertenece a ninguna de las zonas que aloja el servicio, por ejemplo `www.google.com`: el
+servicio no es autoritativo para ese nombre y, como no busca respuestas en otros servidores, responde REFUSED. Un nombre que sí cae dentro de una
+zona pero no existe recibe NXDOMAIN junto con el SOA de la zona, para que el resolvedor sepa cuánto tiempo puede recordar esa respuesta negativa.
+Un nodo saturado responde REFUSED de inmediato en lugar de poner la consulta en cola.
 
 ## 1.4 Garantías
 
