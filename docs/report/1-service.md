@@ -3,8 +3,11 @@
 Esta sección resume el [contrato de comportamiento](../architecture/behavioral-contract.md): clientes, operaciones y resultados prometidos. El
 contrato se congeló al cerrar la Fase 1 y se actualizó el 31 de diciembre de 2026, por su propio control de cambios (sección 9), para el
 servicio en Go: admite grupos de hasta 9 nodos, conexiones TCP de DNS más amplias y un archivo de auditoría acotado, y su sección 7.1 describe
-ya el transporte de Go en lugar del de Ray. Ninguna de las garantías C1 a C13 cambió, y el servicio en Go las cumple igual que el prototipo con Ray. A lo largo del informe, los códigos DS-xx remiten a los documentos de diseño del
-repositorio, INV-x a los invariantes que comprueba el simulador, Fx al catálogo de fallos y SC-xx a los escenarios de prueba.
+ya el transporte de Go en lugar del de Ray. Ninguna de las garantías C1 a C13 cambió, y el servicio en Go las cumple igual que el prototipo con Ray. A lo largo del informe, los códigos remiten a documentos del repositorio público: DS-02 a la
+[semántica](../design/semantics.md) y DS-03 a los [datos, persistencia y seguridad](../design/data-persistence-security.md); INV-x a los
+[invariantes](../testing/test-plan.md#6-invariants) que comprueba el simulador; Fx al
+[catálogo de fallos](../adr/0001-replication-and-failure-model.md#51-assumed-failures); y SC-xx a los
+[escenarios de prueba](../testing/scenarios/README.md).
 
 ## 1.1 Descripción general
 
