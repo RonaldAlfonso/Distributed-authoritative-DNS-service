@@ -23,9 +23,9 @@ package adminhttp
 // that is before the entry is appended (DS-03 8.3), and any other node refuses a write anyway.
 //
 // Audit (DS-03 8.5). With an Auditor every request gets one record, refused and unauthenticated ones included, written before the answer
-// goes out; if it cannot be written the answer is 500. Every method goes through the same path, so a PUT is audited too. A record of a
-// request that changed or could have changed something (accepted, rejected, unknown, refused) is flushed to disk before the answer; the
-// record of a read that was answered is only appended and is made durable by the next flush or at most a second later (auditlog.go).
+// goes out; if it cannot be written the answer is 500. Every method goes through the same path, so a PUT is audited too. The record of a
+// write that the node took (accepted, rejected, unknown) is flushed to disk before the answer; the record of a read or of a refusal is
+// only appended and is made durable by the next flush or at most a second later (auditlog.go).
 //
 // Without keys there is no authentication: everyone who can reach the port is the administrator Options.Principal. This is for
 // development and tests only, so the endpoint then listens on the loopback address only.
