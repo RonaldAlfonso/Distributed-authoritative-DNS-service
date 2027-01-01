@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | The plan of 2026-11-15 and its progress on 2026-11-30. The first delivery (Phase 1) is due on 2026-12-01 at 23:59 (UTC−4); the dates of the second delivery are not set |
+| Status | **Done**, kept as written. The plan of Phase 1 (2026-11-15) and its progress on 2026-11-30. The first delivery was handed in on 2026-12-01; the second, due on 2027-01-01, followed the [plan of Phase 2](phase2-plan.md) |
 | Issue | ST-02 (schedule part) |
 | Scope | First delivery (Python with Ray) in detail, later layers and the second delivery in outline |
 | Inputs | [ADR 0002](adr/0002-language-and-tooling.md) (proposed), [component map](architecture/component-map.md) (draft), [DNS standards survey](state-of-the-art/dns-standards.md) |

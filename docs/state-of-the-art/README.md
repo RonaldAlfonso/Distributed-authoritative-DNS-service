@@ -2,12 +2,12 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft**. Cross-review between team members is pending (section 7) |
+| Status | **Accepted**, kept as written on 2026-11-15. Reviewed and approved by the other member in #20 |
 | Issue | SA-06 |
 | Depends on | SA-02, SA-03, SA-04, SA-05 |
 | Date | 2026-11-15 |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending (pull request review) |
+| Reviewer | Ronald Alfonso Pérez (#20) |
 
 This document turns the four surveys into inputs for the design: a systems by criteria matrix, the patterns that repeat, and one list each of what to adopt, what to discard and what stays open. It adds no new research. It only compares and consolidates what the surveys found.
 
