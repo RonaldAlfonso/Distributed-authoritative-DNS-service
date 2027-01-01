@@ -143,6 +143,9 @@ def convert(name, tops):
         # On a page, a diagram drawn top to bottom fits the narrow LNCS column better than left to right.
         draw_mermaid(block.replace("flowchart LR", "flowchart TB", 1), pdf)
         text = text.replace(f"```mermaid\n{block}```", f"![](build/{os.path.basename(pdf)})", 1)
+    # A picture of the repository is found by its path from the report, whatever folder pandoc and tectonic run in.
+    text = re.sub(r"!\[([^\]]*)\]\((?!build/|[a-z]+:)([^)\s]+)\)",
+                  lambda m: f"![{m.group(1)}]({os.path.normpath(os.path.join(REPORT, m.group(2)))})", text)
     text = rewrite_links(text, name, tops)
     src = os.path.join(BUILD, name)
     with open(src, "w", encoding="utf-8") as f:

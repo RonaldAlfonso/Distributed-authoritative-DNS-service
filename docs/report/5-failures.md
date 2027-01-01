@@ -196,3 +196,23 @@ Todas las comprobaciones pasaron, y la predicción se cumplió en cada punto.
 **Incertidumbre restante.** El resultado detallado es de una corrida; las otras dos de la campaña y la prueba en contenedores confirman el
 resultado, no los tiempos exactos. Todos los procesos comparten una máquina, así que los retrasos de red son menores que entre máquinas. Y el
 caso no ejercita el congelamiento del proceso entero, cuyo límite se describe en la sección 5.4.
+
+## 5.6 Observación visual con la consola
+
+Además de las pruebas automáticas, el repositorio incluye una consola web (`ui/`, fuera del servicio) que levanta un grupo real de nodos Go en
+Docker y muestra en vivo lo que ocurre: el papel y el régimen de cada nodo, las tramas que envían, el atraso de cada seguidor, los eventos que
+escriben y cuánto tarda cada escritura en aplicarse en cada nodo. Nada está simulado: los datos salen del estado firmado de cada nodo, de sus
+archivos de eventos y de Docker. Cada fallo de esta sección es una tarjeta que muestra el comando real antes de ejecutarlo, de modo que la
+consola sirve para ver el comportamiento descrito aquí y para comprobarlo a mano. El [README](../../README.md) explica cómo arrancarla
+(`python3 ui/server.py`, con Python 3.10 o superior).
+
+La figura muestra el mapa un segundo después de la tarjeta "Dos fallas a la vez", que mata al líder y a un seguidor juntos, como en 5.5. Los dos
+nodos caídos aparecen tachados; los tres supervivientes, que son mayoría, ya eligieron a `n4` como líder del término 3 y siguen en régimen Fresh.
+
+![El mapa de la consola tras matar a la vez al líder y a un seguidor](../images/consola/02-dos-fallas.png)
+
+Los eventos de los nodos explican cómo se llegó ahí. Leídos de abajo arriba: los seguidores dejan de oír al líder del término 2, `n4` se
+postula en el término 3 y gana 4 ms después, y los demás lo siguen. La primera escritura posterior llega a `n2`, que la rechaza porque no es el
+líder; el cliente la reenvía a `n4`, que la añade al registro en el índice 10, la aplica y responde `accepted`, y los seguidores la aplican.
+
+![Los eventos de la elección y de la primera escritura posterior](../images/consola/03-eventos-eleccion.png)
