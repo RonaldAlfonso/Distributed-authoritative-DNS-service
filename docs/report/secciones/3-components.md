@@ -26,7 +26,7 @@ El núcleo (C1 a C8) corre en la goroutine del bucle (el códec DNS, el resolved
 firmas de C7, en las de A4, siempre sobre valores inmutables) y no hace entrada ni salida (`native/boundary_test.go`). Por eso **no falla como un proceso o un disco**: devuelve una
 entrada inválida como un valor de error, y si se rompe una invariante detiene el nodo con el motivo (acción `Stop`).
 
-C5 y C7 son un componente del [mapa](../architecture/component-map.md) cada uno, con el código Go en dos paquetes. Las pruebas de Python
+C5 y C7 son un componente del [mapa](../../architecture/component-map.md) cada uno, con el código Go en dos paquetes. Las pruebas de Python
 citadas (`tests/test_zonestate.py`, `tests/test_resolver.py`, …) tienen sus versiones portadas en `native/internal/<package>/*_test.go`
 (por ejemplo `internal/zone/zonestate_test.go`, `internal/resolver/resolver_test.go`, `internal/dnsserver/server_test.go`), y ambas
 reproducen `tests/golden/`: casos grabados del nodo Python, con la entrada y la salida esperada byte a byte.
@@ -216,7 +216,7 @@ stateDiagram-v2
 ```
 
 **Por qué elegimos Raft.** Antes de escribir código fijamos qué debía cumplir la replicación
-([ADR 0001](../adr/0001-replication-and-failure-model.md)): un cambio aceptado sobrevive al fallo de cualquier minoría; las consultas siguen
+([ADR 0001](../../adr/0001-replication-and-failure-model.md)): un cambio aceptado sobrevive al fallo de cualquier minoría; las consultas siguen
 respondiéndose durante los fallos, con un atraso acotado; un nodo que vuelve sabe cuándo puede responder con autoridad; y las operaciones
 repetidas o concurrentes tienen un resultado definido, incluidas las escrituras condicionales (`if_version`) y las reglas que cruzan registros,
 como que un CNAME no comparte nombre con otros datos. Nuestro caso tiene además escrituras administrativas raras y consultas DNS constantes.
@@ -453,7 +453,7 @@ que el nodo Python, de modo que sirven el mismo arnés y el mismo despliegue.
 | **Entradas → salidas** | Banderas de `server.py` (`--id`, `--peer`, `--bootstrap`, `--data`, ...) → nodo en marcha, línea de arranque y estado de salida |
 | **Estado propio** | Ninguno. |
 | **Dependencias** | Todos los adaptadores y los archivos bajo `--data`. |
-| **Protocolo** | Según [node-process.md](../architecture/node-process.md), sale con 0 ante SIGTERM/SIGINT, con 1 ante archivos no confiables o un nodo detenido, y con 2 ante una configuración inválida. |
+| **Protocolo** | Según [node-process.md](../../architecture/node-process.md), sale con 0 ante SIGTERM/SIGINT, con 1 ante archivos no confiables o un nodo detenido, y con 2 ante una configuración inválida. |
 | **Cómo decide** | Rechaza claves legibles por otros y temporizadores que violen S + L < E_min o S ≤ Q < E_min. Un nodo detenido sigue en pie para explicar por qué. |
 | **Por qué** | Usar la misma interfaz que el nodo Python permite el mismo arnés y el mismo despliegue. La configuración define el grupo (A10). |
 | **Fallo propio / de una dependencia** | Una caída se trata como tal: el siguiente proceso se recupera de `--data`, sin `--bootstrap`. |

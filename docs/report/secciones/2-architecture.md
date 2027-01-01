@@ -56,7 +56,7 @@ sección 2.5 indica, responsabilidad por responsabilidad, quién asume lo que ha
 ## 2.2 Despliegue
 
 Por defecto hay cinco contenedores (3, 7 o 9 si se pide), con un proceso nodo en cada uno. `python -m p18.adapters.deploy up` los inicia con `docker run` en una red propia,
-sin Compose, orquestador, reinicio ni comprobación de salud ([operación](../operations.md)). Docker solo ejecuta procesos y proporciona la red; el resto lo decide nuestro código.
+sin Compose, orquestador, reinicio ni comprobación de salud ([operación](../../operations.md)). Docker solo ejecuta procesos y proporciona la red; el resto lo decide nuestro código.
 
 El diagrama muestra los cinco contenedores dentro de su red Docker, los clientes y los archivos en la máquina anfitriona, y los puertos por los
 que cada cliente llega a los nodos.
@@ -191,7 +191,7 @@ confirma sin escribir (sección 1.6). Así, el plano de consultas (puerto 5353) 
 
 ## 2.5 Sustitución de las responsabilidades de Ray
 
-En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) enumera con evidencia lo que Ray hacía; la tabla indica quién lo hace ahora. Cada fila es una responsabilidad, con la forma en que la resolvía Ray en
+En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../../architecture/ray-dependency-map.md) enumera con evidencia lo que Ray hacía; la tabla indica quién lo hace ahora. Cada fila es una responsabilidad, con la forma en que la resolvía Ray en
 la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre paréntesis (A7, C8, T4…) remiten a los componentes de la sección 2.6.
 
 | Responsabilidad que manejaba Ray | Fase 1 (Ray) | Ahora | Cómo |

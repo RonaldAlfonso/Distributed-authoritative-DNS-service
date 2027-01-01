@@ -194,7 +194,7 @@ The Python code needs Python 3.10 or newer, and only Ray's own adapters need any
 |------|---------------|
 | `native/cmd/p18-node` | The node, the program that runs in each container |
 | `native/cmd/p18-standalone` | One node with no replication, for trying the resolver |
-| `native/internal` | The packages of the node: the portable core, which reaches no network, disk or clock, and the adapters around it. [Component profiles](docs/report/3-components.md) has a section for each component |
+| `native/internal` | The packages of the node: the portable core, which reaches no network, disk or clock, and the adapters around it. [Component profiles](docs/report/secciones/3-components.md) has a section for each component |
 | `src/p18/core`, `ports`, `adapters` | The Python node with the same split, and the tools that stay in Python: the launcher (`deploy`), the administrator's client, the audit check and the scenario harness |
 | `tests` | The Python suite, and the tests that drive Go nodes. `tests/golden` has the recorded cases that both nodes must repeat |
 | `ui` | The visual console |

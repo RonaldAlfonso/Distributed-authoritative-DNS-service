@@ -1,7 +1,7 @@
 # Registro de decisiones
 
-La tabla responde las diecisiete preguntas del curso e indica *por qué un mecanismo omitido es innecesario*. El razonamiento completo está en [ADR 0001](../adr/0001-replication-and-failure-model.md)
-(replicación y fallos), [DS-02](../design/semantics.md) (semántica) y [DS-03](../design/data-persistence-security.md) (datos, persistencia,
+La tabla responde las diecisiete preguntas del curso e indica *por qué un mecanismo omitido es innecesario*. El razonamiento completo está en [ADR 0001](../../adr/0001-replication-and-failure-model.md)
+(replicación y fallos), [DS-02](../../design/semantics.md) (semántica) y [DS-03](../../design/data-persistence-security.md) (datos, persistencia,
 seguridad).
 
 La [sección 6](6-evolution.md) explica qué errores llevaron a cada decisión: *Replicación*, *Pertenencia*, *Consistencia* y *Política ante particiones* en [6.1](6-evolution.md#61-modelo-de-replicación-y-de-lectura); *Comunicación* y *Descubrimiento y arranque* en [6.2](6-evolution.md#62-de-ray-a-go); *Reintentos* y *Recuperación* en [6.3](6-evolution.md#63-estado-y-reintentos); *Detección de fallos* en [6.4](6-evolution.md#64-elección-y-frescura-de-las-lecturas); *Seguridad* en [6.5](6-evolution.md#65-robustez-y-rendimiento).

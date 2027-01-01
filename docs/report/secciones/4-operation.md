@@ -1,7 +1,7 @@
 # 4. Una operación de extremo a extremo
 
 Seguimos un `put_rrset` (`www.example.test. A 192.0.2.10`) firmado por `root` sobre cinco procesos Go: primero a un seguidor, luego al
-líder y luego otra vez, como un cliente cuya respuesta se perdió. La corrida es [`trace_write.py`](trace_write.py), con las claves, opciones y
+líder y luego otra vez, como un cliente cuya respuesta se perdió. La corrida es [`trace_write.py`](../trace_write.py), con las claves, opciones y
 puertos de un despliegue. Los pasos no varían; los tiempos, en milisegundos, sí.
 
     cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
