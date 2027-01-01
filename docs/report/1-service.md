@@ -1,7 +1,21 @@
 # 1. Servicio y garantías
 
-Esta sección resume el [contrato de comportamiento](../architecture/behavioral-contract.md): clientes, operaciones y resultados prometidos. El
-contrato se congeló al cerrar la Fase 1 y se actualizó el 31 de diciembre de 2026, por su propio control de cambios (sección 9), para el
+El DNS (*Domain Name System*) traduce nombres como `www.example.test` en datos que una máquina puede usar: direcciones IP (registros A y
+AAAA), alias (CNAME), servidores de correo (MX), servidores de nombres (NS) o texto (TXT). Los nombres se agrupan en **zonas**, cada una con
+los nombres que cuelgan de un dominio. Un servidor **autoritativo** es la fuente oficial de una zona: no pregunta a otros servidores, sino que
+responde con los datos que guarda y lo indica con la bandera AA. Cuando un cliente necesita un nombre de la zona, su resolvedor termina
+preguntándole a él.
+
+Si ese servidor es una sola máquina, su caída deja sin respuesta todos los nombres de la zona, y la pérdida de su disco borra la zona. El
+objetivo del proyecto es un servicio autoritativo repartido en varios nodos que siga respondiendo consultas aunque fallen dos nodos
+cualesquiera, que no pierda ningún cambio aceptado, que dé a todos los nodos los mismos datos en el mismo orden, y que diga con claridad cuándo
+un nodo no puede asegurar que sus datos están al día, en lugar de responder con datos viejos sin avisar.
+
+Para lograrlo, los nodos mantienen un registro replicado de cambios mediante el algoritmo de consenso Raft. La sección 1.1 resume cómo funciona
+y la [sección 3](3-components.md#c5-raft-internalraft) explica por qué lo elegimos frente a otras opciones.
+
+El resto de esta sección resume el [contrato de comportamiento](../architecture/behavioral-contract.md): clientes, operaciones y resultados
+prometidos. El contrato se congeló al cerrar la Fase 1 y se actualizó el 31 de diciembre de 2026, por su propio control de cambios (sección 9), para el
 servicio en Go: admite grupos de hasta 9 nodos, conexiones TCP de DNS más amplias y un archivo de auditoría acotado, y su sección 7.1 describe
 ya el transporte de Go en lugar del de Ray. Ninguna de las garantías C1 a C13 cambió, y el servicio en Go las cumple igual que el prototipo con Ray. A lo largo del informe, los códigos remiten a documentos del repositorio público: DS-02 a la
 [semántica](../design/semantics.md) y DS-03 a los [datos, persistencia y seguridad](../design/data-persistence-security.md); INV-x a los
@@ -16,7 +30,7 @@ de una zona es el resultado de aplicar, en orden, los cambios confirmados de un 
 cada zona desde ella. Un administrador escribe por una interfaz firmada. Un cambio se **acepta** cuando una mayoría lo tiene en disco y es
 **visible** en cada nodo al aplicarlo. Cada nodo indica si sus datos están al día.
 
-El registro se replica con Raft (Ongaro y Ousterhout, 2014). El tiempo se divide en **términos** numerados, y en cada término hay a lo sumo un
+Raft (Ongaro y Ousterhout, 2014) funciona así. El tiempo se divide en **términos** numerados, y en cada término hay a lo sumo un
 **líder**, elegido por **mayoría** (3 de 5). El líder recibe las escrituras, las añade al registro y las envía a los seguidores; una entrada
 queda **confirmada** cuando una mayoría la guardó en disco. Cada H = 100 ms el líder envía un **latido** con el índice confirmado. Un líder nuevo
 confirma primero una entrada vacía (no-op) de su término; desde ese momento está **listo** y sus latidos lo indican con la marca `ready`. Cada
