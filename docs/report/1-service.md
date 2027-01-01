@@ -135,10 +135,18 @@ administrativas (operaciones, zonas y estado) responden en cualquier nodo desde 
 
 ## 1.5 Tolerancia a dos fallos simultáneos
 
-El curso exige *mantener la funcionalidad del lado del cliente y recuperarse cuando dos componentes cualesquiera fallan simultáneamente*. Con cinco
-nodos, si caen dos queda una mayoría de tres, que elige líder, sigue escribiendo (C13) y responde en régimen Fresh. Los nodos caídos vuelven desde
-sus archivos (C10). Como un nodo es un proceso en un contenedor, el fallo de procesos es el mismo caso; la sección 5 cubre cada par de fallos. Lo
-comprueba `GoDockerDeploymentTest`, de `tests/test_deploy.py`, en CI ("Five Go containers take writes and survive two failures at once").
+El curso exige que el servicio siga funcionando para sus clientes, y se recupere, cuando fallan a la vez dos componentes cualesquiera. En
+nuestro diseño cada nodo es un proceso en su propio contenedor, con su propio disco, así que un fallo individual (una caída, un disco dañado,
+un enlace cortado) deja fuera como mucho a un nodo, y dos fallos dejan fuera como mucho a dos. Con cinco nodos quedan tres, que siguen siendo
+mayoría: eligen un líder nuevo si hacía falta, siguen aceptando escrituras (C13) y responden las consultas en régimen Fresh. Cuando los nodos
+caídos vuelven, se recuperan desde sus archivos y se ponen al día antes de responder como Fresh (C10).
+
+La [sección 5](5-failures.md) lo desarrolla. La [sección 5.2](5-failures.md#52-cobertura-de-cada-par-de-componentes) agrupa todos los pares
+posibles de fallos en siete casos y explica, para cada uno, por qué el servicio continúa y qué observa el cliente; la
+[sección 5.5](5-failures.md#55-caso-de-estudio-caída-simultánea-del-líder-y-un-seguidor) sigue paso a paso el caso más difícil, la caída
+simultánea del líder y un seguidor. Además, una prueba automática que se ejecuta en CI (`GoDockerDeploymentTest`, en `tests/test_deploy.py`)
+arranca cinco contenedores, mata a la vez al líder y a otro nodo, y comprueba que los tres restantes eligen líder y aceptan una escritura, y
+que los dos caídos vuelven con ella.
 
 ## 1.6 Fuera del alcance
 
