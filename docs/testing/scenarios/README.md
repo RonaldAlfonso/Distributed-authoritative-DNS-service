@@ -172,14 +172,14 @@ The course keeps a library of fault and workload scenarios with stable ids, so t
 | F0 | Baseline | `sc-00` |
 | F1 | Single process crash | `sc-02`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-13a`, `sc-14a`, `sc-14b`, `sc-16` |
 | F2 | Crash and restart | `sc-01`, `sc-07a` to `sc-07h`, `sc-08a`, `sc-08b`, `sc-09a` to `sc-09e`, `sc-14a`, `sc-14b`, `sc-15`, `sc-16` |
-| F3 | Slow node | `sc-11a`, `sc-11b`, `sc-13b` |
+| F3 | Slow node | `sc-11a`, `sc-11b`, `sc-11c`, `sc-13b` |
 | F4 | Packet loss | `sc-06` |
 | F5 | Minority partition | `sc-05a`, `sc-05b` |
 | F6 | Symmetric application partition | `sc-05c` |
 | F7 | Heal and reconcile | `sc-05a` to `sc-05c`, `sc-08a`, `sc-08b` |
 | F8 | Lost response after a successful effect | `sc-03b` |
 | F9 | Duplicate request delivery | `sc-03`, `sc-03b`, `sc-06` |
-| F11 | Stale replica read | `sc-05a` to `sc-05c`, `sc-11a`, `sc-11b` |
+| F11 | Stale replica read | `sc-05a` to `sc-05c`, `sc-11a` to `sc-11c` |
 | F12 | Concurrent conflicting writes | `sc-04` |
 | F15 | Leader failure | `sc-02`, `sc-05a`, `sc-07a`, `sc-07b`, `sc-07d`, `sc-11b`, `sc-14b`, `sc-16` |
 | F16 | Overload | `sc-12a`, `sc-12b` |

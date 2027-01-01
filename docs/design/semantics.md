@@ -2,12 +2,12 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Draft** for team review |
+| Status | **Accepted** and built, in the Python and the Go node |
 | Issue | DS-02 |
-| Depends on | DS-01 ([ADR 0001](../adr/0001-replication-and-failure-model.md), proposed) |
+| Depends on | DS-01 ([ADR 0001](../adr/0001-replication-and-failure-model.md), accepted) |
 | Date | 2026-11-15 |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending (pull request review) |
+| Reviewer | The other member, on each pull request that changed it |
 
 This document defines the words the rest of the design and the tests use: what an accepted change is, when it is visible, when a node is ready to answer with authority, what stale, divergent and unreachable mean, what a duplicate operation is, and what every node answers in every state. The definitions are written so that each one can be checked by a test. Each has an event trace in section 8.
 

@@ -1,93 +1,158 @@
-# 1. Service and guarantees
+# 1. Servicio y garantías
 
-The course asks this section to *identify the clients, the operations they need, and the observable results the system promises*. The full,
-frozen statement is the [behavioral contract](../architecture/behavioral-contract.md). This section is its short version. It holds for the
-Go service of 2027-01-01 exactly as it held for the Ray prototype: removing Ray changed how the service runs, not what a client can rely on.
+El DNS (*Domain Name System*) traduce nombres como `www.example.test` en datos que una máquina puede usar: direcciones IP (registros A y
+AAAA), alias (CNAME), servidores de correo (MX), servidores de nombres (NS) o texto (TXT). Los nombres se agrupan en **zonas**, cada una con
+los nombres que cuelgan de un dominio. Un servidor **autoritativo** es la fuente oficial de una zona: no pregunta a otros servidores, sino que
+responde con los datos que guarda y lo indica con la bandera AA. Cuando un cliente necesita un nombre de la zona, su **resolvedor** (el
+programa que busca el nombre preguntando a los servidores) termina preguntándole a él. Los registros de un mismo nombre y tipo forman un
+**conjunto de registros**, que se consulta y se cambia como una unidad. Cada zona tiene un registro **SOA** (*Start of Authority*) que la identifica y lleva su número de **serie**, que aumenta con
+cada versión de la zona; el SOA dice también cuánto tiempo puede un resolvedor recordar que un nombre no existe. Toda respuesta DNS lleva un
+código: NOERROR (hay respuesta, aunque puede venir vacía), NXDOMAIN (el nombre no existe en la zona), SERVFAIL (el servidor no puede responder
+en este momento) o REFUSED (el servidor se niega a responder). La extensión EDNS permite respuestas UDP de más de 512 octetos y **errores
+extendidos** (RFC 8914): un número que explica la causa, como 14 (*aún no listo*), 20 (*no autoritativo*) o 24 (*datos no válidos*).
 
-## 1.1 The service in one paragraph
+Si ese servidor es una sola máquina, su caída deja sin respuesta todos los nombres de la zona, y la pérdida de su disco borra la zona. El
+objetivo del proyecto es un servicio autoritativo repartido en varios nodos que siga respondiendo consultas aunque fallen dos nodos
+cualesquiera, que no pierda ningún cambio aceptado, que dé a todos los nodos los mismos datos en el mismo orden, y que diga con claridad cuándo
+un nodo no puede asegurar que sus datos están al día, en lugar de responder con datos viejos sin avisar.
 
-An authoritative DNS service for a set of zones, run by a fixed group of 3, 5, 7 or 9 independent nodes (5 by default, so that any two may fail
-at once). Every node answers DNS queries for every zone from its own copy. An administrator changes zone data through one signed interface. A
-change is **accepted** once a majority of the nodes holds it on disk, and it becomes **visible** on each node when that node applies it. A node
-always says, by what it answers and through its status, whether it can vouch that its data is current.
+Para lograrlo, los nodos mantienen un registro replicado de cambios mediante el algoritmo de consenso Raft. La sección 1.1 resume cómo funciona
+y la [sección 3](3-components.md#c5-raft-internalraft) explica por qué lo elegimos frente a otras opciones.
 
-## 1.2 Clients and operations
+El proyecto tuvo dos fases. En la Fase 1 construimos un prototipo en Python sobre Ray, un marco para ejecutar actores distribuidos que el
+curso pedía usar; en la Fase 2, la de este informe, el servicio se reescribió en Go sin Ray.
 
-| Client | Operation | Interface |
-|--------|-----------|-----------|
-| A resolver or stub (any DNS client, for example `dig`) | Ask for a record set of type A, AAAA, CNAME, MX, NS, TXT or SOA, or ANY | DNS over UDP and TCP, on every node (port 5353 in the container) |
-| An administrator | Create or delete a zone; put or delete a record set; apply a batch of up to 100 changes to one zone, all or none | HTTP/1.0 and JSON, every request signed with HMAC-SHA256, sent to the leader (port 8800) |
-| An administrator | Read the outcome of an operation by its ID; list the zones; read one zone and its version | The same interface, on any node |
-| An operator | Read the role, regime, indexes and the state of each zone of a node; read its metrics | The same interface, on any node, in every regime |
+El resto de esta sección resume el [contrato de comportamiento](../architecture/behavioral-contract.md): clientes, operaciones y resultados
+prometidos. El contrato se congeló al cerrar la Fase 1 y se actualizó el 31 de diciembre de 2026, por su propio control de cambios (sección 9), para el
+servicio en Go: admite grupos de hasta 9 nodos, conexiones TCP de DNS más amplias y un archivo de auditoría acotado, y su sección 7.1 describe
+ya el transporte de Go en lugar del de Ray. Ninguna de las garantías C1 a C13 cambió, y el servicio en Go las cumple igual que el prototipo con Ray.
 
-Every write carries an **operation ID** chosen by the client (1 to 64 characters; a UUID is the recommendation), and may carry `if_version`, a
-condition on the version of its zone. The version of a zone is the index in the replicated log of the last change to it, and the SOA serial is
-derived from it, so it is the same on every node.
+A lo largo del informe, los códigos remiten a documentos del repositorio público: DS-02 a la
+[semántica](../design/semantics.md) y DS-03 a los [datos, persistencia y seguridad](../design/data-persistence-security.md); INV-x a los
+[invariantes](../testing/test-plan.md#6-invariants) que comprueba el simulador; Fx al
+[catálogo de fallos](../adr/0001-replication-and-failure-model.md#51-assumed-failures); SC-xx a los
+[escenarios de prueba](../testing/scenarios/README.md); Rx a los [requisitos](../requirements/requirements-and-scope.md); DNS-xx y SEC-xx a
+casos del [plan de pruebas](../testing/test-plan.md) y EXP-x a sus experimentos de medición; y #n a un pull request.
+El **simulador** es un
+programa en Python que ejecuta el núcleo de varios nodos con red, reloj y fallos simulados a partir de una semilla, de modo que cada corrida se
+repite igual (nivel 2); el nivel 3 ejecuta los mismos escenarios con procesos reales. CI es la integración continua de GitHub, que ejecuta las
+pruebas en cada cambio.
 
-## 1.3 What a client observes
+## 1.1 Descripción general
 
-**Every write ends in exactly one of four outcomes.** They are what lets a client retry safely.
+El servicio es un DNS autoritativo sobre un grupo fijo de 3, 5, 7 o 9 nodos (5 por defecto, para tolerar dos fallos). El estado autoritativo
+de una zona es el resultado de aplicar, en orden, los cambios confirmados de un registro replicado; cada nodo guarda una copia completa y responde
+cada zona desde ella. Un administrador escribe por una interfaz firmada. Un cambio se **acepta** cuando una mayoría lo tiene en disco y es
+**visible** en cada nodo al aplicarlo. Cada nodo indica si sus datos están al día.
 
-| Outcome | Meaning | HTTP | What the client may conclude |
-|---------|---------|------|------------------------------|
-| **Accepted** | Committed on a majority and applied: the zone changed (`applied`) or already had that content (`no_change`). Returned with the zone version | 200 | The change survives the failure of any minority |
-| **Rejected** | Committed, and a validity rule failed on every node alike (a CNAME with other data, `if_version` that does not match, the zone missing, and so on) | 409 | Nothing changed; sending it again gives the same answer |
-| **Refused** | Never appended: malformed, too large, not signed, not authorized, ID reused for other content, not the leader (with the leader's name), no leader, too many requests | 400, 401, 403, 409, 413, 421, 429, 503 | Guaranteed not applied; the client may retry, on another node if told to |
-| **Unknown** | No answer in time | 504 or none | It may or may not have been applied: the client reads `GET /v1/ops/{id}` or sends it again **with the same ID**, which is applied at most once |
+Raft (Ongaro y Ousterhout, 2014) funciona así. El tiempo se divide en **términos** numerados, y en cada término hay a lo sumo un
+**líder**, elegido por **mayoría** (3 de 5). El líder recibe las escrituras, las añade al registro y las envía a los seguidores; una entrada
+queda **confirmada** cuando una mayoría la guardó en disco. Cada H = 100 ms el líder envía un **latido** con el índice confirmado. Un líder nuevo
+confirma primero una entrada vacía (no-op) de su término; desde ese momento está **listo** y sus latidos lo indican con la marca `ready`. Cada
+latido de un líder listo concede al seguidor un **lease** (arrendamiento) de L = 300 ms: mientras dura, no puede haber otro líder, y el seguidor
+puede considerarse al día. Las secciones 2 y 3 describen cómo se implementa cada pieza.
 
-**Every DNS answer depends on the regime of the node,** which the client sees on the wire.
+## 1.2 Clientes y operaciones
 
-| Regime of the node | Condition | Answer for a hosted zone |
-|--------------------|-----------|--------------------------|
-| Starting | Loading and checking its disk | SERVFAIL (extended error 14) |
-| Fresh | Holds a valid lease from a ready leader, and has applied everything that leader announced | From its data, AA set |
-| Stale | Not fresh, but fresh less than W ago (30 s) | From the last version it applied, AA set |
-| Expired | Not fresh for longer than W, or the zone failed the hash check | SERVFAIL (extended error 24) |
+El servicio tiene tres tipos de cliente. Un resolvedor (p. ej. `dig`) consulta registros A, AAAA, CNAME, MX, NS, TXT, SOA o ANY por DNS sobre
+UDP o TCP, en cualquier nodo (puerto 5353). Un administrador crea o borra zonas y conjuntos de registros, o envía un lote atómico de hasta 100
+cambios, por HTTP/1.0 con JSON firmado con HMAC-SHA256 (un código calculado con una clave secreta que comparten el administrador y el servicio), dirigido al líder (puerto 8800); por la misma interfaz, en cualquier nodo, lee una
+operación por ID y lista o lee zonas y versiones. Un operador usa también esa interfaz, en cualquier nodo y en cualquier estado, para leer el rol, el
+régimen, los índices, las zonas y las métricas.
 
-A name outside every hosted zone is REFUSED; a name that does not exist is NXDOMAIN with the SOA; a node that cannot take more answers REFUSED at
-once instead of queueing.
+Cada escritura lleva un **ID de operación** (1 a 64 caracteres, p. ej. un UUID) y opcionalmente `if_version`: si se indica, el cambio solo se aplica si la zona sigue en esa versión, y si
+no, se rechaza. La versión de una zona es el índice
+en el registro de su último cambio; de ella sale el serial del SOA, igual en todos los nodos. Cada nodo recuerda el resultado de los últimos
+100 000 IDs, de modo que un reintento con el mismo ID devuelve el primer resultado en lugar de repetir el cambio (deduplicación).
 
-## 1.4 The guarantees
+## 1.3 Resultados observables
 
-Each one is written so that a test can fail it. The contract (section 6) names the invariant or scenario that checks each.
+Cada escritura termina en uno de cuatro resultados, y cada uno indica al cliente qué ocurrió con su cambio; por eso es seguro reintentar. En la
+tabla, cada fila es un resultado, con su significado, los códigos HTTP con que se devuelve y lo que el cliente puede concluir. Unknown es el
+único caso en que el cliente no sabe si el cambio se aplicó, y la última columna indica cómo averiguarlo.
 
-| # | Guarantee |
-|---|-----------|
-| C1 | **Accepted is durable.** An accepted change is not lost when any minority of the nodes fails or restarts |
-| C2 | **One order.** Every node applies the same operations in the same order; after a partition heals, the zone hashes are equal |
-| C3 | **Atomic versions.** No answer shows part of a change; a batch is seen whole or not at all |
-| C4 | **One effect per ID.** Whatever the retries and the changes of leader, an operation ID has one effect |
-| C5 | **Defined concurrency.** Two administrators at once get an order, and the second may be Rejected with a reason |
-| C6 | **Visible within a bound.** With no failures, an accepted change is visible on every fresh node within about two heartbeats plus a round trip |
-| C7 | **Honest answers.** Every DNS answer matches the table above for the regime the node reports at that moment |
-| C8 | **Bounded staleness.** A fresh node answers with a serial at least as new as the newest committed more than 500 ms earlier; a stale one, more than W + 500 ms earlier; beyond W a node does not answer from its data |
-| C9 | **One leader per term,** holding every entry committed before |
-| C10 | **Recovery before authority.** A node that restarts is not fresh until it holds a lease and has applied up to the commit a leader announced |
-| C11 | **Detected damage.** A damaged log, snapshot or hard state is found at start: a torn tail is repaired, anything else stops the node instead of answering from untrusted files |
-| C12 | **Overload is explicit.** A full queue answers REFUSED or 429 at once; nothing grows without bound |
-| C13 | **Writes need a majority.** Without one, no write is accepted; queries go on by C7 and C8 |
+| Resultado | Significado | HTTP | Lo que el cliente puede concluir |
+|-----------|-------------|------|----------------------------------|
+| **Accepted** | Confirmada en mayoría y aplicada (`applied` o `no_change`) | 200 | Sobrevive a cualquier minoría caída |
+| **Rejected** | Confirmada, pero inválida igual en todos (CNAME con otros datos, `if_version` distinto…) | 409 | Nada cambió |
+| **Refused** | Nunca entró al registro (malformada, sin firma, no es el líder, sin líder, saturado…) | 400, 401, 403, 409, 413, 421, 429, 503 | No se aplicó; puede reintentar |
+| **Unknown** | Sin respuesta a tiempo | 504 o ninguna | Leer `GET /v1/ops/{id}` o reenviar **con el mismo ID** (el efecto ocurre a lo sumo una vez) |
 
-They rest on a few timers, equal on every node and measured on each node's own monotonic clock: a heartbeat every H = 100 ms, an election
-timeout drawn from 1 to 2 s, a lease L = 300 ms, a leader that stops granting leases after S = 300 ms and gives up the role after Q = 800 ms
-without a majority, and the stale window W = 30 s. The node refuses to start with timers that would break the safety of the leases
-(S + L < E_min, S ≤ Q < E_min).
+La respuesta a una consulta DNS depende del régimen del nodo, es decir, de si puede asegurar que sus datos están al día. Cada fila de la tabla
+es un régimen, con la condición que lo define y la respuesta que recibe una consulta sobre una zona alojada. Solo Fresh y Stale responden con
+datos; Starting y Expired devuelven SERVFAIL.
 
-## 1.5 Two failures at once
+| Régimen del nodo | Condición | Respuesta para una zona alojada |
+|------------------|-----------|---------------------------------|
+| Starting | No tiene datos aplicados (nodo nuevo o disco perdido) y aún no ha sido fresco | SERVFAIL (error extendido 14) |
+| Fresh | Tiene el lease de un líder listo y aplicó todo lo anunciado | Sus datos, con AA |
+| Stale | Fue fresco por última vez hace menos de W (30 s) | Última versión aplicada, con AA |
+| Expired | Lleva más de W sin ser fresco | SERVFAIL (error extendido 24) |
 
-The rule of the course for both oral defenses is that *the system must maintain client-side functionality and recover when any two components
-fail simultaneously*. With the default group of five nodes:
+Cada nodo calcula además un resumen (hash SHA-256) de cada zona y lo compara con el que anuncia el líder en sus latidos; si no coinciden, la
+zona es **divergente** y el nodo responde SERVFAIL (error extendido 24) para ella, en cualquier régimen. Cada nodo calcula su régimen con lo que oye. Un seguidor es Fresh mientras su lease está vigente y ha aplicado todo lo que anunció el líder; el
+líder lo es mientras una mayoría le respondió en los últimos S = 300 ms. En otro caso el nodo está Stale, hasta que pasa W desde la última vez que
+fue fresco; entonces pasa a Expired. Ese instante se guarda en disco, de modo que reiniciar no alarga W. Un nodo que vuelve tras un fallo comprueba
+sus archivos antes de abrir sus puertos, recupera término, voto, registro e instantánea (una copia del estado aplicado que permite descartar la
+parte antigua del registro), y arranca directamente en Stale o Expired según ese instante. Solo un nodo sin datos, nuevo o que perdió su disco,
+empieza en Starting, y responde SERVFAIL hasta ser fresco por primera vez. El líder le
+envía las entradas que le faltan (o una instantánea, si ya las descartó) y, cuando las aplica y recibe un lease, el nodo pasa a Fresh.
 
-- **Any two nodes down:** three remain, a majority. They elect a leader if the leader was one of the two, writes go on (C13), and every node
-  left answers fresh. Each of the two, when it comes back, recovers from its own files and catches up before it answers as fresh (C10).
-- **Two processes of one node, or a process and a node:** a node is one operating-system process in one container, so these are the same cases
-  as above. Section 5 of this report covers every pair of components, including the processes outside the group (the client, the harness).
+Una consulta está **fuera de zona** cuando el nombre no pertenece a ninguna de las zonas que aloja el servicio, por ejemplo `www.google.com`: el
+servicio no es autoritativo para ese nombre y, como no busca respuestas en otros servidores, responde REFUSED. Un nombre que sí cae dentro de una
+zona pero no existe recibe NXDOMAIN junto con el SOA de la zona, para que el resolvedor sepa cuánto tiempo puede recordar esa respuesta negativa.
+Un nodo saturado responde REFUSED de inmediato en lugar de poner la consulta en cola.
 
-This is checked on the Go service with real containers: `tests/test_deploy.py`, `GoDockerDeploymentTest`, kills the leader and a second node at
-once and the other three elect a new leader and go on answering DNS (CI, job "Three containers").
+## 1.4 Garantías
 
-## 1.6 What is not promised
+El servicio ofrece trece garantías, identificadas de C1 a C13 como en el contrato; no deben confundirse con los componentes C1 a C8 de la
+sección 3. Cada una puede refutarse con una prueba, que el contrato indica en su sección 6. Son de dos clases. Las de **corrección** (C1 a C5,
+C7, C9 a C11 y C13) se cumplen con cualquier retraso de la red y cualquier combinación de fallos del modelo de la sección 5.1. Las de
+**disponibilidad y rendimiento** (C6, C8 y C12) dan tiempos y límites que se cumplen mientras la red entregue los latidos con un retraso acotado.
 
-So that nobody, including a test, assumes it: reads are not linearizable (C8 is the bound); no writes without a majority; the group is fixed (a
-node is not added at run time, and one that lost its disk rejoins under the same name without voting until it is brought up to date); no
-recursion, DNSSEC, delegation, wildcards, zone transfers or DNS UPDATE; no protection against a node that lies or a disk that confirms a write it
-did not make. The known limits are listed in the contract, section 7.1.
+1. C1: **Durabilidad** de lo aceptado ante el fallo de cualquier minoría.
+2. C2: **Un solo orden** en todos los nodos. Tras una partición, los hashes coinciden.
+3. C3: **Versiones atómicas:** un lote se ve entero o no se ve.
+4. C4: **Un efecto por ID,** con reintentos y cambios de líder.
+5. C5: **Concurrencia definida:** el segundo administrador puede ser Rechazado con motivo.
+6. C6: **Visibilidad** en cada nodo fresco en unos dos latidos más un viaje (uno replica el cambio, el siguiente anuncia su confirmación), si no hay fallos.
+7. C7: **Respuestas honestas** según la tabla de regímenes.
+8. C8: **Desactualización acotada:** hasta 500 ms en Fresh y W + 500 ms en Stale; pasado W, el nodo no responde.
+9. C9: **Un líder por término,** con todo lo confirmado.
+10. C10: **Recuperación antes que autoridad:** un nodo no es fresco hasta tener lease y ponerse al día.
+11. C11: **Daño detectado al arrancar:** se repara una cola rota; cualquier otro daño detiene el nodo.
+12. C12: **Sobrecarga explícita:** REFUSED o 429 inmediato; nada crece sin límite.
+13. C13: **Escribir exige mayoría;** las consultas siguen según C7 y C8.
+
+Los temporizadores usan el reloj monotónico de cada nodo: latido H = 100 ms; plazo de elección aleatorio entre E_min = 1 s y 2 s; lease
+L = 300 ms; el líder deja de dar leases tras S = 300 ms sin respuesta de una mayoría y renuncia tras Q = 800 ms; W = 30 s. Todos se configuran en
+la línea de comandos del nodo. El nodo no arranca con valores inseguros (S + L ≥ E_min, Q < S o Q ≥ E_min): con S + L < E_min, el lease de un
+seguidor vence antes de que pueda elegirse otro líder. La cota de 500 ms de C8 es el lease más el margen de seguridad del diseño, y se cumple
+mientras un latido tarde menos de unos 480 ms en llegar.
+
+**Compromiso entre consistencia y disponibilidad.** Ante una partición, las escrituras eligen consistencia: solo el lado con mayoría escribe, y la
+minoría responde Refused o Unknown. Las consultas eligen disponibilidad con desactualización acotada: cada nodo sigue respondiendo con datos de
+hasta W de antigüedad (Stale) y después deja de responder (Expired), en lugar de servir datos de antigüedad desconocida. Las lecturas
+administrativas (operaciones, zonas y estado) responden en cualquier nodo desde su copia local e indican su régimen.
+
+## 1.5 Tolerancia a dos fallos simultáneos
+
+El curso exige que el servicio siga funcionando para sus clientes, y se recupere, cuando fallan a la vez dos componentes cualesquiera. En
+nuestro diseño cada nodo es un proceso en su propio contenedor, con su propio disco, así que un fallo individual (una caída, un disco dañado,
+un enlace cortado) deja fuera como mucho a un nodo, y dos fallos dejan fuera como mucho a dos. Con cinco nodos quedan tres, que siguen siendo
+mayoría: eligen un líder nuevo si hacía falta, siguen aceptando escrituras (C13) y responden las consultas en régimen Fresh. Cuando los nodos
+caídos vuelven, se recuperan desde sus archivos y se ponen al día antes de responder como Fresh (C10).
+
+La [sección 5](5-failures.md) lo desarrolla. La [sección 5.2](5-failures.md#52-cobertura-de-cada-par-de-componentes) agrupa todos los pares
+posibles de fallos en siete casos y explica, para cada uno, por qué el servicio continúa y qué observa el cliente; la
+[sección 5.5](5-failures.md#55-caso-de-estudio-caída-simultánea-del-líder-y-un-seguidor) sigue paso a paso el caso más difícil, la caída
+simultánea del líder y un seguidor. Además, una prueba automática que se ejecuta en CI (`GoDockerDeploymentTest`, en `tests/test_deploy.py`)
+arranca cinco contenedores, mata a la vez al líder y a otro nodo, y comprueba que los tres restantes eligen líder y aceptan una escritura, y
+que los dos caídos vuelven con ella.
+
+## 1.6 Fuera del alcance
+
+No prometemos lecturas linealizables (C8 da la cota), escrituras sin mayoría ni cambios del grupo en ejecución. Tampoco recursión (buscar la respuesta en
+otros servidores), DNSSEC (firmas criptográficas de los registros), delegación de subzonas a otros servidores, comodines (`*.zona`),
+transferencias de zona entre servidores o DNS UPDATE (cambios por el propio protocolo DNS), ni defensa ante un nodo que miente o un disco que confirma sin escribir. Los límites conocidos
+están en la sección 7.1 del contrato.

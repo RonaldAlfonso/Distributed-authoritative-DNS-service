@@ -1,156 +1,241 @@
-# 2. Architecture without Ray
+# 2. Arquitectura sin Ray
 
-The course asks this section to *diagram the nodes, the processes on each node, and their communication paths*, and, *for each responsibility
-Ray handled, to explain which component takes it over and how*. Everything here is the Go service in `native/`, as it runs in Docker.
+Esta sección parte de la arquitectura de la Fase 1, construida sobre Ray, y explica qué hacía Ray por nosotros. Después muestra cómo quedó el
+servicio en Go de `native/` al quitarlo: los nodos, sus procesos, sus vías de comunicación y quién asume cada responsabilidad de Ray.
 
-## 2.1 The deployed system
+## 2.1 Punto de partida: la arquitectura con Ray
 
-A group is five containers by default (3, 7 or 9 on request), each with one process: the node. They are started by
-`python -m p18.adapters.deploy up` with one plain `docker run` each, on one network of their own, with no Compose file, no orchestrator,
-no restart policy and no health check ([operations](../operations.md)). Docker runs the processes and gives them a network, and decides nothing
-else: who is a member, who leads, when a node is suspected and what happens then are decided by our code.
+En la Fase 1 el curso pedía construir el prototipo sobre Ray, un marco de Python para programas distribuidos. Ray ejecuta **actores**:
+objetos que viven en su propio proceso y cuyos métodos se llaman desde otros procesos como si fueran locales (`actor.metodo.remote(...)`). Ray
+se encarga de arrancar esos procesos, darles nombre, llevar las llamadas de uno a otro y reiniciarlos si mueren.
+
+En nuestro prototipo, Ray era un comodín que resolvía todo lo que ocurre entre procesos. Cada nodo DNS era un actor de Ray. Un programa
+controlador (`RayCluster`) iniciaba el entorno de Ray en una máquina y creaba un actor por nodo, cada uno con su nombre (`p18-n0`, `p18-n1`, …). El diagrama
+muestra esa arquitectura: los clientes llegaban a los nodos por sockets propios, pero los nodos se hablaban entre sí, y el controlador con
+ellos, a través de Ray.
+
+```mermaid
+flowchart TB
+  driver["controlador RayCluster (pruebas y experimentos)"]
+  clients["clientes DNS y administrador"]
+  subgraph ray["entorno de ejecución de Ray, en una sola máquina"]
+    direction LR
+    a0["actor p18-n0<br/>núcleo: Raft, zonas, almacén"] <-- "tramas como llamadas de Ray<br/>(gRPC interno, pickle)" --> a1["actores p18-n1 a p18-n4<br/>(iguales)"]
+  end
+  driver -- "crea, reinicia y mata actores;<br/>estado, escrituras y fallos sin firmar" --> ray
+  clients -- "DNS y HTTP firmado,<br/>por sockets propios" --> ray
+```
+
+Ray hacía por nosotros seis cosas:
+
+- **Iniciar y reiniciar los procesos.** El controlador creaba cada actor con `.options(name).remote(spec)`, y Ray lo volvía a arrancar si
+  moría (`max_restarts=-1`; las corridas con inyección de fallos lo desactivaban, para que una caída se viera). Como al reiniciarlo le pasaba los mismos argumentos, el nodo preguntaba a Ray si era un reinicio
+  (`was_current_actor_reconstructed`) para no creerse fundador del grupo otra vez.
+- **Encontrar a los pares.** Un nodo buscaba a otro por su nombre con `ray.get_actor`.
+- **Transportar los mensajes.** Una trama de Raft viajaba como una llamada a un método del par (`peer.deliver.remote(trama)`), por el gRPC
+  interno de Ray y serializada con pickle.
+- **Dar concurrencia dentro del nodo.** Ray atendía hasta 32 llamadas a la vez en hilos del actor.
+- **Ofrecer un canal de control.** El controlador leía el estado, enviaba escrituras e inyectaba fallos con `ray.get`, sin firma.
+- **Proteger el canal entre nodos.** Solo lo protegía el token del entorno de Ray; las tramas iban sin firmar.
+
+Todo lo demás ya era nuestro: el núcleo (Raft, zonas, operaciones), el almacenamiento en disco y los servidores DNS y HTTP, que abrían sus
+propios sockets. Una prueba de la Fase 1 (`tests/test_boundaries.py`) impedía que el núcleo importara Ray, así que Ray quedaba en tres lugares, todos
+adaptadores: el actor del nodo, el controlador y los programas de pruebas.
+
+El comodín también ocultaba problemas. Si se activaban los reintentos automáticos de Ray (`max_task_retries=-1`), una escritura podía
+aplicarse dos veces, y por eso estaban desactivados. Su transporte escondía
+que la primera trama enviada tras reiniciarse un par se perdía en una conexión muerta
+([sección 6.2](6-evolution.md#62-de-ray-a-go)). Y todo el grupo corría dentro del entorno de Ray de una sola máquina.
+
+**Qué cambia en la Fase 2.** Quitar Ray obliga a hacer explícito cada uno de esos servicios. Cada nodo pasa a ser un binario de Go en su propio
+contenedor Docker. Lo arranca un lanzador propio, encuentra a sus pares por direcciones fijas en la configuración y se comunica con ellos por un
+transporte TCP propio con tramas autenticadas; nadie lo reinicia de forma automática. Las secciones 2.2 a 2.4 describen esa arquitectura, y la
+sección 2.5 indica, responsabilidad por responsabilidad, quién asume lo que hacía Ray.
+
+
+## 2.2 Despliegue
+
+Por defecto hay cinco contenedores (3, 7 o 9 si se pide), con un proceso nodo en cada uno. `python -m p18.adapters.deploy up` los inicia con `docker run` en una red propia,
+sin Compose, orquestador, reinicio ni comprobación de salud ([operación](../operations.md)). Docker solo ejecuta procesos y proporciona la red; el resto lo decide nuestro código.
+
+El diagrama muestra los cinco contenedores dentro de su red Docker, los clientes y los archivos en la máquina anfitriona, y los puertos por los
+que cada cliente llega a los nodos.
 
 ```mermaid
 flowchart LR
-  subgraph host["host machine"]
+  subgraph host["máquina anfitriona"]
     dig["dig / resolver"]
-    admin["administrator<br/>(admin client)"]
-    subgraph net["Docker network p18-net, a /24 of our own, fixed addresses"]
-      n1["container p18-n1<br/>process p18-node<br/>172.x.y.10"]
-      n2["container p18-n2<br/>172.x.y.11"]
-      n3["container p18-n3<br/>172.x.y.12"]
-      n4["container p18-n4<br/>172.x.y.13"]
-      n5["container p18-n5<br/>172.x.y.14"]
+    admin["administrador<br/>(cliente admin)"]
+    subgraph net["red Docker p18-net, una /24 propia, direcciones fijas"]
+      n1["contenedor p18-n1<br/>proceso p18-node<br/>172.x.y.10"]
+      n2["contenedor p18-n2<br/>172.x.y.11"]
+      n3["contenedor p18-n3<br/>172.x.y.12"]
+      n4["contenedor p18-n4<br/>172.x.y.13"]
+      n5["contenedor p18-n5<br/>172.x.y.14"]
     end
     disk1[("data/n1<br/>store + events")]
     keys[("keys/<br/>cluster.key, admin-keys.json")]
   end
-  dig -- "DNS UDP/TCP, host port 5301..5305 → 5353" --> n1 & n2 & n3 & n4 & n5
-  admin -- "signed HTTP, host port 8801..8805 → 8800" --> n1
-  n1 <-- "frames on TCP 7000, MAC with the cluster key<br/>(every pair of nodes alike)" --> n2 & n3 & n4 & n5
+  dig -- "DNS UDP/TCP, puerto del anfitrión 5301..5305 → 5353" --> n1 & n2 & n3 & n4 & n5
+  admin -- "HTTP firmado, puerto del anfitrión 8801..8805 → 8800" --> n1
+  n1 <-- "frames sobre TCP 7000, MAC con la clave del clúster<br/>(igual entre cada par de nodos)" --> n2 & n3 & n4 & n5
   n1 --- disk1
-  keys -. "read-only mount /keys" .- n1
+  keys -. "montaje de solo lectura /keys" .- n1
 ```
 
-| What | Where | Who reaches it |
+La tabla resume qué expone cada nodo. Cada fila es un punto de acceso o un recurso, con el puerto o directorio donde se encuentra y quién puede
+llegar a él. Solo DNS y administración se publican en el anfitrión; el puerto entre pares queda dentro de la red.
+
+| Qué | Dónde | Quién llega a ello |
 |------|-------|----------------|
-| DNS, UDP and TCP | port 5353 in the container, published on 127.0.0.1:5301 to 5305 | any DNS client |
-| Administration, HTTP/1.0 | port 8800, published on 127.0.0.1:8801 to 8805 | the administrator, with a signed request |
-| Peers, TCP | port 7000, **not published**: only the other containers of the network | the other nodes, each frame with a MAC |
-| Files | `/data` in the container, a directory of the host per node: `store/` (log, hard state, snapshots, hint, meta) and `events.jsonl` | the node alone |
-| Keys | `/keys`, read-only: the cluster key and the administrators' keys, each file mode 0600 | the node alone |
+| DNS, UDP y TCP | 5353, publicado en 127.0.0.1:5301–5305 | cualquier cliente DNS |
+| Administración, HTTP/1.0 | 8800, publicado en 127.0.0.1:8801–8805 | el administrador, firmando |
+| Pares, TCP | 7000, **no publicado** | los demás nodos, con MAC |
+| Archivos | `/data`: `store/` (registro, estado duro, instantáneas, `hint`, `meta`) y `events.jsonl` | solo el nodo |
+| Claves | `/keys`, solo lectura, modo 0600 | solo el nodo |
 
-A node finds its peers by the address it is given on its command line (`--peer n2=172.x.y.11:7000`). No name is resolved through Docker, and
-nothing tells a node who is alive: it finds out from the frames it gets.
+Los nodos no comparten memoria ni disco: cada uno es un proceso en su contenedor, con su propio directorio, y solo se comunican por la red. En
+ese directorio, el **estado duro** es el término y el voto, que Raft guarda en disco antes de responder; `meta` indica que el nodo ya se inicializó y `hint` guarda el último índice confirmado que conoció y el último instante en que estuvo al día. Los pares se indican por línea
+de comandos (`--peer n2=172.x.y.11:7000`), sin nombres de Docker. Entre ellos viajan **tramas**: los mensajes de Raft, cada uno autenticado con un
+MAC (código de autenticación de mensajes HMAC-SHA256) calculado con la clave del clúster. Un nodo sabe qué pares están vivos por las tramas que
+recibe de ellos.
 
-## 2.2 Inside one node
+## 2.3 Estructura interna de un nodo
 
-A node is one Go process, `p18-node`, built from the standard library only into a static binary; the image holds that binary and nothing else
-(about 6 MB). Inside it, one goroutine owns the logic and every other goroutine reaches it through bounded queues.
+`p18-node` es un binario estático de Go que solo usa la biblioteca estándar; la imagen consiste en ese binario (unos 6 MB). El código se
+organiza en paquetes (los módulos de Go) y se ejecuta en goroutines, los hilos ligeros de Go. El **núcleo** es la lógica del servicio (Raft,
+zonas, operaciones) y no hace entrada ni salida. El **bucle** es la única goroutine que toca el estado del nodo (`node.Core`); las demás solo llaman a
+funciones puras del núcleo, como el resolvedor o la verificación de firmas, y se comunican con el bucle por colas acotadas. Tras cada evento, el
+bucle publica una **vista**: una copia inmutable de las zonas y de hasta cuándo está al día el nodo, de la que el servidor DNS responde sin
+esperar al bucle; el régimen se calcula con ella en cada consulta.
 
+El diagrama muestra un nodo por dentro: por dónde entran las tramas de los pares, las solicitudes administrativas y las consultas DNS, las colas
+que las separan del bucle y lo que el bucle produce.
+
+```mermaid
+flowchart TB
+  subgraph E["Entradas"]
+    direction LR
+    peers(["pares<br/>TCP 7000"])
+    admin(["administrador<br/>HTTP 8800"])
+    tick(["reloj<br/>tic cada 10 ms"])
+    dnsc(["clientes DNS<br/>UDP/TCP 5353"])
+  end
+  subgraph R["Recepción: goroutines de red"]
+    direction LR
+    ps["servidor de pares<br/>→ inbox, 1024 tramas"]
+    hs["servidor HTTP: firma y permisos<br/>→ cola admin, 256 (llena: 429)"]
+    dnss["servidor DNS<br/>UDP + 1 trabajador por CPU<br/>TCP ≤ 150 conexiones"]
+  end
+  loop{{"EL BUCLE · una sola goroutine<br/>ejecuta el núcleo: Raft, máquina de estados, almacén"}}
+  subgraph O["Salidas del bucle"]
+    direction LR
+    out["tramas a los pares<br/>1 cola y 1 emisor por par"]
+    view[("vista inmutable")]
+    snap["instantáneas<br/>codificadas aparte"]
+    disk[("disco<br/>fsync")]
+    ev["eventos JSON"]
+  end
+  peers --> ps
+  admin --> hs
+  dnsc --> dnss
+  ps --> loop
+  hs --> loop
+  tick --> loop
+  loop --> out
+  loop --> view
+  loop --> snap
+  loop --> disk
+  loop --> ev
+  dnss -. "lee sin pasar por el bucle" .-> view
 ```
-                     ┌─────────────────────────────── p18-node (one process) ───────────────────────────────┐
- peers ──TCP 7000──► │ peer server: 1 acceptor + 1 goroutine per connection (≤ 64)                           │
-                     │      │ Deliver(frame): stamped with its arrival time, never blocks                   │
-                     │      ▼                                                                                │
-                     │  inbox (1024 frames; full → the newest is dropped and counted)                        │
- administrator ────► │  HTTP endpoint ──► admin queue (256; full → 429 at once) ─┐                           │
- (port 8800)         │                                                            ▼                          │
-                     │                     ┌──────────── THE LOOP (1 goroutine) ──────────────┐             │
-                     │   clock: Tick ────► │ owns the node core: Raft, state machine, store,   │             │
-                     │   every 10 ms       │ frames; takes ≤ 64 frames and ≤ 32 requests a turn│             │
-                     │                     └──┬───────────┬──────────────┬─────────────┬──────┘             │
-                     │       Send(peer,frame) │   Publish(view)    AdminReply       PrepareSnapshot           │
-                     │                        ▼           ▼              ▼             ▼                     │
-                     │  1 queue (64) + 1 goroutine   atomic pointer   the waiting   1 goroutine encodes,      │
-                     │  per peer → TCP sender         to the view     HTTP handler  result back to the loop   │
-                     │                                    │                                                  │
- DNS clients ──────► │  DNS server: UDP reader + 1 worker per CPU + TCP acceptor (≤150 connections) ─ reads ┘  │
- (port 5353)         │                                                                                       │
-                     │  disk: store → fsstore (fsync by the descriptor that wrote) under /data/store         │
-                     │  events: JSON lines to /data/events.jsonl and to standard output (docker logs)        │
-                     └───────────────────────────────────────────────────────────────────────────────────────┘
-```
 
-| Goroutines | Package | What they do |
+La tabla enumera las goroutines de un nodo. Cada fila indica cuántas hay, en qué paquete están y qué hacen. Solo el bucle toca el estado del nodo, y
+el servidor DNS responde sin pasar por él.
+
+| Goroutines | Paquete | Qué hacen |
 |------------|---------|--------------|
-| 1, the loop | `internal/runtime` | The only one that calls the node core. Each turn it takes up to 64 frames, up to 32 requests (writes taken together are one batch: one write of the log, one frame to each peer), and a tick every 10 ms; it carries out the actions the core returns |
-| 1 per peer | `internal/runtime` | Sends that peer's frames from a queue of 64; a newer AppendEntries replaces one still waiting. A peer that is down or slow delays only its own queue |
-| 1 + 1 per connection | `internal/transport` | Accepts the peers' connections and reads length-prefixed frames into the inbox |
-| 1 UDP reader + 1 worker per CPU + 1 TCP acceptor + 1 per connection (≤ 16) | `internal/dnsserver` (lane A) | Reads DNS queries and answers them from the published view, never touching the loop; when the queue of datagrams is full the reader answers REFUSED at once |
-| 1 acceptor + 1 per connection until its head arrives (≤ 256) + 8 workers | `internal/adminhttp` (lane A) | A connection gets a worker only once its head has arrived. The worker checks the signature and the grant, waits for the loop's answer to a write or a read (at most 5 s for a read, then 503), and writes the audit record before it answers |
-| 1 at a time | `internal/runtime` | Encodes a snapshot off the loop, so a large state never stops the heartbeats |
+| 1, el bucle | `internal/runtime` | Es la única que toca el estado del nodo. Procesa tramas, lotes de hasta 32 solicitudes y un tic cada 10 ms |
+| 1 por par | `internal/runtime` | Envía desde una cola de 64. Un par lento solo retrasa su propia cola |
+| 1 + 1 por conexión | `internal/transport` | Lee las tramas de los pares y las deja en el inbox |
+| 1 lector UDP + 1 trabajador por CPU + 1 aceptador TCP + 1 por conexión (≤ 150, 16 por dirección) | `internal/dnsserver` | Responde desde la vista, sin pasar por el bucle. Con la cola llena, responde REFUSED |
+| 1 aceptador + 1 por conexión hasta que llega su cabecera (≤ 256) + 8 trabajadores | `internal/adminhttp` | Verifica la firma y el permiso, espera al bucle (en lecturas, 5 s; luego 503) y registra la auditoría |
+| 1 a la vez | `internal/runtime` | Codifica instantáneas fuera del bucle |
 
-**The logic is a pure function.** The node core (`internal/node`) has no clock, no sockets, no goroutines and no disk of its own: it takes one
-event (a tick, a frame, a batch of requests, a read, a prepared snapshot) and returns actions (send a frame, reply, publish a view, prepare a
-snapshot, stop). Everything that touches the world is in the runtime and the adapters. A test (`native/boundary_test.go`) fails if a package of
-the core imports `net`, `os`, `time`, `sync` or an adapter, or starts a goroutine. This is what let us compare the Go node with the Python node
-event by event (section 3).
+**La lógica es una función pura.** El núcleo (`internal/node`) recibe un evento y devuelve acciones; no tiene reloj, sockets, goroutines ni disco. `native/boundary_test.go`
+falla si el núcleo importa `net`, `os`, `time`, `sync` o un adaptador. Por eso pudimos comparar Go y Python evento por evento (sección 3).
 
-**The view is how DNS stays out of the way.** After each event the loop publishes an immutable view: the zones, the time until which the node
-can prove it is current, and the zones found divergent. DNS workers read it through an atomic pointer with no lock, and answer by the regime it
-gives at the moment of the query.
+**La vista aísla al DNS.** La vista lleva las zonas, hasta cuándo está al día el nodo y las zonas divergentes. DNS la lee por un puntero atómico, sin cerrojo.
 
-## 2.3 The communication paths
+## 2.4 Canales de comunicación
 
-| From → to | Protocol | Authentication | Bounded by |
+Un nodo se comunica por cinco canales. Cada fila de la tabla es un canal, con su origen y destino, el protocolo, la forma de autenticación y
+los límites que lo acotan. Todos los canales tienen límites explícitos; el último solo existe en las pruebas. El **JSON canónico** es una
+codificación única de cada valor (claves ordenadas, sin espacios), de modo que un mismo mensaje da siempre los mismos bytes y su firma no depende
+de quién lo escribió. `FileStore` es la interfaz que el núcleo define para el disco y que un adaptador implementa. El **arnés** es el programa
+de pruebas en Python que arranca los nodos, inyecta fallos y comprueba las metas de cada escenario.
+
+| Origen y destino | Protocolo | Autenticación | Acotado por |
 |-----------|----------|----------------|------------|
-| DNS client → any node | DNS over UDP and TCP (RFC 1035, minimal EDNS) | none (public data) | a queue of 1 024 datagrams, answered REFUSED at once when full; 150 TCP connections, 16 per address (per /64 for IPv6), 2 s for the first byte, 10 s idle or for one message |
-| Administrator → leader (any node for reads) | HTTP/1.0 and JSON | HMAC-SHA256 over method, path, time, key ID and body hash, within ±300 s; grants per zone; the answer is signed too | 8 workers and 32 connections queued, 256 connections waiting for their head, 32 per address (beyond any of them, 429 at once); 5 s for the head; a head of 16 KiB, a body of 256 KiB; 256 requests queued for the loop, 100 writes a second; a block of a minute after 20 failures a minute from one address |
-| Node → node | Our frames (`P18N` header, canonical JSON body, HMAC-SHA256 MAC) on TCP, each preceded by its length | the cluster key: a frame with a wrong MAC is dropped before it reaches the core | 1 MiB a frame; 64 connections; 64 frames queued per peer; 1024 frames in the inbox |
-| Node → its disk | files through the `FileStore` port | the files are the node's; their records carry a CRC-32 and the snapshots a SHA-256 | segments of 8 MiB, the two newest snapshots |
-| Test harness → node | the control channel: one JSON line per request on TCP | a token from a private file, compared in constant time | only with `--faults --control`; never in a deployment |
+| Cliente DNS a cualquier nodo | DNS UDP/TCP (RFC 1035, EDNS mínimo) | ninguna (datos públicos) | 1 024 datagramas en cola; 150 conexiones TCP, 16 por dirección; plazo de 2 s hasta el primer byte y 10 s de inactividad |
+| Administrador al líder (a cualquier nodo para lecturas) | HTTP/1.0 y JSON | HMAC-SHA256 (±300 s), permisos por zona, respuesta firmada | 8 trabajadores, 32 por dirección (el exceso recibe 429); cuerpo 256 KiB; 100 escrituras/s; bloqueo tras 20 fallos |
+| Nodo a nodo | Tramas `P18N` (JSON canónico) sobre TCP | MAC con la clave del clúster, verificada antes del núcleo | 1 MiB + 64 KiB de cuerpo por trama; 64 por par; 1024 en el inbox |
+| Nodo a su disco | interfaz `FileStore` | CRC-32 en registros, SHA-256 en instantáneas | segmentos de 8 MiB, dos instantáneas |
+| Arnés de pruebas al nodo | canal de control, JSON por línea | token privado, tiempo constante | solo con `--faults --control` |
 
-## 2.4 What Ray did, and what does it now
+El modelo de confianza se deduce de la tabla. Los clientes DNS son anónimos: leen datos públicos y no pueden cambiar nada. Un administrador
+solo puede escribir en las zonas que le permite su clave. Un nodo que tiene la clave del clúster es de plena confianza para los demás. El
+operador de la máquina anfitriona y el disco también son de confianza: el servicio no se defiende de un nodo que miente ni de un disco que
+confirma sin escribir (sección 1.6). Así, el plano de consultas (puerto 5353) queda separado del plano administrativo (puerto 8800), y solo este
+último puede modificar el estado.
 
-In Phase 1 each node was a Ray actor. The [Ray dependency map](../architecture/ray-dependency-map.md) lists, with evidence, every
-responsibility Ray handled for the service. This is who handles each one now.
+## 2.5 Sustitución de las responsabilidades de Ray
 
-| Responsibility Ray handled | Phase 1 (Ray) | Now | How |
+En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) enumera con evidencia lo que Ray hacía; la tabla indica quién lo hace ahora. Cada fila es una responsabilidad, con la forma en que la resolvía Ray en
+la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre paréntesis (A7, C8, T4…) remiten a los componentes de la sección 2.6.
+
+| Responsabilidad que manejaba Ray | Fase 1 (Ray) | Ahora | Cómo |
 |----------------------------|---------------|-----|-----|
-| **Start a node process** | `.options(name).remote(spec)` started a worker process with its arguments | `p18-node` (A7), started by `deploy.py` with `docker run`, or by the test harness as a process | The node reads its configuration from its command line, recovers from its directory and opens its ports; it writes one `ready` line when it listens and exits 0 on SIGTERM, 1 on files it cannot trust, 2 on a bad argument |
-| **Restart a dead node** | `max_restarts=-1`: Ray started the actor again, with the same arguments | Nobody, on purpose: there is no restart policy. The operator or the test starts it (`deploy start`) | A dead node stays dead until someone decides; then it recovers from its files. A restart loop would hide a bug |
-| **Tell a restart from a first start** | `was_current_actor_reconstructed` | The node's own files: `meta` says whether it was created as a founder or joined; `--bootstrap` is given only on the first `up` of a group | A node that comes back with no files is joining: it does not vote until a leader has brought it up to date (DS-03 6.5) |
-| **Find a peer** | The actor's name in a Ray namespace, `ray.get_actor` | The configuration (A10): `--peer ID=HOST:PORT` with fixed addresses | The group is the configuration; no registry, no gossip. Static membership is enough for a fixed group of 3 to 9, and it leaves nothing to discover wrong |
-| **Carry the frames** | `peer.deliver.remote(frame)`: our bytes inside Ray's own protocol (gRPC) | Our TCP transport (A9) | A connection per peer; a 4-byte length before each frame; a connection the peer closed is found before the write and replaced at once; a failed write goes once more on a new connection; 0.5 s to connect and one try per 0.25 s to a peer that is down |
-| **Trust the channel** | One Ray token for the whole runtime; frames unsigned | The cluster key | Every frame carries an HMAC-SHA256 with the key of the group, checked before the frame enters the core; the key file must be private |
-| **Threads inside a node** | The actor's pool of 32 threads | The runtime (A8) | One loop goroutine owns the core; DNS, HTTP and the peers have their own goroutines and talk to the loop through bounded queues |
-| **The driver's calls** (`ray.get` on status, admin, fault, stats) | Ray calls, unsigned | The signed HTTP endpoint (A4) for administration; the control channel (A12) for the test harness only | What a timeout means is the contract's: outcome Unknown, resolved by the operation ID |
-| **Serialize what crosses a call** | Ray pickled the call | Our formats (C8, canonical JSON) | Frames and operations are specified byte for byte; the Go node writes the same bytes as the Python node (section 3) |
-| **Retry a call** | Turned off (`max_task_retries=0`): at `-1` Ray ran a write twice | Ours: the operation ID and the deduplication table in the replicated state | A retry with the same ID has one effect, after any change of leader (C4) |
-| **Fault injection** | A `SIGKILL` of the worker; nothing finer, since frames travelled inside Ray | The fault wrappers (T4) and `docker kill` | Partitions, loss, duplication, delay, clock drift, pauses, crash points of the disk, a failing or slow disk: commands on the control channel of a test node |
+| **Iniciar un proceso de nodo** | `.options(name).remote(spec)` | `p18-node` (A7), vía `deploy.py` o el arnés | Se recupera de su directorio y anuncia en su salida que arrancó; sale con 0, 1 o 2 |
+| **Reiniciar un nodo muerto** | `max_restarts=-1` | Nadie, a propósito (`deploy start`) | Un bucle de reinicios ocultaría errores |
+| **Distinguir un reinicio de un primer inicio** | `was_current_actor_reconstructed` | `meta` del nodo; `--bootstrap` (marca a los nodos fundadores, que forman el grupo desde cero) solo en el primer `up` | Un nodo sin archivos no vota hasta ponerse al día (DS-03 6.5) |
+| **Encontrar un par** | `ray.get_actor` | `--peer ID=HOST:PORT` (A10) | Pertenencia estática: basta para 3 a 9 nodos |
+| **Transportar las tramas** | gRPC de Ray | Nuestro TCP (A9) | Una conexión por par, un reenvío por cada conexión nueva y un reintento cada 0.25 s |
+| **Confiar en el canal** | Token de Ray, tramas sin firmar | La clave del clúster | HMAC-SHA256 por trama |
+| **Hilos dentro de un nodo** | Conjunto de 32 hilos | El entorno de ejecución (A8) | Un bucle y colas acotadas |
+| **Las llamadas del controlador** (`ray.get` sobre status, admin, fault, stats) | Sin firmar | HTTP firmado (A4); control (A12) en pruebas | Un plazo agotado da Unknown, que se resuelve con el ID de operación |
+| **Serializar lo que cruza una llamada** | pickle | JSON canónico (C8) | Go y Python escriben los mismos bytes (sección 3) |
+| **Reintentar una llamada** | `max_task_retries=0` (con `-1`, escrituras dobles) | ID de operación y deduplicación replicada | Un solo efecto, aun tras cambiar de líder (C4) |
+| **Inyección de fallos** | Solo `SIGKILL` | Envoltorios (T4) y `docker kill` | Particiones, pérdida, retardo, reloj, disco |
 
-**What Ray never did for us, and still is ours:** failure detection (heartbeats, election timeouts, Pre-Vote, leases and regimes), replication
-and consistency (the Raft log, majority commit, the state machine), durability and recovery (the store: CRC-32 records, snapshots, a recovery
-that checks everything before it repairs anything), DNS, administration and its security, observability. The dependency map shows that the
-prototype already did these in its own code; the Go service keeps them as they were.
+**No hizo falta:** planificación de tareas, almacén de objetos, ubicación ni autoescalado. Un grupo fijo de réplicas no mueve nada; la ubicación se reduce a un contenedor por nodo.
 
-**What Ray offered and the service never needed:** task scheduling, the object store, placement and autoscaling. A replicated authoritative
-service is a fixed group of long-lived replicas with nothing to move, so placement reduces to failure domains (here, one container per node).
+## 2.6 Componentes y responsables
 
-## 2.5 The parts, and who built them
+La tabla asigna cada componente a una capa, a su paquete de Go y al carril de trabajo que lo construyó (A o B; cada carril es la parte del trabajo que llevó un integrante del equipo). El núcleo (C1 a
+C8) es puro y no hace E/S; los adaptadores (A) lo conectan con la red, el disco y el proceso. Una celda vacía en la columna Capa indica que la
+fila pertenece a la misma capa que la anterior.
 
-| Layer | Components | Go package | Lane |
+| Capa | Componentes | Paquete de Go | Carril |
 |-------|------------|------------|------|
-| Core (pure, no I/O) | C1 names, codec, canonical forms | `internal/dns` | B |
-| | C2 zone model and hash; master files and zone states | `internal/zone` | B; master files A |
-| | C3 resolver | `internal/resolver` | A |
-| | C4 node | `internal/node` | B |
-| | C5 Raft; replicated state and deduplication | `internal/raft`, `internal/state` | B |
-| | C6 store formats and recovery | `internal/store` | B |
-| | C7 operations; admin core, signatures, audit, HTTP wire | `internal/ops`; `internal/admin` | B; A |
-| | C8 frames between nodes; canonical JSON | `internal/msg`, `internal/canonical` | B |
-| Adapters | A1 DNS server | `internal/dnsserver` | A |
-| | A4 administrative endpoint | `internal/adminhttp` | A |
-| | A5 disk; A6 events; A8 runtime; A9 transport | `internal/fsstore`, `internal/obs`, `internal/runtime`, `internal/transport` | B |
-| | A7 node process; A10 configuration | `cmd/p18-node`, `internal/config` | B |
-| Tests only | A12 control channel; T4 fault wrappers | `internal/control`, `internal/faults` | B |
-| Kept in Python | A11 launcher (`deploy.py`, `livecluster.py`), A13 admin client, the scenario harness | `src/p18/adapters` | A13: A |
+| Núcleo (puro, sin E/S) | C1 nombres, códec, formas canónicas | `internal/dns` | B |
+| | C2 modelo de zona y hash; archivos maestros (el formato de texto estándar de una zona) y estados de zona | `internal/zone` | B; archivos maestros A |
+| | C3 resolvedor | `internal/resolver` | A |
+| | C4 nodo | `internal/node` | B |
+| | C5 Raft; estado replicado y deduplicación | `internal/raft`, `internal/state` | B |
+| | C6 formatos del almacén y recuperación | `internal/store` | B |
+| | C7 operaciones; núcleo de administración, firmas, auditoría, formato HTTP | `internal/ops`; `internal/admin` | B; A |
+| | C8 tramas entre nodos; JSON canónico | `internal/msg`, `internal/canonical` | B |
+| Adaptadores | A1 servidor DNS | `internal/dnsserver` | A |
+| | A4 punto de acceso administrativo | `internal/adminhttp` | A |
+| | A5 disco; A6 eventos; A8 entorno de ejecución; A9 transporte | `internal/fsstore`, `internal/obs`, `internal/runtime`, `internal/transport` | B |
+| | A7 proceso del nodo; A10 configuración | `cmd/p18-node`, `internal/config` | B |
+| Solo pruebas | A12 canal de control; T4 envoltorios de fallos | `internal/control`, `internal/faults` | B |
+| Se mantienen en Python | A11 lanzador (`deploy.py`, `livecluster.py`), A13 cliente admin, el arnés de escenarios | `src/p18/adapters` | A13: A |
 
-## 2.6 How we know Ray did not come back
+## 2.7 Verificación de la ausencia de Ray
 
-- The Go module has no dependency outside the standard library: `go.mod` has no `require`, and `TestOnlyTheStandardLibrary` fails otherwise.
-- The image of the node is `FROM scratch` with one static binary: there is nothing else in it to delegate to.
-- The core reaches nothing outside itself (`TestTheCoreReachesNothingOutside`, `TestTheCoreStartsNoGoroutine`).
-- The same harness that judged the Python node drives the Go node only through its command line, its ready line and its ports
-  (`tests/test_go_live.py`, run by CI): if the Go node relied on anything that the harness does not give it, it would not start.
+- `go.mod` no tiene `require` (`TestOnlyTheStandardLibrary`).
+- La imagen parte de `FROM scratch`: contiene un binario estático y nada en lo que delegar.
+- El núcleo no accede a nada externo (`TestTheCoreReachesNothingOutside`, `TestTheCoreStartsNoGoroutine`).
+- El arnés de Python maneja al nodo en Go solo mediante la línea de comandos, la línea de arranque, los puertos y el canal de control de pruebas (`--faults --control`) (`tests/test_go_live.py`, en CI).

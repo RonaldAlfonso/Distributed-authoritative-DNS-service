@@ -23,6 +23,7 @@ for path in (HERE, os.path.join(ROOT, "src")):
 
 from p18ui.app import Console, ConsoleServer  # noqa: E402
 from p18ui.commands import Settings  # noqa: E402
+from p18ui.runtime import problem  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -37,6 +38,10 @@ def main(argv=None) -> int:
     parser.add_argument("--python", default=sys.executable, help="intérprete para los comandos del proyecto (por defecto este)")
     parser.add_argument("--no-open", action="store_true", help="no abrir la página en el navegador")
     args = parser.parse_args(argv)
+    reason = problem(args.python)
+    if reason:
+        print("consola: %s" % reason, file=sys.stderr)
+        return 2
     settings = Settings(root=ROOT, group_dir=os.path.abspath(args.dir), python=args.python, name=args.name, dns_port=args.dns_port,
                         admin_port=args.admin_port)
     try:

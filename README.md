@@ -127,12 +127,56 @@ one, and 2 for arguments that cannot be used.
 followers, the regime of each node, the messages they send, the lag of each follower, and how long each write took to be applied on every node. Cards in
 order build the image, bring up the group, write records, and break things: kill a follower or the leader, take a node off the network, freeze it, stop
 it and start it again. Every card shows the real command before it runs it and explains what to watch. The page is in Spanish. It is a tool next to
-the service and not a part of it: nothing in `src/` or `native/` knows about it.
+the service and not a part of it: nothing in `src/` or `native/` knows about it. Nothing on it is simulated: the nodes are the real `p18-node`
+containers and every figure comes from their signed status, their event files or Docker.
 
-    python3 ui/server.py
+It needs Docker, `dig` and Python 3.10 or newer. On macOS `python3` may be the system's 3.9, so name a newer one:
 
-It needs Docker and Python 3.10 or newer, and prints an address with a token, `http://127.0.0.1:8080/?t=...`: open that one. [ui/README.md](ui/README.md)
-has the options, what each card runs, where each thing on the screen comes from, and how the server guards who may use it.
+    python3.12 ui/server.py                 # or: python3 ui/server.py, with Python 3.10+
+
+It prints an address with a token, `consola: http://127.0.0.1:8080/?t=...`, and opens it. Follow the **Recorrido** tab from the top: "Construir la
+imagen del nodo Go", "Levantar el grupo" (5 nodes by default), "Crear la zona example.test", "Escribir un registro", and then the chapters of
+failures. Ctrl-C stops the console and leaves the group running; the card "Apagar el grupo" stops it. [ui/README.md](ui/README.md) has the options,
+what each card runs, where each thing on the screen comes from, and how the server guards who may use it.
+
+**The whole console.** On the left, the map of the group and the replication panel; on the right, the cards. The bar at the top says how many nodes
+are up and on the network, who the leader is, the term, and whether a majority is there. Here five nodes are Fresh under leader `n1` in term 1, and
+the last write was applied by the leader in 2.6 ms and by every follower in about 67 ms.
+
+![The console with a healthy group of five nodes](docs/images/consola/01-recorrido.png)
+
+**Two failures at once.** The card "Dos fallas a la vez" kills the leader and a follower together (section 5 of the report). A second later the map
+shows the two nodes down, a new leader `n4` in term 3, and the three survivors still Fresh: they are a majority, so they elect a leader and keep
+answering with authority. "atraso 9" is how many entries the leader knows each absent node is missing.
+
+![The map after the leader and a follower were killed at the same time](docs/images/consola/02-dos-fallas.png)
+
+**Why it happened, in the events.** The "Eventos" panel shows the lines the nodes write to their event files, in order. Read from the bottom: the
+followers stop hearing a leader in term 2, `n4` stands as candidate in term 3 and wins 4 ms later, the others follow it; then a write reaches `n2`,
+which refuses it (it is not the leader), and `n4` appends it at index 10, applies it, answers accepted, and the followers apply it.
+
+![The events of the election and of the first write after it](docs/images/consola/03-eventos-eleccion.png)
+
+**How a write spreads.** Each block of the replication panel is one write: when the leader appended it, and how many milliseconds later each node
+applied it. A write made while two nodes were down shows them applying it seconds later, when they came back and caught up (here `n2` and `n1`,
+after 4.7 s and 4.8 s); `not_leader` is the answer of a follower the client tried first.
+
+![Replication of the last writes, node by node](docs/images/consola/04-replicacion.png)
+
+**Every node answers.** "Preguntar por DNS a cada nodo" runs `dig` against each node. Each one answers the same record from its own copy, with the
+`aa` flag because it is Fresh.
+
+![dig against each of the five nodes](docs/images/consola/05-dig.png)
+
+**The lab.** The "Laboratorio" tab has the same actions without the explanations: per node, kill, stop, freeze, isolate or `dig`; a form that writes
+any operation through all the nodes or through one; `dig` to all, a DNS load, and the state of an operation by its ID. Here the two nodes that were
+down are back, in term 3, Fresh, at the same applied index as the rest.
+
+![The lab tab, after the two nodes came back](docs/images/consola/06-laboratorio.png)
+
+The console helps in two ways. It makes the behavior of the report visible (elections, regimes, majority, catch-up after a restart) while it happens,
+and it is a quick manual test of it: every failure of the report's section 5 is one card, and what the map and the panels show can be checked
+against what the report predicts.
 
 ## Development
 

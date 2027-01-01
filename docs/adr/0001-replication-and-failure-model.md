@@ -2,12 +2,12 @@
 
 | Field | Value |
 |-------|-------|
-| Status | **Proposed**. Needs team review. The validation spike met its criteria (section 8.1) |
+| Status | **Accepted** and built. The validation spike met its criteria (section 8.1); plan B was not needed |
 | Date | 2026-11-15 |
 | Issue | DS-01 |
 | Depends on | SA-06 ([synthesis](../state-of-the-art/README.md)) |
 | Author | Camilo Humberto Pérez Fleita |
-| Reviewer | Pending (pull request review) |
+| Reviewer | The other member, on each pull request that changed it |
 
 References in this document use the tags of the synthesis: `[D2 E1]` is entry 1 of the [servers survey](../state-of-the-art/servers.md), `[D3 E3]` is entry 3 of the [stores survey](../state-of-the-art/managed-and-stores.md), `[D4 E1]` is entry 1 of the [consensus study](../state-of-the-art/replication-and-failures.md), `[D1]` is the [DNS standards survey](../state-of-the-art/dns-standards.md), and `Rn` is a requirement of the [requirements document](../requirements/requirements-and-scope.md). `[inferred]` marks our own reasoning.
 

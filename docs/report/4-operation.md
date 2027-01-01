@@ -1,133 +1,96 @@
-# 4. One operation end to end
+# 4. Una operación de extremo a extremo
 
-One `put_rrset` (`www.example.test. A 192.0.2.10`), signed by the administrator `root`, followed from the client to a `dig` on a follower,
-on five Go processes of the service. The client first sends the write to a follower, as a client that does not know the leader would. Then
-it sends the write to the leader, then the same write once more, as a client whose answer was lost would.
-
-The run is [`trace_write.py`](trace_write.py). It starts five `p18-node` processes with the live harness, the same keys, flags and ports as
-a deployment, and prints the table below. Any run gives the same steps; the times vary by a few milliseconds.
+Seguimos un `put_rrset` (`www.example.test. A 192.0.2.10`) firmado por `root` sobre cinco procesos Go: primero a un seguidor, luego al
+líder y luego otra vez, como un cliente cuya respuesta se perdió. La corrida es [`trace_write.py`](trace_write.py), con las claves, opciones y
+puertos de un despliegue. Los pasos no varían; los tiempos, en milisegundos, sí.
 
     cd native && go build -o bin/p18-node ./cmd/p18-node && cd ..
     PYTHONPATH=src python3 docs/report/trace_write.py
 
-## 4.1 The run
 
-Five nodes, `n1` the leader in term 1, `n0` the follower the client speaks to. Times are milliseconds from the first request. *event* is the
-`op` event a node writes to its `events.jsonl`; *audit* is the record the endpoint writes to `audit.log`, with the time in whole
-milliseconds.
+## 4.1 Ejecución trazada
 
-| ms | source | node | what |
+Los nodos son `n0` a `n4` (un despliegue los llama `n1` a `n5`). `n1` es el líder del término 1 y `n0` es el seguidor al que se dirige el
+cliente. La tabla reúne, en orden temporal, lo que registraron el cliente y los nodos durante la ejecución. Cada fila es un hecho
+observado: la columna *ms* da el instante, en ms desde la primera solicitud; *fuente* indica quién lo registró (*client* es el script,
+*event* viene de `events.jsonl` y *audit* de `audit.log`); *nodo* es el nodo implicado, y la última columna describe el hecho.
+
+| ms | fuente | nodo | qué ocurre |
 |---:|--------|------|------|
-| 0.0 | client | n0 | POST /v1/ops `trace-www`, signed |
-| 1.0 | event | n0 | replied: refused, `not_leader` |
-| 1.1 | audit | n0 | seq 16, POST /v1/ops → 421 refused `not_leader` |
-| 5.4 | client | n0 | answer: 421 `{"code": "not_leader", "leader": "n1", "status": "refused"}` |
-| 5.4 | client | n1 | POST /v1/ops `trace-www` again, same ID |
-| 9.9 | event | n1 | appended: index 3, term 1, principal `root` |
-| 17.4 | event | n1 | applied: index 3, zone version 3 |
-| 19.1 | audit | n1 | seq 17, POST /v1/ops → 200 accepted |
-| 19.9 | event | n1 | replied: accepted, index 3 |
-| 24.3 | client | n1 | answer: 200 `{"code": "applied", "index": 3, "status": "accepted", "version": 3}` |
-| 73.8 | event | n0, n2, n3, n4 | applied: index 3, zone version 3 (the four followers within 0.1 ms) |
+| 0.0 | client | n0 | POST /v1/ops `trace-www`, firmado |
+| 1.0 | event | n0 | respondió: denegada, `not_leader` |
+| 1.1 | audit | n0 | seq 16: POST /v1/ops recibe 421, denegada, `not_leader` |
+| 5.4 | client | n0 | respuesta: 421 `{"code": "not_leader", "leader": "n1", "status": "refused"}` |
+| 5.4 | client | n1 | POST /v1/ops `trace-www` de nuevo, mismo ID |
+| 9.9 | event | n1 | añadida: índice 3, término 1, principal `root` |
+| 17.4 | event | n1 | aplicada: índice 3, versión de zona 3 |
+| 19.1 | audit | n1 | seq 17: POST /v1/ops recibe 200, aceptada |
+| 19.9 | event | n1 | respondió: aceptada, índice 3 |
+| 24.3 | client | n1 | respuesta: 200 `{"code": "applied", "index": 3, "status": "accepted", "version": 3}` |
+| 73.8 | event | n0, n2, n3, n4 | aplicada: índice 3, versión de zona 3 (los cuatro seguidores en menos de 0.1 ms) |
 | 74.3 | client | n0 | `dig www.example.test. A`: NOERROR, aa, 192.0.2.10 |
-| 75.0 | event | n1 | replied to the retry: accepted, index 3, no new entry |
-| 75.1 | audit | n1 | seq 18, POST /v1/ops → 200 accepted |
-| 79.2 | client | n1 | retry answer: 200, `"duplicate": true`, index 3, version 3 |
-| 79.1 | audit | n0 | seq 17, GET /v1/ops/trace-www → 200 read |
-| 80.0 | client | n0 | GET /v1/ops/trace-www: accepted, index 3, principal `root` |
+| 75.0 | event | n1 | respondió al reintento: aceptada, índice 3, sin entrada nueva |
+| 75.1 | audit | n1 | seq 18: POST /v1/ops recibe 200, aceptada |
+| 79.1 | audit | n0 | seq 17: GET /v1/ops/trace-www recibe 200, lectura |
+| 79.2 | client | n1 | respuesta al reintento: 200, `"duplicate": true`, índice 3, versión 3 |
+| 80.0 | client | n0 | GET /v1/ops/trace-www: aceptada, índice 3, principal `root` |
 
-## 4.2 Step by step
+## 4.2 Recorrido por los componentes
 
-The components are those of section 3. Each step says which component acts, what it sends, what it decides and what state changes.
+Cada paso nombra los componentes de la sección 3 que actúan.
 
-**1. The client signs the request (A13).** The body is `{"id": "trace-www", "op": {...}}`. The operation ID is chosen by the client and
-makes the write safe to send again. The request carries `X-P18-Key` (the key ID `root-1`), `X-P18-Time` (the time in seconds) and
-`X-P18-Signature`. The signature is the HMAC-SHA256, under the administrator's secret, of the method, the path, the time, the key ID and the
-SHA-256 of the body.
+**1. El cliente firma (A13).** El cuerpo es `{"id": "trace-www", "op": {...}}`; el ID lo elige el cliente y hace seguro reenviar. Las
+cabeceras `X-P18-Key`, `X-P18-Time` y `X-P18-Signature` llevan un HMAC-SHA256 del método, la ruta, el tiempo, la clave y el SHA-256 del
+cuerpo.
 
-**2. The follower `n0` refuses it, and says who leads (A4, A8, C4).**
-- The HTTP server of the endpoint (A4) takes the connection on one of its 8 workers and reads the head (it must arrive within 5 s).
-- The endpoint checks the signature, that the time is within 300 s of its own, that the address is not blocked by failed
-  authentications, and that `root` has `write` on `example.test.`.
-- It calls `Runtime.Admin` (A8), which puts the request on the admin queue of the loop (at most 256 waiting). The loop goroutine, the only
-  owner of the node, hands it to the core (C4).
-- The core sees that this node is a follower and answers `not_leader`, with the leader it knows, `n1`. Nothing is appended.
-- The endpoint writes the audit record before it answers. A refused write changed nothing, so its record, like that of a read, is made
-  durable by the next flush, at most a second later; only a write the node took waits for its fsync. The record holds the principal, the key, the request and the outcome, and is chained to the record before it by SHA-256.
-- It answers 421 and signs the answer (`X-P18-Response-Signature`), so the client can trust the name of the leader.
+**2. El seguidor `n0` deniega y nombra al líder (A4, A8, C4).** El punto de acceso comprueba la firma, que el tiempo diste menos de 300 s, que
+la dirección no esté bloqueada y que `root` tenga `write` sobre `example.test.`. `Runtime.Admin` (A8) pasa la solicitud a la goroutine
+del bucle, única dueña del nodo, y esta al núcleo (C4), que responde `not_leader` con el líder `n1`. Antes de responder se escribe el
+registro de auditoría, encadenado por SHA-256. El 421 va firmado para que el cliente confíe en el nombre del líder.
 
-**3. The client sends the same request to `n1`.** It sends the same ID and the same operation, signed again. The failover client of A13
-(`--node` repeated) does this by itself. Here the trace script does it, so that each step shows.
+**3. El cliente reenvía a `n1`** con el mismo ID. El cliente de A13 con `--node` repetido lo hace solo.
 
-**4. The leader `n1` appends the write (A4, A8, C4, C7, C5, C6, A5).**
-- The endpoint makes the same checks as `n0`, and the request reaches the loop the same way. The loop takes every admin request waiting
-  at that moment, up to 32, as one batch, so one write of the log and one frame to each peer serve them all.
-- The core checks, in order:
-  - that this node leads, and that the no-op of its term is committed, so it knows every committed entry;
-  - that the operation is well formed (C7) and that the entry fits the size limit;
-  - that the ID is not in the deduplication table of the replicated state (C5), and not in an entry of the log that is not yet applied;
-  - that the write rate leaves room.
-- It builds the command, made of the operation ID, the principal, the time and the operation, and gives it to Raft (C5, `ProposeMany`).
-- Raft appends entry 3 of term 1 to its log. The store (C6) writes it to the current segment with a CRC, and the disk adapter (A5)
-  `fsync`s it **before** the frames leave: a leader never counts an entry it could lose.
-- Raft builds one `AppendEntries` per follower: the previous index and term, the entry, and the leader's commit index (still 2).
-- The core logs `appended` (9.9 ms).
+**4. El líder `n1` añade la escritura (A4, A8, C4, C7, C5, C6, A5).** El núcleo comprueba que es líder con el no-op de su término
+confirmado, que la operación es válida (C7), que el ID no está en la tabla de deduplicación (C5) y que la tasa deja margen. Raft añade
+la entrada 3 del término 1; el almacén (C6) y el disco (A5) le hacen `fsync` **antes** de enviar tramas: un líder nunca cuenta una
+entrada que podría perder (`appended`, 9.9 ms).
 
-**5. The frames travel (C8, A8, A9).**
-- Each `AppendEntries` becomes a frame (C8): the header `P18N`, the canonical JSON of the message, and an HMAC-SHA256 under the key of the
-  group.
-- It goes to the outbound queue of its peer (A8, at most 64 frames; a newer `AppendEntries` replaces one that still waits). The goroutine
-  of that peer writes it on its TCP connection, prefixed by its length in 4 bytes (A9).
+**5. Las tramas viajan (C8, A8, A9).** Cada `AppendEntries` va en una trama `P18N` autenticada con HMAC-SHA256 bajo la clave del grupo
+(C8), por la conexión TCP de su par (A9).
 
-**6. Each follower stores it and acknowledges (A9, C8, A8, C5, C6).**
-- The peer server of the follower reads the frame, and C8 checks its MAC and its shape before anything else reads it.
-- `Runtime.Deliver` puts it on the inbox, and the loop hands it to the core.
-- Raft checks that its log has the previous index with the previous term, appends entry 3, and the store `fsync`s it.
-- Only then does it answer `AppendReply` with match index 3: its acknowledgement is a promise that the entry is on its disk.
+**6. Cada seguidor guarda y confirma (A9, C8, A8, C5, C6).** C8 verifica la MAC antes de que nada lea la trama. Raft comprueba que el
+registro coincide, añade la entrada 3 y hace `fsync`. Solo entonces responde `AppendReply`: el acuse promete que la entrada está en disco.
 
-**7. The leader commits and applies (C5, C4).**
-- With its own copy and the first two acknowledgements, entry 3 is on three disks of five: a majority, and of the leader's current term.
-  Raft moves the commit index to 3.
-- The core applies the entry to the replicated state (C5):
-  - `www.example.test.` gets the new A record. The version of a zone is the index of the last entry that changed it, so the zone goes from
-    version 2 (its creation) to 3, and its SOA serial, derived from the version, becomes 3 on every node;
-  - the deduplication table records `trace-www`: its principal, the digest of its content, and its outcome (accepted, index 3, version 3).
-- The core publishes a new view (an atomic pointer that the DNS workers read without locks), and logs `applied` (17.4 ms). The 7.5 ms from
-  `appended` are two TCP hops and the `fsync` of the followers.
-- The core hands the outcome to the request that waited for it.
+**7. El líder confirma y aplica (C5, C4).** Con dos acuses, la entrada está en tres de cinco discos y es de su término: queda
+confirmada. Al aplicarla, la zona pasa de la versión 2 a la 3 (la versión es el índice de la última entrada que la cambió, y de ella
+deriva el serial SOA) y la tabla de deduplicación guarda el resultado de `trace-www`. El núcleo publica una vista nueva que los trabajadores
+DNS leen sin bloqueos (`applied`, 17.4 ms). Los 7.5 ms desde `appended` son dos saltos TCP y el `fsync` de los seguidores.
 
-**8. The leader answers (A4).** The audit record of the accepted write is made durable (19.1 ms), then the answer goes out, signed: 200
-accepted, index 3, version 3 (the client has it at 24.3 ms).
+**8. El líder responde (A4).** La auditoría se hace durable (19.1 ms) y sale el 200 firmado (24.3 ms en el cliente).
 
-**9. The followers apply it, and DNS answers it (C5, C4, A1, C3).**
-- A follower learns that entry 3 is committed from the commit index of the next `AppendEntries`. Here that is the heartbeat, every 100 ms,
-  which came 56 ms after the commit. The four followers apply entry 3 within the same 0.1 ms (73.8 ms) and publish their views.
-- `dig` on `n0`: the DNS server (A1) reads the view and the resolver (C3) answers from it.
-- The view is Fresh: `n0` holds a lease from the leader's heartbeats, and has applied everything up to the commit index the leader
-  announced. So the answer is authoritative (aa), with the new address (74.3 ms).
-- Between 24.3 ms and 73.8 ms, `n0` still answered the old data. That is the bounded staleness of section 1: a follower answers what it
-  has applied, and it is Fresh only while it can prove it is not far behind.
+**9. Los seguidores aplican y el DNS responde (C5, C4, A1, C3).** Los seguidores conocen la confirmación por el siguiente latido
+(cada 100 ms), que llegó 56 ms después, y aplican a 73.8 ms. El `dig` en `n0` es Fresh: tiene un lease (arrendamiento) y
+aplicó hasta la confirmación anunciada, así que responde con aa y la dirección nueva. Entre 24.3 y 73.8 ms `n0` respondía el dato
+viejo: es la desactualización acotada de la sección 1.
 
-**10. The retry is answered, not applied again (C4, C5).**
-- The same request again reaches the leader. The core finds `trace-www` in the deduplication table, with the same principal and the same
-  digest.
-- It answers the recorded outcome, marked `duplicate`, without appending: there is no `appended` event and no new index.
-- A retry with the same ID and a different content would be refused as `id_reused`.
+**10. El reintento se responde, no se reaplica (C4, C5).** El líder encuentra `trace-www` en la tabla con el mismo principal y resumen
+y devuelve el resultado marcado `duplicate`, sin índice nuevo. El mismo ID con otro contenido se deniega (Refused) como `id_reused`.
 
-**11. Any node can say what became of the write.** `GET /v1/ops/trace-www` on the follower `n0` reads its own copy of the deduplication
-table. The table is replicated state, so every node that applied index 3 answers it: accepted, index 3, principal `root`.
+**11. Cualquier nodo sabe qué fue de la escritura.** `GET /v1/ops/trace-www` en `n0` lee su copia de la tabla, que es estado
+replicado.
 
-## 4.3 Where a failure on this path leaves the client
+## 4.3 Efecto de un fallo durante la operación
 
-The path has one decision point, the commit in step 7. A failure before it leaves nothing written. A failure after it leaves the write
-done. In every case the client can find out which, with the same operation ID.
+La confirmación del paso 7 decide: antes no queda nada escrito, después la escritura está hecha. Con el mismo ID el cliente averigua
+cuál ocurrió. La tabla recorre los puntos del camino donde puede ocurrir un fallo. Cada fila indica qué falla y en qué momento, qué
+respuesta recibe el cliente y por qué ningún caso deja la escritura aplicada dos veces ni perdida tras confirmarse.
 
-| The failure | What the client gets | Why it is safe |
+| El fallo | Qué recibe el cliente | Por qué es seguro |
 |-------------|----------------------|----------------|
-| The node it speaks to is down, or is a follower | No answer, or 421 with the leader | Nothing was appended. It sends again, to another node or to the leader |
-| The leader fails before it appends (step 4) | No answer, or 503 | Nothing was appended. It sends again |
-| The leader fails after it appends and before the commit | No answer, or 504 Unknown | The entry is on at most a minority of disks. The next leader either has it and commits it, or does not, and it is gone. A retry with the same ID either gets the recorded outcome, or is appended for the first time: one effect either way |
-| The leader fails after the commit, before it answers (step 8) | No answer, or 504 Unknown | The entry is on a majority of disks, and every later leader has it (Raft's leader completeness). The retry gets the recorded outcome, marked `duplicate` |
-| A follower fails, or lags | Nothing: the write needs only a majority | The follower catches up from the leader when it is back, or from a snapshot. Until it has applied up to the announced commit it is not Fresh, and its DNS answers say so (section 5) |
+| El nodo con el que habla está caído, o es un seguidor | Ninguna respuesta, o 421 con el líder | No se añadió nada. El cliente reenvía |
+| El líder falla antes de añadir (paso 4) | Ninguna respuesta, o 503 | No se añadió nada. El cliente reenvía |
+| El líder falla después de añadir y antes de la confirmación | Ninguna respuesta, o 504 Unknown | La entrada está a lo sumo en una minoría, así que el siguiente líder la confirma o se pierde. El reintento con el mismo ID tiene un solo efecto |
+| El líder falla después de la confirmación, antes de responder (paso 8) | Ninguna respuesta, o 504 Unknown | Todo líder posterior tiene la entrada (completitud del líder). El reintento recibe `duplicate` |
+| Un seguidor falla, o se atrasa | Nada, porque basta una mayoría | Se pone al día desde el líder o con una instantánea. No es Fresh hasta alcanzar la confirmación (sección 5) |
 
-`GET /v1/ops/{id}` on any node answers the same question without sending the write again.
+`GET /v1/ops/{id}` en cualquier nodo responde lo mismo sin reenviar la escritura.

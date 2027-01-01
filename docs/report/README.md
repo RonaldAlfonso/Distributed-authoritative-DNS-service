@@ -1,45 +1,48 @@
-# The architecture report: the service without Ray
+# El informe de arquitectura: el servicio sin Ray
 
-Part 2 of the project (due 2027-01-01): *a report explaining the architecture without Ray and each of its components in depth*. It follows the
-template of the course's [methodology](https://matcom.github.io/distributed-systems-2026/projects/methodology/), one file per section, and
-describes the Go service in [`native/`](../../native), which is the service handed in.
+Parte 2 del proyecto (entrega el 2027-01-01): *un informe que explica la arquitectura sin Ray y cada uno de sus componentes en profundidad*. Sigue la
+[metodología](https://matcom.github.io/distributed-systems-2026/projects/methodology/) del curso y describe el servicio entregado, en Go, de
+[`native/`](../../native).
 
-| # | Section of the template | File | Status |
-|---|-------------------------|------|--------|
-| 1 | Service and guarantees | [1-service.md](1-service.md) | Written |
-| 2 | Architecture without Ray: nodes, processes, communication paths, what replaces each responsibility of Ray | [2-architecture.md](2-architecture.md) | Written |
-| 3 | Component profile, for every component | [3-components.md](3-components.md) | Written, for every component of the Go service and for the admin client (A13), which stays in Python |
-| 4 | End-to-end operation: one `put_rrset` traced from the client to a `dig` on a follower | [4-operation.md](4-operation.md) | Written, from a run of five Go processes ([trace_write.py](trace_write.py)) |
-| 5 | Two failures and recovery: every pair of components, and one pair traced through failure and recovery | [5-failures.md](5-failures.md) | Written. The traced pair is the leader and a follower crashing at once (SC-14b), on five Go processes |
-| | Decision record: the seventeen questions | [decisions.md](decisions.md) | Written |
+El PDF en formato LNCS es [informe.pdf](informe.pdf), y se genera con `python3 docs/report/lncs/build.py` (pandoc y tectonic).
 
-## Where the evidence is
+Las secciones 1 a 5 siguen la plantilla del curso. La sección 6 explica cómo evolucionó el diseño: los errores que aparecieron y las decisiones que tomamos a partir de ellos.
 
-The report cites evidence that a reader can run. The main pieces:
+La tabla relaciona cada sección de la plantilla con su archivo y su estado.
 
-- **The Go node is the Python node, translated and checked.** Every package of the core was compared with the Python version on recorded
-  inputs: the Raft traces (86 148 calls), the store traces (40 runs with power cuts), the node traces (31 045 events with partitions, crashes and
-  snapshots), and the cases of the state machine and the DNS codec (12 473). The files are in `tests/golden/`, and the Go tests that replay them
-  are in `native/internal/*/`.
-- **The same harness judges both.** `tests/test_go_live.py` drives five Go processes with the live harness of the scenarios: elections, a
-  partition of the leader, a pause, a crash and a restart.
-- **The same scenarios judge both.** The 36 scenario files run on Go processes through `--node-command`, unchanged: the 34 that run on
-  processes pass, two of them after a change to the flood scenarios that applies to both nodes (section 5.3, and the run in
-  [results](../testing/results.md)). `tests/test_livecluster.py` runs on Go nodes in
-  CI: signed writes, retries, disk faults, restarts.
-- **Two failures at once, in containers.** `tests/test_deploy.py`, `GoDockerDeploymentTest`: five Go containers take the demo writes, two
-  are killed together (the leader among them), the other three elect a leader, answer DNS and take a new write, and the two come back with
-  it.
-- **CI** runs all of it on every pull request: the Go module with the race detector, the Python suite, and the containers.
+| # | Sección de la plantilla | Archivo | Estado |
+|---|-------------------------|---------|--------|
+| 1 | Servicio y garantías | [1-service.md](1-service.md) | Escrita |
+| 2 | Arquitectura sin Ray | [2-architecture.md](2-architecture.md) | Escrita |
+| 3 | Perfil de cada componente | [3-components.md](3-components.md) | Escrita, con el cliente de administración (A13) |
+| 4 | Un `put_rrset` de extremo a extremo | [4-operation.md](4-operation.md) | Escrita ([trace_write.py](trace_write.py)) |
+| 5 | Dos fallos y recuperación | [5-failures.md](5-failures.md) | Escrita. Sigue a un líder y a un seguidor (SC-14b) |
+| 6 | Evolución del diseño (fuera de la plantilla) | [6-evolution.md](6-evolution.md) | Escrita |
+| | Registro de decisiones | [decisions.md](decisions.md) | Escrito |
 
-## Related documents
+## Evidencia
 
-[Behavioral contract](../architecture/behavioral-contract.md) (frozen in Phase 1: what a client can rely on) ·
-[Ray dependency map](../architecture/ray-dependency-map.md) (what Ray did, with evidence) ·
-[Component map](../architecture/component-map.md) (every component and its Go package) ·
-[Node process](../architecture/node-process.md) (the interface of a node) ·
-[Operations](../operations.md) (how to run the group) ·
-[Phase 2 plan](../phase2-plan.md) ·
-[Fault campaign](../testing/campaign.md) (Phase 3: a record for each fault, on the Go node) ·
-[Ray and native compared](../testing/comparison.md) (the same experiments on both) ·
-[QA of the Go node](../testing/qa.md) (random faults, DNS against the reference, false failures)
+- **Go equivale a Python**, comparado sobre entradas grabadas: trazas de Raft (86 148 llamadas), del almacenamiento (40 corridas con cortes de
+  energía), del nodo (31 045 eventos) y casos de la máquina de estados y del códec DNS (12 473). Los datos están en `tests/golden/` y las pruebas en
+  `native/internal/*/`.
+- **Mismo arnés y mismos escenarios.** `tests/test_go_live.py` maneja cinco procesos Go. Los 37 archivos de escenarios corren sobre Go con
+  `--node-command`; los 35 que usan procesos pasan (sección 5.3, [resultados](../testing/results.md)).
+- **Campaña de fallos**: cada fallo tiene un registro de diez campos ([campaña](../testing/campaign.md)), comparado con Ray
+  ([comparación](../testing/comparison.md)).
+- **QA**: 80 semillas de fallos aleatorios. El DNS se comparó byte a byte con Python y se probó con 12 000 paquetes malformados. También se
+  buscaron fallos falsos bajo carga ([QA](../testing/qa.md)). Encontró el defecto que cubre SC-11c.
+- **Dos fallos en contenedores**: `tests/test_deploy.py`, `GoDockerDeploymentTest` mata dos de cinco contenedores, líder incluido; los tres
+  restantes siguen respondiendo y escribiendo.
+- **CI** ejecuta todo en cada pull request, con el detector de condiciones de carrera.
+
+## Documentos relacionados
+
+[Contrato de comportamiento](../architecture/behavioral-contract.md) ·
+[Mapa de dependencias de Ray](../architecture/ray-dependency-map.md) ·
+[Mapa de componentes](../architecture/component-map.md) ·
+[Proceso del nodo](../architecture/node-process.md) ·
+[Operaciones](../operations.md) ·
+[Plan de la Fase 2](../phase2-plan.md) ·
+[Campaña de fallos](../testing/campaign.md) ·
+[Ray y nativo comparados](../testing/comparison.md) ·
+[QA del nodo Go](../testing/qa.md)
