@@ -10,7 +10,7 @@ objetos que viven en su propio proceso y cuyos métodos se llaman desde otros pr
 se encarga de arrancar esos procesos, darles nombre, llevar las llamadas de uno a otro y reiniciarlos si mueren.
 
 En nuestro prototipo, Ray era un comodín que resolvía todo lo que ocurre entre procesos. Cada nodo DNS era un actor de Ray. Un programa
-controlador (`RayCluster`) iniciaba el entorno de Ray en una máquina y creaba cinco actores por nombre, de `p18-n0` a `p18-n4`. El diagrama
+controlador (`RayCluster`) iniciaba el entorno de Ray en una máquina y creaba un actor por nodo, cada uno con su nombre (`p18-n0`, `p18-n1`, …). El diagrama
 muestra esa arquitectura: los clientes llegaban a los nodos por sockets propios, pero los nodos se hablaban entre sí, y el controlador con
 ellos, a través de Ray.
 
@@ -29,7 +29,7 @@ flowchart TB
 Ray hacía por nosotros seis cosas:
 
 - **Iniciar y reiniciar los procesos.** El controlador creaba cada actor con `.options(name).remote(spec)`, y Ray lo volvía a arrancar si
-  moría (`max_restarts=-1`). Como al reiniciarlo le pasaba los mismos argumentos, el nodo preguntaba a Ray si era un reinicio
+  moría (`max_restarts=-1`; las corridas con inyección de fallos lo desactivaban, para que una caída se viera). Como al reiniciarlo le pasaba los mismos argumentos, el nodo preguntaba a Ray si era un reinicio
   (`was_current_actor_reconstructed`) para no creerse fundador del grupo otra vez.
 - **Encontrar a los pares.** Un nodo buscaba a otro por su nombre con `ray.get_actor`.
 - **Transportar los mensajes.** Una trama de Raft viajaba como una llamada a un método del par (`peer.deliver.remote(trama)`), por el gRPC
@@ -95,7 +95,7 @@ llegar a él. Solo DNS y administración se publican en el anfitrión; el puerto
 | Claves | `/keys`, solo lectura, modo 0600 | solo el nodo |
 
 Los nodos no comparten memoria ni disco: cada uno es un proceso en su contenedor, con su propio directorio, y solo se comunican por la red. En
-ese directorio, el **estado duro** es el término y el voto, que Raft guarda en disco antes de responder; `meta` indica que el nodo ya se inicializó y `hint` guarda el último índice confirmado que conoció. Los pares se indican por línea
+ese directorio, el **estado duro** es el término y el voto, que Raft guarda en disco antes de responder; `meta` indica que el nodo ya se inicializó y `hint` guarda el último índice confirmado que conoció y el último instante en que estuvo al día. Los pares se indican por línea
 de comandos (`--peer n2=172.x.y.11:7000`), sin nombres de Docker. Entre ellos viajan **tramas**: los mensajes de Raft, cada uno autenticado con un
 MAC (código de autenticación de mensajes HMAC-SHA256) calculado con la clave del clúster. Un nodo sabe qué pares están vivos por las tramas que
 recibe de ellos.
@@ -104,9 +104,10 @@ recibe de ellos.
 
 `p18-node` es un binario estático de Go que solo usa la biblioteca estándar; la imagen consiste en ese binario (unos 6 MB). El código se
 organiza en paquetes (los módulos de Go) y se ejecuta en goroutines, los hilos ligeros de Go. El **núcleo** es la lógica del servicio (Raft,
-zonas, operaciones) y no hace entrada ni salida. El **bucle** es la única goroutine que lo ejecuta; las demás se comunican con ella por colas
-acotadas. Tras cada evento, el bucle publica una **vista**: una copia inmutable de las zonas y del régimen, de la que el servidor DNS responde
-sin esperar al bucle.
+zonas, operaciones) y no hace entrada ni salida. El **bucle** es la única goroutine que toca el estado del nodo (`node.Core`); las demás solo llaman a
+funciones puras del núcleo, como el resolvedor o la verificación de firmas, y se comunican con el bucle por colas acotadas. Tras cada evento, el
+bucle publica una **vista**: una copia inmutable de las zonas y de hasta cuándo está al día el nodo, de la que el servidor DNS responde sin
+esperar al bucle; el régimen se calcula con ella en cada consulta.
 
 El diagrama muestra un nodo por dentro: por dónde entran las tramas de los pares, las solicitudes administrativas y las consultas DNS, las colas
 que las separan del bucle y lo que el bucle produce.
@@ -149,12 +150,12 @@ flowchart TB
   dnss -. "lee sin pasar por el bucle" .-> view
 ```
 
-La tabla enumera las goroutines de un nodo. Cada fila indica cuántas hay, en qué paquete están y qué hacen. Solo el bucle llama al núcleo, y
+La tabla enumera las goroutines de un nodo. Cada fila indica cuántas hay, en qué paquete están y qué hacen. Solo el bucle toca el estado del nodo, y
 el servidor DNS responde sin pasar por él.
 
 | Goroutines | Paquete | Qué hacen |
 |------------|---------|--------------|
-| 1, el bucle | `internal/runtime` | Es la única que llama al núcleo. Procesa tramas, lotes de hasta 32 solicitudes y un tic cada 10 ms |
+| 1, el bucle | `internal/runtime` | Es la única que toca el estado del nodo. Procesa tramas, lotes de hasta 32 solicitudes y un tic cada 10 ms |
 | 1 por par | `internal/runtime` | Envía desde una cola de 64. Un par lento solo retrasa su propia cola |
 | 1 + 1 por conexión | `internal/transport` | Lee las tramas de los pares y las deja en el inbox |
 | 1 lector UDP + 1 trabajador por CPU + 1 aceptador TCP + 1 por conexión (≤ 150, 16 por dirección) | `internal/dnsserver` | Responde desde la vista, sin pasar por el bucle. Con la cola llena, responde REFUSED |
@@ -178,7 +179,7 @@ de pruebas en Python que arranca los nodos, inyecta fallos y comprueba las metas
 |-----------|----------|----------------|------------|
 | Cliente DNS a cualquier nodo | DNS UDP/TCP (RFC 1035, EDNS mínimo) | ninguna (datos públicos) | 1 024 datagramas en cola; 150 conexiones TCP, 16 por dirección; plazo de 2 s hasta el primer byte y 10 s de inactividad |
 | Administrador al líder (a cualquier nodo para lecturas) | HTTP/1.0 y JSON | HMAC-SHA256 (±300 s), permisos por zona, respuesta firmada | 8 trabajadores, 32 por dirección (el exceso recibe 429); cuerpo 256 KiB; 100 escrituras/s; bloqueo tras 20 fallos |
-| Nodo a nodo | Tramas `P18N` (JSON canónico) sobre TCP | MAC con la clave del clúster, verificada antes del núcleo | 1 MiB por trama; 64 por par; 1024 en el inbox |
+| Nodo a nodo | Tramas `P18N` (JSON canónico) sobre TCP | MAC con la clave del clúster, verificada antes del núcleo | 1 MiB + 64 KiB de cuerpo por trama; 64 por par; 1024 en el inbox |
 | Nodo a su disco | interfaz `FileStore` | CRC-32 en registros, SHA-256 en instantáneas | segmentos de 8 MiB, dos instantáneas |
 | Arnés de pruebas al nodo | canal de control, JSON por línea | token privado, tiempo constante | solo con `--faults --control` |
 
@@ -237,4 +238,4 @@ fila pertenece a la misma capa que la anterior.
 - `go.mod` no tiene `require` (`TestOnlyTheStandardLibrary`).
 - La imagen parte de `FROM scratch`: contiene un binario estático y nada en lo que delegar.
 - El núcleo no accede a nada externo (`TestTheCoreReachesNothingOutside`, `TestTheCoreStartsNoGoroutine`).
-- El arnés de Python maneja al nodo en Go solo mediante la línea de comandos, la línea de arranque y los puertos (`tests/test_go_live.py`, en CI).
+- El arnés de Python maneja al nodo en Go solo mediante la línea de comandos, la línea de arranque, los puertos y el canal de control de pruebas (`--faults --control`) (`tests/test_go_live.py`, en CI).

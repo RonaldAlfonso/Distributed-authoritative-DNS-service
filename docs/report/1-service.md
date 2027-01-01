@@ -84,16 +84,18 @@ datos; Starting y Expired devuelven SERVFAIL.
 
 | Régimen del nodo | Condición | Respuesta para una zona alojada |
 |------------------|-----------|---------------------------------|
-| Starting | Comprobando su disco | SERVFAIL (error extendido 14) |
+| Starting | No tiene datos aplicados (nodo nuevo o disco perdido) y aún no ha sido fresco | SERVFAIL (error extendido 14) |
 | Fresh | Tiene el lease de un líder listo y aplicó todo lo anunciado | Sus datos, con AA |
 | Stale | Fue fresco por última vez hace menos de W (30 s) | Última versión aplicada, con AA |
-| Expired | Lleva más de W sin ser fresco, o el hash de una zona es erróneo | SERVFAIL (error extendido 24) |
+| Expired | Lleva más de W sin ser fresco | SERVFAIL (error extendido 24) |
 
 Cada nodo calcula además un resumen (hash SHA-256) de cada zona y lo compara con el que anuncia el líder en sus latidos; si no coinciden, la
-zona es **divergente** y el nodo responde SERVFAIL para ella. Cada nodo calcula su régimen con lo que oye. Un seguidor es Fresh mientras su lease está vigente y ha aplicado todo lo que anunció el líder; el
+zona es **divergente** y el nodo responde SERVFAIL (error extendido 24) para ella, en cualquier régimen. Cada nodo calcula su régimen con lo que oye. Un seguidor es Fresh mientras su lease está vigente y ha aplicado todo lo que anunció el líder; el
 líder lo es mientras una mayoría le respondió en los últimos S = 300 ms. En otro caso el nodo está Stale, hasta que pasa W desde la última vez que
-fue fresco; entonces pasa a Expired. Ese instante se guarda en disco, de modo que reiniciar no alarga W. Un nodo que vuelve tras un fallo arranca
-en Starting, comprueba sus archivos, recupera término, voto, registro e instantánea (una copia del estado aplicado que permite descartar la parte antigua del registro), y entra en Stale o Expired según ese instante. El líder le
+fue fresco; entonces pasa a Expired. Ese instante se guarda en disco, de modo que reiniciar no alarga W. Un nodo que vuelve tras un fallo comprueba
+sus archivos antes de abrir sus puertos, recupera término, voto, registro e instantánea (una copia del estado aplicado que permite descartar la
+parte antigua del registro), y arranca directamente en Stale o Expired según ese instante. Solo un nodo sin datos, nuevo o que perdió su disco,
+empieza en Starting, y responde SERVFAIL hasta ser fresco por primera vez. El líder le
 envía las entradas que le faltan (o una instantánea, si ya las descartó) y, cuando las aplica y recibe un lease, el nodo pasa a Fresh.
 
 Una consulta está **fuera de zona** cuando el nombre no pertenece a ninguna de las zonas que aloja el servicio, por ejemplo `www.google.com`: el

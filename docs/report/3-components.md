@@ -22,8 +22,8 @@ Los componentes se agrupan en cuatro capas. **El núcleo**, que contiene lo que 
 **Solo para pruebas** existen [A12 canal de control](#a12-canal-de-control-internalcontrol) y
 [T4 envoltorios de fallos](#t4-envoltorios-de-fallos-internalfaults).
 
-El núcleo (C1 a C8) corre en la goroutine del bucle (el códec DNS, el resolvedor y la vista, en las goroutines DNS, sobre valores
-inmutables) y no hace entrada ni salida (`native/boundary_test.go`). Por eso **no falla como un proceso o un disco**: devuelve una
+El núcleo (C1 a C8) corre en la goroutine del bucle (el códec DNS, el resolvedor y la vista, en las goroutines DNS, y la verificación de
+firmas de C7, en las de A4, siempre sobre valores inmutables) y no hace entrada ni salida (`native/boundary_test.go`). Por eso **no falla como un proceso o un disco**: devuelve una
 entrada inválida como un valor de error, y si se rompe una invariante detiene el nodo con el motivo (acción `Stop`).
 
 C5 y C7 son un componente del [mapa](../architecture/component-map.md) cada uno, con el código Go en dos paquetes. Las pruebas de Python
@@ -78,15 +78,12 @@ sequenceDiagram
   participant F as cada seguidor
   participant Q as cliente DNS
   Cl->>A4: POST /v1/ops firmado, con su ID de operación
-  A4->>A4: firma, hora, permiso, límite de tasa
+  A4->>A4: firma, hora y permiso
   A4->>L: Admin(op)
-  par
-    L->>L: añade al registro, en disco
-  and
-    L->>F: AppendEntries
-    F->>F: añade al registro, en disco
-    F-->>L: lo tengo hasta el índice i
-  end
+  L->>L: ID repetido y límite de tasa, luego añade al registro, en disco
+  L->>F: AppendEntries
+  F->>F: añade al registro, en disco
+  F-->>L: lo tengo hasta el índice i
   Note over L: una mayoría la tiene: confirmada
   L->>L: C5 estado la aplica y publica la vista
   L-->>A4: applied
@@ -115,7 +112,7 @@ a su primera aparición en el mensaje.
 | **Estado propio** | Ninguno, porque todo valor es inmutable. |
 | **Dependencias** | Solo la biblioteca estándar. |
 | **Protocolo** | Sigue RFC 1035 §4.1–4.2 y RFC 2181. Los nombres se comparan sin distinguir mayúsculas, pero conservan su grafía. |
-| **Cómo decide** | Nunca entra en pánico. Los punteros solo apuntan hacia atrás, como máximo 8 por nombre más 64. Las etiquetas miden de 1 a 63 octetos y los nombres, hasta 255. |
+| **Cómo decide** | Nunca entra en pánico. Los punteros solo apuntan hacia atrás, y el mensaje entero admite como máximo 8 por registro más 64. Las etiquetas miden de 1 a 63 octetos y los nombres, hasta 255. |
 | **Por qué** | Lee bytes de cualquier origen. Los bucles acotados impiden una denegación de servicio, y devolver los errores como valores aísla cada paquete. |
 | **Fallo propio / de una dependencia** | Solo puede recibir una entrada inválida. Devuelve un error, que C3 convierte en FORMERR o en silencio. |
 
@@ -155,9 +152,10 @@ stateDiagram-v2
   state "Fresh: responde, con AA" as Fresh
   state "Stale: última versión aplicada, con AA" as Stale
   state "Expired: SERVFAIL, error 24" as Expired
-  [*] --> Starting
-  Starting --> Stale: disco comprobado, fresco hace menos de W
-  Starting --> Expired: disco comprobado, fresco hace más de W
+  [*] --> Starting: sin datos
+  [*] --> Stale: con datos, fresco hace menos de W
+  [*] --> Expired: con datos, fresco hace más de W
+  Starting --> Fresh: lease, y aplicado lo anunciado
   Fresh --> Stale: sin latido de un líder listo durante L
   Stale --> Expired: pasa W sin volver a Fresh
   Stale --> Fresh: lease, y aplicado lo anunciado
@@ -172,7 +170,7 @@ función pura sobre una vista inmutable, responde en paralelo sin cerrojos.
 |-------|-|
 | **Responsabilidad** | Convierte una consulta y la hora en una respuesta, o en ninguna, a partir de la vista del nodo. |
 | **Ubicación** | Corre en cada nodo, en las goroutines de A1. Lee la vista publicada y nunca el bucle. |
-| **Entradas → salidas** | Vista, hora, consulta y si llegó por UDP → respuesta. No responde a un datagrama truncado ni a una respuesta. `Refused` construye el REFUSED que A1 envía con la cola llena. |
+| **Entradas → salidas** | Vista, hora, consulta y si llegó por UDP → respuesta. No responde a un datagrama demasiado corto para una cabecera ni a una respuesta. `Refused` construye el REFUSED que A1 envía con la cola llena. |
 | **Estado propio** | Ninguno, porque la vista es inmutable. |
 | **Dependencias** | C1, C2 y la vista de C4. |
 | **Protocolo** | Sigue RFC 1035, 2181, 2308, 8020, 6891 (EDNS(0), anuncia 1 232 octetos) y 8914. Responde hasta 512 octetos por UDP (o lo anunciado, máximo 1 232) y 65 535 por TCP. |
@@ -403,7 +401,7 @@ sobrecarga se convierte en un 429.
 | **Estado propio** | Una cola de 32 conexiones, 256 cabeceras pendientes (32 por dirección), los fallos por dirección, una caché de 8 zonas y el archivo de auditoría. |
 | **Dependencias** | C7, A8 (`Admin`, `Read`, `Stats`, `StoppedReason`) y A5. |
 | **Protocolo** | Una escritura resulta aceptada, rechazada, denegada (`not_leader` con el líder, `no_leader`, `not_ready`, `rate_limited`) o desconocida (se resuelve con `/v1/ops/{id}`). Los bytes son idénticos a los del nodo Python. |
-| **Cómo decide** | Una dirección bloqueada recibe 429 sin que se lea su solicitud. Comprueba cabecera y clave antes del cuerpo, y después firma, hora, permiso y nodo. Una lectura sin respuesta en 5 s da 503, nunca 404. Las escrituras se auditan con fsync antes de responder; las lecturas y los rechazos, en el volcado siguiente (≤ 1 s). La auditoría rota a 64 MiB, con un máximo de 8 archivos. |
+| **Cómo decide** | Una dirección bloqueada recibe 429 sin que se lea su solicitud. Comprueba cabecera y clave antes del cuerpo, y después firma, hora, permiso y nodo. Una lectura sin respuesta en 5 s da 503, nunca 404. Las escrituras que el nodo tomó (aceptadas, rechazadas o desconocidas) se auditan con fsync antes de responder; las lecturas y las denegaciones, en el volcado siguiente (con la próxima escritura, con cualquier registro pasado un segundo, o al parar). La auditoría rota a 64 MiB, con un máximo de 8 archivos. |
 | **Por qué** | Un 404 invitaría a reenviar con otro ID (C4). Ninguna respuesta sale sin su registro, y los rechazos se registran sin requerir fsync. La sobrecarga se convierte en un 429 (C12). |
 | **Fallo propio / de una dependencia** | Un pánico da 500 y queda registrado (A6). Si la auditoría no se puede reparar, todo lo siguiente recibe 500. Un cliente lento tiene 5 s para la cabecera y 10 s cada vez que el cuerpo se detiene. |
 
@@ -530,7 +528,7 @@ prueba con entradas aleatorias masivas, y el detector de carreras de Go señala 
 | C1 datos DNS | 4 061 mensajes y 3 000 rdata dan lo mismo en Go y en Python, incluidos los textos de error (`core-cases.jsonl.gz`). También se probó con fuzzing. |
 | C2 zonas | Los hashes y resultados de 40 corridas son iguales a Python, y pasa `test_zonestate.py`. Se detectan las mutaciones de la regla CNAME y del hash. |
 | C3 resolvedor | 9 814 consultas con semilla dan los mismos bytes en Go y Python (`resolver-cases.jsonl.gz`). Pasan 48 pruebas de `test_resolver.py`, se detectan 4 mutaciones y el fuzzing suma 2.6 millones de ejecuciones. |
-| C4 nodo | 31 045 eventos del simulador de Python dan en Go las mismas acciones, tramas y archivos. Tres nodos Go sobreviven a la caída del líder, y se detectan 14 mutaciones. |
+| C4 nodo | 31 045 eventos del simulador de Python dan en Go las mismas acciones, tramas y archivos. Tres nodos Go sobreviven a la caída del líder, y se detectan 13 mutaciones. |
 | C5 Raft | 86 148 llamadas en 10 corridas de caos son idénticas en Go. Los invariantes del simulador se comprueban con 20 semillas en CI y 300 a mano (`P18_SEEDS=300`). |
 | C5 estado replicado | 40 corridas y 548 instantáneas, casi todas dañadas, dan lo mismo que en Python. Se detectan las mutaciones del tope, del principal y del serial. |
 | C6 almacén | En 40 corridas con cortes y daños, Go deja **los mismos bytes en cada archivo**. 2 400 copias dañadas se leen igual, y nada devuelto se pierde (20 semillas de 150 pasos). |
@@ -544,6 +542,6 @@ prueba con entradas aleatorias masivas, y el detector de carreras de Go señala 
 | A7 proceso del nodo, A10 | Con procesos reales se comprueban los estados 0, 1 y 2 y la nueva elección tras matar al líder. Cinco nodos corren en vivo (`tests/test_go_live.py`). |
 | A8 entorno de ejecución | En tres entornos reales, un POST al líder se sirve por DNS en cada nodo, el reintento se trata como duplicado y un seguidor responde 421. Se recupera tras parar al líder, pasa el detector de carreras y se detectan 4 mutaciones. |
 | A9 transporte entre nodos | La primera trama llega tras cinco reinicios seguidos, y llegan 1 600 tramas de 8 emisores. Quitar cualquier regla rompe una prueba. |
-| A13 cliente de administración | Pasan `test_admin_client.py` y 20 pruebas de conmutación, incluida la caída del líder. Se detectan 20 mutaciones. |
+| A13 cliente de administración | Pasan las 20 pruebas de conmutación de `test_admin_client.py`, incluida la caída del líder. Se detectan 20 mutaciones. |
 | A12 canal de control | Pausa, reanuda y detiene un proceso real, y rechaza tokens inválidos. El arnés conduce cinco nodos Go en CI. |
 | T4 envoltorios de fallos | Pasan `test_faults.py`, `test_filefaults.py` y `test_control.py`. Una caída antes del estado duro deja el voto sin escribir. |

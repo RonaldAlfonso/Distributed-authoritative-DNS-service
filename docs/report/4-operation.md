@@ -18,8 +18,8 @@ observado: la columna *ms* da el instante, en ms desde la primera solicitud; *fu
 | ms | fuente | nodo | qué ocurre |
 |---:|--------|------|------|
 | 0.0 | client | n0 | POST /v1/ops `trace-www`, firmado |
-| 1.0 | event | n0 | respondió: rechazado, `not_leader` |
-| 1.1 | audit | n0 | seq 16: POST /v1/ops recibe 421, rechazado, `not_leader` |
+| 1.0 | event | n0 | respondió: denegada, `not_leader` |
+| 1.1 | audit | n0 | seq 16: POST /v1/ops recibe 421, denegada, `not_leader` |
 | 5.4 | client | n0 | respuesta: 421 `{"code": "not_leader", "leader": "n1", "status": "refused"}` |
 | 5.4 | client | n1 | POST /v1/ops `trace-www` de nuevo, mismo ID |
 | 9.9 | event | n1 | añadida: índice 3, término 1, principal `root` |
@@ -43,7 +43,7 @@ Cada paso nombra los componentes de la sección 3 que actúan.
 cabeceras `X-P18-Key`, `X-P18-Time` y `X-P18-Signature` llevan un HMAC-SHA256 del método, la ruta, el tiempo, la clave y el SHA-256 del
 cuerpo.
 
-**2. El seguidor `n0` rechaza y nombra al líder (A4, A8, C4).** El punto de acceso comprueba la firma, que el tiempo diste menos de 300 s, que
+**2. El seguidor `n0` deniega y nombra al líder (A4, A8, C4).** El punto de acceso comprueba la firma, que el tiempo diste menos de 300 s, que
 la dirección no esté bloqueada y que `root` tenga `write` sobre `example.test.`. `Runtime.Admin` (A8) pasa la solicitud a la goroutine
 del bucle, única dueña del nodo, y esta al núcleo (C4), que responde `not_leader` con el líder `n1`. Antes de responder se escribe el
 registro de auditoría, encadenado por SHA-256. El 421 va firmado para que el cliente confíe en el nombre del líder.
@@ -74,7 +74,7 @@ aplicó hasta la confirmación anunciada, así que responde con aa y la direcci�
 viejo: es la desactualización acotada de la sección 1.
 
 **10. El reintento se responde, no se reaplica (C4, C5).** El líder encuentra `trace-www` en la tabla con el mismo principal y resumen
-y devuelve el resultado marcado `duplicate`, sin índice nuevo. El mismo ID con otro contenido se rechaza como `id_reused`.
+y devuelve el resultado marcado `duplicate`, sin índice nuevo. El mismo ID con otro contenido se deniega (Refused) como `id_reused`.
 
 **11. Cualquier nodo sabe qué fue de la escritura.** `GET /v1/ops/trace-www` en `n0` lee su copia de la tabla, que es estado
 replicado.

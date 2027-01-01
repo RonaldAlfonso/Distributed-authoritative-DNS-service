@@ -19,10 +19,10 @@ fallo, la tercera da ejemplos tomados de la biblioteca de fallos del curso y la 
 | **Fuera**: un nodo sale del grupo hasta que se recupera | **Caída** de un nodo | `docker kill`, `kill -9`, corte de corriente (F1, F2) | Deja de responder y vuelve desde sus archivos |
 | | **Parada**: el nodo se detiene a sí mismo | Falla el disco (`fail_after`), se rompe un invariante | El proceso sigue vivo e informa del motivo. DNS responde Stale y, tras W, SERVFAIL |
 | | **Rechazo** al arrancar | Archivos dañados (byte invertido, estado duro perdido, instantáneas dañadas) | Sale con código 1 y espera a un operador. Una cola truncada se repara |
-| | **Aislado**: fallan sus enlaces con los demás | Partición (F5, F6) | Los demás lo ven caído. DNS responde Stale y luego nada. No acepta escrituras |
-| | **Pausa**: el proceso está congelado | `SIGSTOP`, máquina virtual congelada (F3) | Deja de responder. Al reanudarse vuelve y, si era líder, renuncia |
+| | **Aislado**: fallan sus enlaces con los demás | Partición (F5, F6) | Los demás lo ven caído. DNS responde Stale y luego SERVFAIL. No acepta escrituras |
+| | **Pausa**: el proceso está congelado | `SIGSTOP`, máquina virtual congelada (F3) | Deja de responder. Al reanudarse vuelve; si era líder y entretanto se eligió otro (pausa de más de 1 s), pasa a seguidor. Un congelamiento del proceso entero tiene el límite de la sección 5.4 |
 | **Degradado**: el nodo sigue en el grupo | Disco o red **lentos**, pérdida, duplicación, retardo | `slow`, `loss`, `delay` (F3, F4, F9) | La replicación es más lenta y Raft reenvía. Un líder sin mayoría durante Q renuncia |
-| | **Deriva del reloj** dentro de la cota | `drift` de hasta 2 % | Nada, porque ningún temporizador se compara entre nodos |
+| | **Deriva del reloj** dentro de la cota | `drift` de hasta 2 % | Nada: la regla S + L + μ < E_min deja el margen μ para la deriva acotada |
 | | **Falla una goroutine** | Pánico de un trabajador DNS, un manejador HTTP o un emisor, o una conexión rota | Se recupera en el sitio (un SERVFAIL, una trama perdida, una conexión reabierta) y se reporta |
 | **Externo** al grupo | Falla un **cliente** | El cliente muere tras enviar una escritura (F8) | Nada. El cliente queda en Unknown hasta que pregunta |
 | | Falla una **herramienta** | `deploy.py` o el arnés mueren | Nada, porque no hay supervisor |
@@ -45,7 +45,7 @@ una mayoría que puede elegir líder, confirmar escrituras y mantener los leases
 2. **El DNS nunca responde datos viejos sin avisarlo (C7, C8).** Mientras falta un líder, un nodo no recibe leases y pasa de Fresh a Stale:
    sigue respondiendo, pero solo con datos de antigüedad acotada por W, y después deja de responder (Expired). Un cliente nunca recibe como
    actual un dato que no lo es.
-3. **Volver y reintentar es seguro (C4, C10).** Un nodo que vuelve se recupera desde su disco, empieza en Starting y no responde como Fresh
+3. **Volver y reintentar es seguro (C4, C10).** Un nodo que vuelve se recupera desde su disco, arranca en Stale o Expired y no responde como Fresh
    hasta ponerse al día con el líder y recibir un lease. Un cliente que no supo el resultado de una escritura la reenvía con el mismo ID, y
    la deduplicación replicada hace que se aplique una sola vez, aunque haya cambiado el líder.
 
@@ -80,14 +80,16 @@ columna da los escenarios y pruebas que lo ejercitan y la tercera, dónde se eje
 | P2, P4 | `tests/test_go_live.py`: aísla, sana, pausa, mata y reinicia nodos Go. `tests/test_livecluster.py` sobre Go: escrituras firmadas, reintentos, redirección, fallos de disco | **Go, procesos, en CI** |
 | P3 | SC-09a a SC-09e (archivos dañados); SC-13a (disco que falla); SC-15 (disco vacío); SC-07a a SC-07h (caída en cada punto de una escritura) | Py; **Go ×3 ([campaña](../testing/campaign.md))**; el almacenamiento Go reproduce byte a byte el de Python ante cortes y daños (CI) |
 | P4 | SC-05a, SC-05b, SC-05c [F5, F6, F7, F11] | Py; **Go ×3 ([campaña](../testing/campaign.md))** |
-| P5, P6 | SC-06 red con pérdidas [F4, F9]; SC-11a a SC-11c pausas [F3]; SC-13b disco lento [F3]; SC-90 fallos aleatorios | Py (SC-13b solo procesos); **Go ×3 ([campaña](../testing/campaign.md))**; **Go: 80 semillas de SC-90 en 3 y 5 nodos ([QA](../testing/qa.md))** |
+| P5, P6 | SC-06 red con pérdidas [F4, F9]; SC-11a a SC-11c pausas [F3] (SC-11c solo en el QA, 5 de 5); SC-13b disco lento [F3]; SC-90 fallos aleatorios | Py (SC-13b solo procesos); **Go ×3 ([campaña](../testing/campaign.md))**; **Go: 80 semillas de SC-90 en 3 y 5 nodos ([QA](../testing/qa.md))** |
 | P7 | SC-03 y SC-03b, reintento y respuesta perdida [F8, F9] | Py; **Go ×3 ([campaña](../testing/campaign.md))** |
 
 En cada pull request los escenarios pasan por el simulador (`tests/test_scenarios.py`; SC-12a, SC-12b, SC-13b y SC-16 solo en procesos)
 y seis por procesos Python (`tests/test_scenarios_live.py`); el resto se lanza a mano (`P18_LEVEL3=all`, `--node-command`). Todos
 comprueban los invariantes del simulador (un líder por término, ninguna entrada confirmada perdida, ningún ID con dos efectos, cada respuesta
 en el régimen de su nodo) y sus propias metas. Contra Go corren sin cambios 35 de 37 archivos
-(SC-07c y SC-07d solo en el simulador), y en las corridas del 2026-12-23 y 2026-12-30 ([resultados](../testing/results.md)) todos pasan.
+(SC-07c y SC-07d solo en el simulador). La corrida del 2026-12-23 ejecutó 34 y todos pasaron; la campaña del 2026-12-30 repitió cada uno
+tres veces y pasaron 101 de 102 (el fallo de SC-05a se explica en la sección 6.6) ([resultados](../testing/results.md)). SC-11c, añadido
+después, se comprobó en el QA (5 de 5).
 Hallazgos:
 - SC-13b y SC-11c reprodujeron el peligro del latido tardío: un nodo que procesa tarde un latido viejo cree tener un lease que ya venció.
   Un tic procesado antes que las tramas en espera, o
@@ -133,7 +135,7 @@ y los temporizadores de la sección 1.4 salvo W, que el escenario reduce a 5 s p
     PYTHONPATH=src python3 -m p18.adapters.scenario_cli --level 3 --node-command native/bin/p18-node \
         docs/testing/scenarios/sc-14b-leader-and-a-follower-crash-at-once.json
 
-**Fallo.** El arnés envía SIGKILL al líder y a un seguidor a la vez, a los 3001 ms, y los vuelve a arrancar sobre sus archivos a los 10 000 ms.
+**Fallo.** El arnés envía SIGKILL al líder y a un seguidor a la vez, a los 3001 ms, y los vuelve a arrancar sobre sus archivos a los 10 002 ms.
 
 **Evidencia.** Queda en `runs/<time>-sc-14b-...-L3-1/`: el historial de operaciones y consultas (`history.jsonl`), los eventos de cada nodo
 (`events-<node>.jsonl`), los fallos inyectados (`faults.jsonl`) y el veredicto (`verdict.json`). La corrida es del 2026-12-22; los tiempos
@@ -141,7 +143,7 @@ están en ms desde que el grupo quedó estable.
 
 **Carga.** Durante 20 s un cliente escribe dos veces por segundo (`load-N` pone `www.example.test.` en `10.1.0.N`; `pair-N` escribe
 dos nombres que deben verse juntos). Si no recibe respuesta, prueba otro nodo; si recibe 421, va al líder nombrado. Siempre usa el mismo ID. Cada nodo
-recibe diez consultas `www.example.test. A` por segundo.
+recibe diez rondas de consultas por segundo: en dos de cada tres, `www.example.test. A`; en la tercera, el SOA; y en todas, el par.
 
 ### Cronología
 
@@ -162,11 +164,11 @@ tercera columna indica que las respuestas DNS no cambian respecto de la fila ant
 | hacia 4100 | `n2` confirma el no-op del término 2 (índice 8); solo entonces acepta escrituras | `n2` pasa a Fresh a 4103; `n1` y `n3`, a 4302 |
 | 4266, 4294 | `load-8` llega a `n1` y `pair-7` a `n3`; ambos responden 421 y nombran a `n2` | |
 | 4522 a 4563 | `n2` acepta `pair-9`, `load-8`, `load-6` y `pair-7` (índices 9 a 12), cada una una vez con su ID original | `10.1.0.6` desde 4603 |
-| 4055 a 10000 | Tres nodos aceptan cada escritura, 2 por segundo | `n1`, `n2` y `n3` responden Fresh, 38 o 39 veces cada uno (una respuesta Stale en `n1` y otra en `n3` durante el cambio) |
+| 4055 a 10000 | Tres nodos aceptan cada escritura, 2 por segundo | `n1`, `n2` y `n3` responden Fresh, 38 veces cada uno (una respuesta Stale en `n1` y otra en `n3` durante el cambio) |
 | 10002 | **`n4` y `n0` arrancan sobre sus archivos**, recuperan registro, término y voto, y esperan | |
 | 10104 | Sus datos tienen 7 s, más que W (5 s): arrancan Expired | `n0`, `n4`: **SERVFAIL**, error extendido 24 |
 | 10153 | Reciben `AppendEntries` de `n2` (término 2); `n4` pasa a seguidor. `n2` les envía las entradas desde la 8 | |
-| 10301 | Están al día y tienen lease: convergen 192 ms tras el reinicio | `n0`, `n4`: Fresh, `10.1.0.20`, como los demás |
+| 10301 | Están al día y tienen lease. El estado ya mostraba la convergencia 192 ms tras el reinicio; esta es su primera respuesta DNS Fresh | `n0`, `n4`: Fresh, `10.1.0.20`, como los demás |
 | 10400 a 20000 | Cinco nodos, un líder, escrituras aceptadas | Todos responden Fresh, 64 veces cada uno |
 
 ### Respuestas recibidas por el cliente
@@ -188,12 +190,12 @@ nada sin respaldo:** los supervivientes respondieron Stale dentro de W (sección
   respuesta en el régimen de su nodo, ningún ID con dos efectos);
 - al menos 20 escrituras aceptadas (40);
 - un líder entre los supervivientes en menos de 3.5 s (1.1 s);
-- al menos 20 respuestas autoritativas por superviviente durante la caída (38 o 39);
+- al menos 20 respuestas autoritativas por superviviente durante la caída (38 cada uno);
 - los cinco Fresh y convergidos en menos de 8 s tras el reinicio (0.2 s).
 
 Todas las comprobaciones pasaron, y la predicción se cumplió en cada punto.
 
-**Incertidumbre restante.** El resultado detallado es de una corrida; las otras dos de la campaña y la prueba en contenedores confirman el
+**Incertidumbre restante.** El resultado detallado es de una corrida; las tres corridas de la campaña del 2026-12-30 y la prueba en contenedores confirman el
 resultado, no los tiempos exactos. Todos los procesos comparten una máquina, así que los retrasos de red son menores que entre máquinas. Y el
 caso no ejercita el congelamiento del proceso entero, cuyo límite se describe en la sección 5.4.
 

@@ -8,7 +8,7 @@ son archivos de este repositorio.
 ## 6.1 Modelo de replicación y de lectura
 
 El requisito pedía que todo nodo respondiera por toda zona, que un cambio aceptado no se perdiera y que el servicio tolerara dos caídas
-simultáneas. Elegimos Raft sobre un grupo fijo de cinco nodos, el mínimo que conserva una mayoría con dos nodos caídos. Las copias
+simultáneas. Elegimos Raft sobre un grupo fijo, de cinco nodos por defecto, el mínimo que conserva una mayoría con dos nodos caídos. Las copias
 asíncronas pierden cambios aceptados al promover una copia, y LWW o los CRDT no pueden proteger reglas como la del CNAME. El costo es
 que todas las escrituras pasan por un único líder y que la pertenencia es fija ([ADR 0001](../adr/0001-replication-and-failure-model.md)
 §3 y §5; #26).
@@ -26,7 +26,7 @@ La Fase 1 exigía Ray, que no tiene API oficial para Go, y la Fase 2 debía func
 red, disco, hilos ni reloj, y dejamos Ray en adaptadores; `tests/test_boundaries.py` vigila ese límite
 ([ADR 0002](../adr/0002-language-and-tooling.md); #22, #23). Costó escribir el núcleo dos veces, pero permitió que el paso a Go fuera
 una traducción comprobada: Go reproduce las entradas grabadas del nodo Python, entre ellas 86 148 llamadas de Raft y 9 814 consultas DNS
-([plan de la Fase 2](../phase2-plan.md) §2, §5; #122 a #140).
+(casos grabados en [`tests/golden/`](../../tests/golden/); #122 a #140).
 
 La comunicación entre nodos usa tramas propias sobre TCP, con longitud y MAC y una conexión por par, en lugar de gRPC, que ocultaría las
 conexiones y los reintentos. La primera medición de conmutación dio un p99 (el tiempo que no supera el 99 % de los casos) de 3.8 s: tras reiniciarse un par, la primera trama se perdía
@@ -35,11 +35,11 @@ en la conexión muerta, un error que Ray había ocultado. Comprobar la conexión
 
 El acceso administrativo usa un servidor HTTP propio. Con 16 escritores, un hilo por solicitud saturaba el bucle y el líder renunciaba;
 ahora hay 8 trabajadores, una cola de 32 y un 429 cuando se llena. En Go evitamos `net/http` porque crea goroutines sin límite y acepta
-cabeceras repetidas, que harían ambigua la firma (#103). Docker solo ejecuta los procesos: no se usan su resolución de nombres, su
+cabeceras repetidas, que harían ambigua la firma (decisión de Comunicación; [DS-03](../design/data-persistence-security.md) §7). Docker solo ejecuta los procesos: no se usan su resolución de nombres, su
 reinicio ni su comprobación de salud, de modo que todo fallo lo maneja nuestro código (#87, #89, #97; [operaciones](../operations.md)).
 
 Al unir las ramas apareció un problema que ninguna rama tenía por separado: la marca de fundador venía de Ray, y un grupo de procesos no
-elegía líder. La solución fue la opción `--bootstrap` en el primer arranque (#119, #144).
+elegía líder. La solución fue la opción `--bootstrap` en el primer arranque (#119).
 
 ## 6.3 Estado y reintentos
 
@@ -85,7 +85,7 @@ latencia mediana (p50) de escritura bajó de 105–167 ms a 12 ms (#104), y la c
 (#106).
 
 En la última semana, la revisión mostró que cada registro de auditoría, incluso de solicitudes rechazadas, hacía fsync y saturaba el
-disco del registro de Raft. Ahora solo las escrituras aceptadas hacen fsync y el resto se vuelve durable en menos de un segundo, en
+disco del registro de Raft. Ahora solo esperan al fsync las escrituras que el nodo tomó (aceptadas, rechazadas o desconocidas); las lecturas y las denegaciones se vuelven durables con el siguiente volcado, en
 segmentos de 64 MiB, como máximo 8 (#147, #149; [DS-03](../design/data-persistence-security.md) §8.5). La comparación con Ray mostró
 también escrituras más lentas en Go: 63 por segundo frente a 211. La causa era el disco, no el lenguaje: en macOS, `File.Sync` usa
 `F_FULLFSYNC` (3.96 ms frente a 0.05 ms). En DNS, Go responde con un p99 de 0.32 ms frente a 4.36 ms ([comparación](../testing/comparison.md); #152).
@@ -107,6 +107,6 @@ comprobar que una optimización no debilite otra garantía, conservar las corrid
 
 ## 6.7 Límites aceptados
 
-- Un proceso congelado puede renovar su lease con latidos acumulados; la cota exige retrasos menores de 480 ms ([sección 5](5-failures.md)).
+- Un proceso congelado puede renovar su lease con latidos acumulados ([sección 5.4](5-failures.md)). Aparte, la cota de C8 exige que un latido tarde menos de unos 480 ms ([sección 1.4](1-service.md)).
 - Una zona divergente responde SERVFAIL y no se repara sola ([semántica](../design/semantics.md)). La pertenencia es fija.
 - El tráfico entre nodos está autenticado pero no cifrado, y la auditoría no está firmada ([DS-03](../design/data-persistence-security.md) §8).
