@@ -29,7 +29,7 @@ entrada inválida como un valor de error, y si se rompe una invariante detiene e
 C5 y C7 son un componente del [mapa](../architecture/component-map.md) cada uno, con el código Go en dos paquetes. Las pruebas de Python
 citadas (`tests/test_zonestate.py`, `tests/test_resolver.py`, …) tienen sus versiones portadas en `native/internal/<package>/*_test.go`
 (por ejemplo `internal/zone/zonestate_test.go`, `internal/resolver/resolver_test.go`, `internal/dnsserver/server_test.go`), y ambas
-reproducen `tests/golden/`.
+reproducen `tests/golden/`: casos grabados del nodo Python, con la entrada y la salida esperada byte a byte.
 
 **Cómo encajan.** La figura muestra un nodo por dentro. Una consulta DNS nunca entra al bucle: A1 y C3 leen la vista que el bucle
 publica. Una escritura sí entra: A4 comprueba firma y permiso, y en el bucle Raft la replica y la guarda en disco.
@@ -103,7 +103,9 @@ sequenceDiagram
 
 C1 traduce entre los bytes que viajan por la red y los mensajes DNS que usa el resto del servicio, y calcula las formas canónicas
 de los hashes y las comparaciones. Corre en cada nodo, y lo usan tanto el resolvedor como la máquina de estados. Como lee bytes de
-cualquier origen, nunca entra en pánico: acota sus bucles y devuelve los errores como valores.
+cualquier origen, nunca entra en pánico (el error fatal de Go, que detendría el proceso): acota sus bucles y devuelve los errores como valores.
+Un nombre DNS se compone de **etiquetas** (`www`, `example`, `test`), y la **compresión de nombres** sustituye un sufijo repetido por un puntero
+a su primera aparición en el mensaje.
 
 | Campo | |
 |-------|-|
@@ -121,7 +123,8 @@ cualquier origen, nunca entra en pánico: acota sus bucles y devuelve los errore
 
 C2 representa cada zona como un valor inmutable, con sus reglas de validez y su hash. Corre en cada nodo: el bucle construye las
 zonas y el resolvedor las lee. Al ser inmutable, se lee sin cerrojo, y su hash aditivo es tan barato de recalcular que viaja en cada
-latido.
+latido. El **ápice** es el nombre raíz de la zona (`example.test.`); el **propietario** de un registro es el nombre al que pertenece; y los
+**rdata** son sus datos (una dirección, un nombre de destino, un texto).
 
 | Campo | |
 |-------|-|
@@ -136,6 +139,11 @@ latido.
 | **Fallo propio / de una dependencia** | Una regla violada es un valor con código, que produce el mismo Rejected en todos los nodos. |
 
 ## C3 resolvedor (`internal/resolver`)
+
+C3 es nuestro módulo que calcula la respuesta a una consulta; no es un resolvedor recursivo como el de la sección 1. Además de los códigos
+de la sección 1, usa FORMERR (consulta mal formada), NOTIMP (operación no implementada) y BADVERS (versión de EDNS no soportada). Una
+respuesta NOERROR sin datos, porque el nombre existe pero no tiene ese tipo, se llama NODATA; la bandera TC indica que la respuesta no cabía en
+UDP y el cliente debe repetirla por TCP.
 
 **Qué responde un nodo según su régimen.** Un nodo pasa a Stale si deja de oír a un líder listo, y a Expired si eso dura más de W.
 Vuelve a Fresh al recibir un lease y aplicar lo anunciado.
@@ -183,7 +191,7 @@ comprobó que Go se comporta igual que Python.
 | **Responsabilidad** | Es la función de eventos a acciones que une Raft, estado, almacén y tramas. Acepta escrituras, calcula el régimen, publica la vista, compara hashes y toma instantáneas. |
 | **Ubicación** | Corre en cada nodo, solo en el bucle. |
 | **Entradas → salidas** | Tic, trama, lote administrativo, lectura, instantánea lista → tramas, respuestas, vista, instantánea, detenerse |
-| **Estado propio** | Raft y la máquina de estados, las solicitudes en espera, las zonas divergentes, el cubo de fichas de escritura y la última hora en que estuvo al día. |
+| **Estado propio** | Raft y la máquina de estados, las solicitudes en espera, las zonas divergentes, el cubo de fichas (limitador de tasa) de escritura y la última hora en que estuvo al día. |
 | **Dependencias** | C5, C6, C7 operaciones y C8. Usa el reloj, la aleatoriedad y el disco solo como puertos. |
 | **Protocolo** | Solo escribe un líder que confirmó una entrada de su término. Un ID ya visto devuelve el resultado registrado. Un lote cuenta como una escritura y una trama por par. |
 | **Cómo decide** | **Al día:** un seguidor lo está hasta que vence su lease, si aplicó lo anunciado; el líder, mientras una mayoría lo haya confirmado dentro de S. **Unknown:** si pierde el liderazgo o no aplica en 5 s. **Instantánea:** cada 1 000 entradas. |
@@ -213,12 +221,12 @@ stateDiagram-v2
 > `if_version`) y dos fallos a la vez.
 >
 > - **Hace falta consenso.** Una escritura condicional (`if_version`) es un compare-and-set, y eso no se puede construir sin consenso. Quedan fuera
->   LWW, los CRDT y los quórums sin líder al estilo Dynamo, que solo ofrecen lectura y escritura.
+>   LWW (*last writer wins*, gana la última escritura), los CRDT y los quórums sin líder al estilo Dynamo, que solo ofrecen lectura y escritura.
 > - **Mayoría, no copias.** Con 2f+1 = 5 nodos, una escritura confirmada sobrevive a dos caídas. Un número par no añade tolerancia: 4 nodos aguantan una caída, como 3; por eso el grupo es impar. Un primario con copias asíncronas pierde lo
 >   aceptado al promover una copia. La replicación en cadena necesita alguien que decida la cadena, y ese alguien ya necesita consenso.
 > - **Su costo no nos afecta.** Toda escritura pasa por el líder, pero las escrituras son raras. Las consultas no pasan por Raft: cada nodo responde
 >   desde su copia, según su régimen.
-> - **Raft y no VR o Multi-Paxos.** Resuelven lo mismo. Raft tiene publicado completo lo que necesitábamos (elección, instantáneas, Pre-Vote) y
+> - **Raft y no VR (*Viewstamped Replication*) o Multi-Paxos.** Resuelven lo mismo. Raft tiene publicado completo lo que necesitábamos (elección, instantáneas, Pre-Vote) y
 >   separa la elección de la replicación, así que el simulador comprobó cada invariante por separado.
 > - **Frente a CAP.** Las escrituras eligen consistencia: sin mayoría no se escribe. Las lecturas eligen disponibilidad con un retraso acotado:
 >   Stale durante W, después SERVFAIL.
@@ -264,7 +272,7 @@ mismos.
 | **Entradas → salidas** | Entrada → resultado (applied, no_change, rechazo o el de un duplicado). Estado → instantánea en JSON canónico, idéntica en todos los nodos. |
 | **Estado propio** | Las zonas (máximo 64) y los últimos 100 000 IDs, por índice del registro. |
 | **Dependencias** | C1, C2, C7 operaciones y JSON canónico. |
-| **Protocolo** | Una entrada lleva ID, principal, hora y operación normalizada. La versión de una zona es el índice de su último cambio, y el serial del SOA es ese índice módulo 2^32. |
+| **Protocolo** | Una entrada lleva ID, principal (la identidad autenticada del administrador), hora y operación normalizada. La versión de una zona es el índice de su último cambio, y el serial del SOA es ese índice módulo 2^32. |
 | **Cómo decide** | Solo usa la entrada y el estado. Un lote se aplica entero o no se aplica. Un ID repetido con la misma operación devuelve el primer resultado, y con otra, `id_reused`. Un defecto al aplicar da `internal_error` en todos los nodos. |
 | **Por qué** | Por determinismo, las mismas entradas producen las mismas zonas. Se olvida por índice y no por reloj para que todos olviden los mismos IDs. |
 | **Fallo propio / de una dependencia** | Una entrada fuera de orden detiene el nodo. Las entradas o instantáneas dañadas se rechazan, y una instantánea se valida entera antes de usarse. |
@@ -410,7 +418,7 @@ escribir.
 | **Entradas → salidas** | Registro → línea con hora. Fallo → evento `error`. |
 | **Estado propio** | El archivo, su tamaño y los conteos. |
 | **Dependencias** | El disco. |
-| **Protocolo** | Un JSON por línea. El juez de escenarios sigue cada operación por su ID. |
+| **Protocolo** | Un JSON por línea. El juez de escenarios (la parte del arnés que lee los eventos y da el veredicto) sigue cada operación por su ID. |
 | **Cómo decide** | Rota a `.1` antes de 64 MiB y emite como máximo 20 eventos de error por segundo. |
 | **Por qué** | Los eventos son la evidencia de una corrida, pero nunca deben frenar al nodo. |
 | **Fallo propio / de una dependencia** | Nunca falla: lo que no logra escribir se cuenta. |
@@ -494,6 +502,8 @@ hace repetible cada corrida. Llegan a donde un proxy no llega: el disco y el rel
 La tabla siguiente reúne la prueba de que cada componente hace lo que dice su perfil. Cada fila es un componente, en el
 mismo orden que los perfiles, y la columna Evidencia resume las pruebas y sus cifras. Gran parte de la evidencia compara Go con Python:
 cuando una fila dice que ambos dan lo mismo, el paquete Go reproduce, byte a byte, los casos grabados del nodo Python en `tests/golden/`.
+Una **mutación** es un defecto introducido a propósito en el código: que una prueba la detecte muestra que la prueba sirve. El *fuzzing*
+prueba con entradas aleatorias masivas, y el detector de carreras de Go señala accesos concurrentes a memoria sin sincronizar.
 
 | Componente | Evidencia |
 |------------|-----------|

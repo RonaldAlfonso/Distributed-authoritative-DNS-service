@@ -45,14 +45,18 @@ llegar a él. Solo DNS y administración se publican en el anfitrión; el puerto
 | Claves | `/keys`, solo lectura, modo 0600 | solo el nodo |
 
 Los nodos no comparten memoria ni disco: cada uno es un proceso en su contenedor, con su propio directorio, y solo se comunican por la red. En
-ese directorio, `meta` indica que el nodo ya se inicializó y `hint` guarda el último índice confirmado que conoció. Los pares se indican por línea
+ese directorio, el **estado duro** es el término y el voto, que Raft guarda en disco antes de responder; `meta` indica que el nodo ya se inicializó y `hint` guarda el último índice confirmado que conoció. Los pares se indican por línea
 de comandos (`--peer n2=172.x.y.11:7000`), sin nombres de Docker. Entre ellos viajan **tramas**: los mensajes de Raft, cada uno autenticado con un
 MAC (código de autenticación de mensajes HMAC-SHA256) calculado con la clave del clúster. Un nodo sabe qué pares están vivos por las tramas que
 recibe de ellos.
 
 ## 2.2 Estructura interna de un nodo
 
-`p18-node` es un binario estático de Go que solo usa la biblioteca estándar; la imagen consiste en ese binario (unos 6 MB). Una sola goroutine posee la lógica; las demás se comunican con ella por colas acotadas.
+`p18-node` es un binario estático de Go que solo usa la biblioteca estándar; la imagen consiste en ese binario (unos 6 MB). El código se
+organiza en paquetes (los módulos de Go) y se ejecuta en goroutines, los hilos ligeros de Go. El **núcleo** es la lógica del servicio (Raft,
+zonas, operaciones) y no hace entrada ni salida. El **bucle** es la única goroutine que lo ejecuta; las demás se comunican con ella por colas
+acotadas. Tras cada evento, el bucle publica una **vista**: una copia inmutable de las zonas y del régimen, de la que el servidor DNS responde
+sin esperar al bucle.
 
 El diagrama muestra un nodo por dentro: por dónde entran las tramas de los pares, las solicitudes administrativas y las consultas DNS, las colas
 que las separan del bucle y lo que el bucle produce.
@@ -96,19 +100,22 @@ el servidor DNS responde sin pasar por él.
 **La lógica es una función pura.** El núcleo (`internal/node`) recibe un evento y devuelve acciones; no tiene reloj, sockets, goroutines ni disco. `native/boundary_test.go`
 falla si el núcleo importa `net`, `os`, `time`, `sync` o un adaptador. Por eso pudimos comparar Go y Python evento por evento (sección 3).
 
-**La vista aísla al DNS.** Tras cada evento el bucle publica una vista inmutable (zonas, hasta cuándo está al día, zonas divergentes). DNS la lee por un puntero atómico, sin cerrojo.
+**La vista aísla al DNS.** La vista lleva las zonas, hasta cuándo está al día el nodo y las zonas divergentes. DNS la lee por un puntero atómico, sin cerrojo.
 
 ## 2.3 Canales de comunicación
 
 Un nodo se comunica por cinco canales. Cada fila de la tabla es un canal, con su origen y destino, el protocolo, la forma de autenticación y
-los límites que lo acotan. Todos los canales tienen límites explícitos; el último solo existe en las pruebas.
+los límites que lo acotan. Todos los canales tienen límites explícitos; el último solo existe en las pruebas. El **JSON canónico** es una
+codificación única de cada valor (claves ordenadas, sin espacios), de modo que un mismo mensaje da siempre los mismos bytes y su firma no depende
+de quién lo escribió. `FileStore` es la interfaz que el núcleo define para el disco y que un adaptador implementa. El **arnés** es el programa
+de pruebas en Python que arranca los nodos, inyecta fallos y comprueba las metas de cada escenario.
 
 | Origen y destino | Protocolo | Autenticación | Acotado por |
 |-----------|----------|----------------|------------|
 | Cliente DNS a cualquier nodo | DNS UDP/TCP (RFC 1035, EDNS mínimo) | ninguna (datos públicos) | 1 024 datagramas en cola; 150 conexiones TCP, 16 por dirección; plazo de 2 s hasta el primer byte y 10 s de inactividad |
 | Administrador al líder (a cualquier nodo para lecturas) | HTTP/1.0 y JSON | HMAC-SHA256 (±300 s), permisos por zona, respuesta firmada | 8 trabajadores, 32 por dirección (el exceso recibe 429); cuerpo 256 KiB; 100 escrituras/s; bloqueo tras 20 fallos |
 | Nodo a nodo | Tramas `P18N` (JSON canónico) sobre TCP | MAC con la clave del clúster, verificada antes del núcleo | 1 MiB por trama; 64 por par; 1024 en el inbox |
-| Nodo a su disco | puerto `FileStore` | CRC-32 en registros, SHA-256 en instantáneas | segmentos de 8 MiB, dos instantáneas |
+| Nodo a su disco | interfaz `FileStore` | CRC-32 en registros, SHA-256 en instantáneas | segmentos de 8 MiB, dos instantáneas |
 | Arnés de pruebas al nodo | canal de control, JSON por línea | token privado, tiempo constante | solo con `--faults --control` |
 
 El modelo de confianza se deduce de la tabla. Los clientes DNS son anónimos: leen datos públicos y no pueden cambiar nada. Un administrador
@@ -126,7 +133,7 @@ la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre pa
 |----------------------------|---------------|-----|-----|
 | **Iniciar un proceso de nodo** | `.options(name).remote(spec)` | `p18-node` (A7), vía `deploy.py` o el arnés | Se recupera de su directorio y anuncia en su salida que arrancó; sale con 0, 1 o 2 |
 | **Reiniciar un nodo muerto** | `max_restarts=-1` | Nadie, a propósito (`deploy start`) | Un bucle de reinicios ocultaría errores |
-| **Distinguir un reinicio de un primer inicio** | `was_current_actor_reconstructed` | `meta` del nodo; `--bootstrap` solo en el primer `up` | Un nodo sin archivos no vota hasta ponerse al día (DS-03 6.5) |
+| **Distinguir un reinicio de un primer inicio** | `was_current_actor_reconstructed` | `meta` del nodo; `--bootstrap` (marca a los nodos fundadores, que forman el grupo desde cero) solo en el primer `up` | Un nodo sin archivos no vota hasta ponerse al día (DS-03 6.5) |
 | **Encontrar un par** | `ray.get_actor` | `--peer ID=HOST:PORT` (A10) | Pertenencia estática: basta para 3 a 9 nodos |
 | **Transportar las tramas** | gRPC de Ray | Nuestro TCP (A9) | Una conexión por par, un reenvío por cada conexión nueva y un reintento cada 0.25 s |
 | **Confiar en el canal** | Token de Ray, tramas sin firmar | La clave del clúster | HMAC-SHA256 por trama |
@@ -142,14 +149,14 @@ la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre pa
 
 ## 2.5 Componentes y responsables
 
-La tabla asigna cada componente a una capa, a su paquete de Go y al carril de trabajo del equipo que lo construyó (A o B). El núcleo (C1 a
+La tabla asigna cada componente a una capa, a su paquete de Go y al carril de trabajo que lo construyó (A o B; cada carril es la parte del trabajo que llevó un integrante del equipo). El núcleo (C1 a
 C8) es puro y no hace E/S; los adaptadores (A) lo conectan con la red, el disco y el proceso. Una celda vacía en la columna Capa indica que la
 fila pertenece a la misma capa que la anterior.
 
 | Capa | Componentes | Paquete de Go | Carril |
 |-------|------------|------------|------|
 | Núcleo (puro, sin E/S) | C1 nombres, códec, formas canónicas | `internal/dns` | B |
-| | C2 modelo de zona y hash; archivos maestros y estados de zona | `internal/zone` | B; archivos maestros A |
+| | C2 modelo de zona y hash; archivos maestros (el formato de texto estándar de una zona) y estados de zona | `internal/zone` | B; archivos maestros A |
 | | C3 resolvedor | `internal/resolver` | A |
 | | C4 nodo | `internal/node` | B |
 | | C5 Raft; estado replicado y deduplicación | `internal/raft`, `internal/state` | B |

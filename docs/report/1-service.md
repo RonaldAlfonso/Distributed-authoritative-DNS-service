@@ -3,11 +3,13 @@
 El DNS (*Domain Name System*) traduce nombres como `www.example.test` en datos que una máquina puede usar: direcciones IP (registros A y
 AAAA), alias (CNAME), servidores de correo (MX), servidores de nombres (NS) o texto (TXT). Los nombres se agrupan en **zonas**, cada una con
 los nombres que cuelgan de un dominio. Un servidor **autoritativo** es la fuente oficial de una zona: no pregunta a otros servidores, sino que
-responde con los datos que guarda y lo indica con la bandera AA. Cuando un cliente necesita un nombre de la zona, su resolvedor termina
-preguntándole a él. Cada zona tiene un registro **SOA** (*Start of Authority*) que la identifica y lleva su número de **serie**, que aumenta con
+responde con los datos que guarda y lo indica con la bandera AA. Cuando un cliente necesita un nombre de la zona, su **resolvedor** (el
+programa que busca el nombre preguntando a los servidores) termina preguntándole a él. Los registros de un mismo nombre y tipo forman un
+**conjunto de registros**, que se consulta y se cambia como una unidad. Cada zona tiene un registro **SOA** (*Start of Authority*) que la identifica y lleva su número de **serie**, que aumenta con
 cada versión de la zona; el SOA dice también cuánto tiempo puede un resolvedor recordar que un nombre no existe. Toda respuesta DNS lleva un
 código: NOERROR (hay respuesta, aunque puede venir vacía), NXDOMAIN (el nombre no existe en la zona), SERVFAIL (el servidor no puede responder
-en este momento) o REFUSED (el servidor se niega a responder).
+en este momento) o REFUSED (el servidor se niega a responder). La extensión EDNS permite respuestas UDP de más de 512 octetos y **errores
+extendidos** (RFC 8914): un número que explica la causa, como 14 (*aún no listo*), 20 (*no autoritativo*) o 24 (*datos no válidos*).
 
 Si ese servidor es una sola máquina, su caída deja sin respuesta todos los nombres de la zona, y la pérdida de su disco borra la zona. El
 objetivo del proyecto es un servicio autoritativo repartido en varios nodos que siga respondiendo consultas aunque fallen dos nodos
@@ -17,14 +19,24 @@ un nodo no puede asegurar que sus datos están al día, en lugar de responder co
 Para lograrlo, los nodos mantienen un registro replicado de cambios mediante el algoritmo de consenso Raft. La sección 1.1 resume cómo funciona
 y la [sección 3](3-components.md#c5-raft-internalraft) explica por qué lo elegimos frente a otras opciones.
 
+El proyecto tuvo dos fases. En la Fase 1 construimos un prototipo en Python sobre Ray, un marco para ejecutar actores distribuidos que el
+curso pedía usar; en la Fase 2, la de este informe, el servicio se reescribió en Go sin Ray.
+
 El resto de esta sección resume el [contrato de comportamiento](../architecture/behavioral-contract.md): clientes, operaciones y resultados
 prometidos. El contrato se congeló al cerrar la Fase 1 y se actualizó el 31 de diciembre de 2026, por su propio control de cambios (sección 9), para el
 servicio en Go: admite grupos de hasta 9 nodos, conexiones TCP de DNS más amplias y un archivo de auditoría acotado, y su sección 7.1 describe
-ya el transporte de Go en lugar del de Ray. Ninguna de las garantías C1 a C13 cambió, y el servicio en Go las cumple igual que el prototipo con Ray. A lo largo del informe, los códigos remiten a documentos del repositorio público: DS-02 a la
+ya el transporte de Go en lugar del de Ray. Ninguna de las garantías C1 a C13 cambió, y el servicio en Go las cumple igual que el prototipo con Ray.
+
+A lo largo del informe, los códigos remiten a documentos del repositorio público: DS-02 a la
 [semántica](../design/semantics.md) y DS-03 a los [datos, persistencia y seguridad](../design/data-persistence-security.md); INV-x a los
 [invariantes](../testing/test-plan.md#6-invariants) que comprueba el simulador; Fx al
-[catálogo de fallos](../adr/0001-replication-and-failure-model.md#51-assumed-failures); y SC-xx a los
-[escenarios de prueba](../testing/scenarios/README.md).
+[catálogo de fallos](../adr/0001-replication-and-failure-model.md#51-assumed-failures); SC-xx a los
+[escenarios de prueba](../testing/scenarios/README.md); Rx a los [requisitos](../requirements/requirements-and-scope.md); DNS-xx y SEC-xx a
+casos del [plan de pruebas](../testing/test-plan.md) y EXP-x a sus experimentos de medición; y #n a un pull request.
+El **simulador** es un
+programa en Python que ejecuta el núcleo de varios nodos con red, reloj y fallos simulados a partir de una semilla, de modo que cada corrida se
+repite igual (nivel 2); el nivel 3 ejecuta los mismos escenarios con procesos reales. CI es la integración continua de GitHub, que ejecuta las
+pruebas en cada cambio.
 
 ## 1.1 Descripción general
 
@@ -44,11 +56,12 @@ puede considerarse al día. Las secciones 2 y 3 describen cómo se implementa ca
 
 El servicio tiene tres tipos de cliente. Un resolvedor (p. ej. `dig`) consulta registros A, AAAA, CNAME, MX, NS, TXT, SOA o ANY por DNS sobre
 UDP o TCP, en cualquier nodo (puerto 5353). Un administrador crea o borra zonas y conjuntos de registros, o envía un lote atómico de hasta 100
-cambios, por HTTP/1.0 con JSON firmado con HMAC-SHA256, dirigido al líder (puerto 8800); por la misma interfaz, en cualquier nodo, lee una
-operación por ID y lista o lee zonas y versiones. Un operador usa también esa interfaz, en cualquier nodo y régimen, para leer el rol, el
+cambios, por HTTP/1.0 con JSON firmado con HMAC-SHA256 (un código calculado con una clave secreta que comparten el administrador y el servicio), dirigido al líder (puerto 8800); por la misma interfaz, en cualquier nodo, lee una
+operación por ID y lista o lee zonas y versiones. Un operador usa también esa interfaz, en cualquier nodo y en cualquier estado, para leer el rol, el
 régimen, los índices, las zonas y las métricas.
 
-Cada escritura lleva un **ID de operación** (1 a 64 caracteres, p. ej. un UUID) y opcionalmente `if_version`. La versión de una zona es el índice
+Cada escritura lleva un **ID de operación** (1 a 64 caracteres, p. ej. un UUID) y opcionalmente `if_version`: si se indica, el cambio solo se aplica si la zona sigue en esa versión, y si
+no, se rechaza. La versión de una zona es el índice
 en el registro de su último cambio; de ella sale el serial del SOA, igual en todos los nodos. Cada nodo recuerda el resultado de los últimos
 100 000 IDs, de modo que un reintento con el mismo ID devuelve el primer resultado en lugar de repetir el cambio (deduplicación).
 
@@ -76,10 +89,11 @@ datos; Starting y Expired devuelven SERVFAIL.
 | Stale | Fue fresco por última vez hace menos de W (30 s) | Última versión aplicada, con AA |
 | Expired | Lleva más de W sin ser fresco, o el hash de una zona es erróneo | SERVFAIL (error extendido 24) |
 
-Cada nodo calcula su régimen con lo que oye. Un seguidor es Fresh mientras su lease está vigente y ha aplicado todo lo que anunció el líder; el
+Cada nodo calcula además un resumen (hash SHA-256) de cada zona y lo compara con el que anuncia el líder en sus latidos; si no coinciden, la
+zona es **divergente** y el nodo responde SERVFAIL para ella. Cada nodo calcula su régimen con lo que oye. Un seguidor es Fresh mientras su lease está vigente y ha aplicado todo lo que anunció el líder; el
 líder lo es mientras una mayoría le respondió en los últimos S = 300 ms. En otro caso el nodo está Stale, hasta que pasa W desde la última vez que
 fue fresco; entonces pasa a Expired. Ese instante se guarda en disco, de modo que reiniciar no alarga W. Un nodo que vuelve tras un fallo arranca
-en Starting, comprueba sus archivos, recupera término, voto, registro e instantánea, y entra en Stale o Expired según ese instante. El líder le
+en Starting, comprueba sus archivos, recupera término, voto, registro e instantánea (una copia del estado aplicado que permite descartar la parte antigua del registro), y entra en Stale o Expired según ese instante. El líder le
 envía las entradas que le faltan (o una instantánea, si ya las descartó) y, cuando las aplica y recibe un lease, el nodo pasa a Fresh.
 
 Una consulta está **fuera de zona** cuando el nombre no pertenece a ninguna de las zonas que aloja el servicio, por ejemplo `www.google.com`: el
@@ -128,6 +142,7 @@ comprueba `GoDockerDeploymentTest`, de `tests/test_deploy.py`, en CI ("Five Go c
 
 ## 1.6 Fuera del alcance
 
-No prometemos lecturas linealizables (C8 da la cota), escrituras sin mayoría ni cambios del grupo en ejecución. Tampoco recursión, DNSSEC,
-delegación, comodines, transferencias o DNS UPDATE, ni defensa ante un nodo que miente o un disco que confirma sin escribir. Los límites conocidos
+No prometemos lecturas linealizables (C8 da la cota), escrituras sin mayoría ni cambios del grupo en ejecución. Tampoco recursión (buscar la respuesta en
+otros servidores), DNSSEC (firmas criptográficas de los registros), delegación de subzonas a otros servidores, comodines (`*.zona`),
+transferencias de zona entre servidores o DNS UPDATE (cambios por el propio protocolo DNS), ni defensa ante un nodo que miente o un disco que confirma sin escribir. Los límites conocidos
 están en la sección 7.1 del contrato.

@@ -71,7 +71,7 @@ DNS leen sin bloqueos (`applied`, 17.4 ms). Los 7.5 ms desde `appended` son dos 
 **9. Los seguidores aplican y el DNS responde (C5, C4, A1, C3).** Los seguidores conocen la confirmación por el siguiente latido
 (cada 100 ms), que llegó 56 ms después, y aplican a 73.8 ms. El `dig` en `n0` es Fresh: tiene un lease (arrendamiento) y
 aplicó hasta la confirmación anunciada, así que responde con aa y la dirección nueva. Entre 24.3 y 73.8 ms `n0` respondía el dato
-viejo: es la obsolescencia acotada de la sección 1.
+viejo: es la desactualización acotada de la sección 1.
 
 **10. El reintento se responde, no se reaplica (C4, C5).** El líder encuentra `trace-www` en la tabla con el mismo principal y resumen
 y devuelve el resultado marcado `duplicate`, sin índice nuevo. El mismo ID con otro contenido se rechaza como `id_reused`.

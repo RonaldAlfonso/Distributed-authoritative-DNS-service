@@ -14,7 +14,7 @@ que todas las escrituras pasan por un único líder y que la pertenencia es fija
 §3 y §5; #26).
 
 Al principio pensamos que un nodo solo debía responder si podía probar que estaba al día. Eso habría detenido el DNS entre 1 y 2 s en
-cada elección, mientras que BIND, por ejemplo, responde hasta el EXPIRE de la zona (#17). Por eso definimos tres regímenes: Fresh con un
+cada elección, mientras que BIND, el servidor DNS más usado, responde hasta que vence el campo EXPIRE del SOA de la zona, que suele ser de semanas (#17). Por eso definimos tres regímenes: Fresh con un
 lease del líder, Stale durante una ventana W, y Expired después, con SERVFAIL y el error extendido 24. W es al menos el triple de la
 elección más larga, y el último instante al día se guarda en disco para que un reinicio no alargue la ventana. El costo es que una
 minoría particionada puede leer datos con hasta W de antigüedad ([ADR 0001](../adr/0001-replication-and-failure-model.md) §4.5;
@@ -29,7 +29,7 @@ una traducción comprobada: Go reproduce las entradas grabadas del nodo Python, 
 ([plan de la Fase 2](../phase2-plan.md) §2, §5; #122 a #140).
 
 La comunicación entre nodos usa tramas propias sobre TCP, con longitud y MAC y una conexión por par, en lugar de gRPC, que ocultaría las
-conexiones y los reintentos. La primera medición de conmutación dio un p99 de 3.8 s: tras reiniciarse un par, la primera trama se perdía
+conexiones y los reintentos. La primera medición de conmutación dio un p99 (el tiempo que no supera el 99 % de los casos) de 3.8 s: tras reiniciarse un par, la primera trama se perdía
 en la conexión muerta, un error que Ray había ocultado. Comprobar la conexión antes de escribir redujo el p99 a 1.85 s (#85, #92;
 [resultados](../testing/results.md), notas del 2026-11-24).
 
@@ -53,7 +53,7 @@ semillas. Ahora un nodo sin archivos se está *uniendo* y no vota hasta ponerse 
 Una llamada fallida podía haber escrito de todos modos: con los reintentos de Ray, la escritura se aplicó dos veces en 100 de 100 casos.
 De ahí salen el resultado *Unknown* y el ID de operación, deduplicado en el estado replicado, que permite reintentar desde cualquier nodo
 y obtener el resultado original ([experimento inicial](../architecture/initial-experiment.md) §4.1, §5, §6; #105). Por la misma razón,
-un plazo agotado ya no responde 404, que invitaba a reenviar con otro ID, sino 503 con `Retry-After` (#107, #110).
+un plazo agotado ya no responde 404, que invitaba a reenviar con otro ID, sino 503 con `Retry-After`, la cabecera HTTP que indica cuándo reintentar (#107, #110).
 
 Optimizar el rendimiento puso en riesgo esta garantía. A 587 escrituras/s, la tabla de 100 000 IDs cubre 170 s, pero una solicitud
 firmada es válida durante 600 s, así que una repetición tardía podía aplicarse dos veces. Limitamos las escrituras a 100 por segundo, con
@@ -81,7 +81,7 @@ por vuelta; ahora procesa antes del tic toda trama ya llegada, y SC-11c lo prueb
 La primera auditoría, con 400 semillas, no rompió la replicación, pero sí encontró seis formas de detener un nodo desde fuera, como un
 registro TXT gigante o el cálculo completo del hash de zona (120 ms con 9 000 registros). Añadimos límites, un hash incremental y una
 deduplicación sin reloj de las últimas 100 000 operaciones, siempre con una prueba que reproducía el fallo antes de corregirlo. La
-latencia p50 de escritura bajó de 105–167 ms a 12 ms (#104), y la confirmación en grupo llevó 16 escritores de 173 a 587 escrituras/s
+latencia mediana (p50) de escritura bajó de 105–167 ms a 12 ms (#104), y la confirmación en grupo llevó 16 escritores de 173 a 587 escrituras/s
 (#106).
 
 En la última semana, la revisión mostró que cada registro de auditoría, incluso de solicitudes rechazadas, hacía fsync y saturaba el
