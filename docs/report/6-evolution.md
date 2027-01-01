@@ -95,7 +95,11 @@ también escrituras más lentas en Go: 63 por segundo frente a 211. La causa era
 Las mediciones también fallaron: EXP-1 y EXP-7 clasificaban mal algunos resultados, y un disco lleno y la falta de memoria arruinaron
 varias corridas. Decidimos no borrar ninguna corrida fallida, sino anotarla y repetirla ([resultados](../testing/results.md); #76). En la
 campaña final, SC-05a falló una vez de 102 sin romper ningún invariante: su ventana de 100 ms era menor que el muestreo de 103 ms.
-Ampliamos el final de la ventana, no la cota inicial, y pasó 10 de 10 veces (#152). El QA encontró además que el juez no tenía en cuenta
+Ampliamos el final de la ventana, no la cota inicial, y pasó 10 de 10 veces (#152). SC-12a y SC-12b fallaban contra Go, pero fallaban
+igual con Python: el error estaba en los escenarios, no en el servicio. SC-12a exigía que el nodo rechazara consultas bajo carga, pero el
+nodo respondía unas 120 000 en 4 s y no llegaba a saturarse. SC-12b enviaba solicitudes sin firmar, que cuentan como fallos de
+autenticación, y acababa bloqueando la dirección 127.0.0.1 desde la que trabaja el propio arnés. Los
+corregimos en el #144: SC-12a ya no exige rechazos, y SC-12b va firmado y recibe 429. El QA encontró además que el juez no tenía en cuenta
 los relojes ralentizados al medir W; ahora los considera (#153).
 
 De todo esto sacamos cinco reglas de trabajo: escribir la predicción antes de medir, esperar los fallos en los bordes y no en el núcleo,

@@ -31,8 +31,25 @@ Un fallo en la goroutine del bucle se convierte en una **Parada**, de la clase F
 
 ## 5.2 Cobertura de cada par de componentes
 
-**Cada fallo individual saca del grupo a lo sumo un nodo.** Un par saca a lo sumo dos de cinco y quedan tres: una mayoría que elige
-líder, confirma escrituras y mantiene los leases de quienes responden DNS. Los pares posibles se reúnen en siete grupos, P1 a P7,
+**Por qué el servicio sobrevive a dos fallos.** El argumento tiene un punto de partida y tres razones.
+
+El punto de partida es que **cada fallo individual saca del grupo a lo sumo un nodo**. Los nodos no comparten nada: cada uno tiene su
+proceso, su disco, su contenedor y sus enlaces de red, así que un fallo de cualquiera de ellos afecta solo a su nodo. Un fallo dentro del
+nodo, como el de una goroutine, se recupera en el sitio o detiene ese nodo (tabla de 5.1). Las herramientas (`deploy.py`, el arnés) están
+fuera del grupo, y ningún nodo las necesita para funcionar. Por tanto, un par de fallos saca a lo sumo dos nodos de cinco, y quedan tres:
+una mayoría que puede elegir líder, confirmar escrituras y mantener los leases de quienes responden DNS. Sobre esa base:
+
+1. **No se pierde nada aceptado (C1, C9).** Una escritura se acepta solo cuando una mayoría la tiene en disco, y un candidato solo gana si su
+   registro está tan completo como el de la mayoría que lo vota. Dos mayorías de cinco siempre comparten al menos un nodo, así que el nuevo
+   líder tiene todas las escrituras aceptadas, aunque el antiguo haya caído.
+2. **El DNS nunca responde datos viejos sin avisarlo (C7, C8).** Mientras falta un líder, un nodo no recibe leases y pasa de Fresh a Stale:
+   sigue respondiendo, pero solo con datos de antigüedad acotada por W, y después deja de responder (Expired). Un cliente nunca recibe como
+   actual un dato que no lo es.
+3. **Volver y reintentar es seguro (C4, C10).** Un nodo que vuelve se recupera desde su disco, empieza en Starting y no responde como Fresh
+   hasta ponerse al día con el líder y recibir un lease. Un cliente que no supo el resultado de una escritura la reenvía con el mismo ID, y
+   la deduplicación replicada hace que se aplique una sola vez, aunque haya cambiado el líder.
+
+La tabla aplica este argumento a cada par de fallos. Los pares posibles se reúnen en siete grupos, P1 a P7,
 según la clase de cada fallo y según si afecta al líder. Cada fila es un grupo: indica qué par lo forma, por qué el servicio continúa,
 qué observa un cliente y cómo se recupera el grupo.
 
@@ -41,7 +58,7 @@ qué observa un cliente y cómo se recupera el grupo.
 | **P1** | Dos **Fuera**, ninguno el líder | El líder conserva mayoría: no hay elección | DNS responde Fresh sin cortes y las escrituras son Accepted. Los caídos responden según su clase | Vuelven desde sus archivos, se ponen al día (entradas o instantánea) y pasan a Fresh (C10) |
 | **P2** | Dos **Fuera**, uno el líder | Hay elección en 1 a 2 s (Pre-Vote). Toda mayoría se solapa con la que confirmó cada entrada y un candidato sin ellas no gana: nada aceptado se pierde (C1, C9) | DNS Stale (con AA) durante la elección, luego Fresh. Las escrituras reciben 503 `no_leader`, 421 con el nuevo líder o Unknown. Reintentar produce un solo efecto (C4) | Como en P1. El antiguo líder ve el término mayor y pasa a seguidor |
 | **P3** | Dos **Fuera** en el **mismo** nodo (proceso caído y disco dañado) | Solo queda un nodo fuera | Como un fallo individual | Espera a un operador si sus archivos no son fiables (C11). Con el disco vacío no vota hasta ponerse al día (DS-03 6.5) |
-| **P4** | Dos enlaces cortados: dos nodos de un lado, tres del otro | El lado de tres es P1 o P2 | En la mayoría, como P1 o P2. En la minoría no hay escrituras (Refused o Unknown, C13) y DNS responde Stale durante W y luego SERVFAIL (C8) | Al reparar la partición, la minoría sigue a la mayoría; Pre-Vote evitó que subiera el término |
+| **P4** | Fallan los enlaces de red de dos nodos: una partición los separa de los otros tres, juntos o cada uno por su lado | El lado de tres es P1 o P2 | En la mayoría, como P1 o P2. En la minoría no hay escrituras (Refused o Unknown, C13) y DNS responde Stale durante W y luego SERVFAIL (C8) | Al reparar la partición, la minoría sigue a la mayoría; Pre-Vote evitó que subiera el término |
 | **P5** | Uno **Fuera** y uno **Degradado** | Queda mayoría sana | Como P1 o P2, quizás más lento. Un líder sin mayoría durante Q renuncia (P2) | Como P1 o P2 |
 | **P6** | Dos **Degradados** | Ningún nodo fuera | Escrituras más lentas y quizás una elección. DNS responde según el régimen | Nada que recuperar |
 | **P7** | Cualquier fallo y uno **Externo**, o dos **Externos** | Al grupo solo le afecta el primero | El cliente conoce su resultado con `GET /v1/ops/{id}` o reenviando el mismo ID (F8) | El cliente reintenta. Los nodos no necesitan herramientas |
@@ -77,8 +94,6 @@ Hallazgos:
   tras una pausa larga, dejaba a un seguidor Fresh por detrás de la confirmación (INV-6). SC-13b pasó de fallar 3 de 5 a pasar 10 de 10;
   SC-11c, de fallar 5 de 5 en Go y 2 de 2 en Python a pasar todas ([QA](../testing/qa.md); [sección 6.4](6-evolution.md#64-elección-y-frescura-de-las-lecturas)).
 - SC-16 (P2 visto desde el administrador): con el cliente con conmutación (A13) el nuevo líder acepta la escritura una vez.
-- SC-12a y SC-12b fallaban igual con Python: el error era de los escenarios, corregidos en el PR #144 (SC-12a ya no exige rechazar
-  consultas, pues el nodo responde unas 120 000 en 4 s; SC-12b va firmado para no bloquear 127.0.0.1, y recibe 429).
 
 ## 5.4 Casos excluidos
 
