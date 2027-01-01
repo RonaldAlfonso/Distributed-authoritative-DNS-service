@@ -111,28 +111,42 @@ sin esperar al bucle.
 El diagrama muestra un nodo por dentro: por dónde entran las tramas de los pares, las solicitudes administrativas y las consultas DNS, las colas
 que las separan del bucle y lo que el bucle produce.
 
-```
-                     ┌─────────────────────────────── p18-node (un proceso) ────────────────────────────────┐
- pares ──TCP 7000──► │ servidor de pares: 1 aceptador + 1 goroutine por conexión (≤ 64)                      │
-                     │      │ Deliver(frame): marcado con su hora de llegada, nunca bloquea                 │
-                     │      ▼                                                                                │
-                     │  inbox (1024 frames; lleno → se descarta el más nuevo y se cuenta)                    │
- administrador ────► │  endpoint HTTP ──► cola admin (256; llena → 429 enseguida)┐                           │
- (puerto 8800)       │                                                            ▼                          │
-                     │                     ┌──────────── EL BUCLE (1 goroutine) ──────────────┐             │
-                     │   reloj: Tick ────► │ posee el núcleo: Raft, máquina de estados, store, │             │
-                     │   cada 10 ms        │ frames; todos los que esperan, ≤ 32 solicitudes   │             │
-                     │                     └──┬───────────┬──────────────┬─────────────┬──────┘             │
-                     │       Send(peer,frame) │   Publish(view)    AdminReply       PrepareSnapshot           │
-                     │                        ▼           ▼              ▼             ▼                     │
-                     │  1 cola (64) + 1 goroutine    puntero atómico  handler HTTP  1 goroutine codifica,     │
-                     │  por par → emisor TCP          a la vista      en espera     resultado al bucle        │
-                     │                                    │                                                  │
- clientes DNS ─────► │  servidor DNS: lector UDP + 1 worker por CPU + aceptador TCP (≤150 conexiones) ─ lee ┘  │
- (puerto 5353)       │                                                                                       │
-                     │  disco: store → fsstore (fsync por el descriptor que escribió) en /data/store         │
-                     │  eventos: líneas JSON a /data/events.jsonl y a la salida estándar (docker logs)       │
-                     └───────────────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+  subgraph E["Entradas"]
+    direction LR
+    peers(["pares<br/>TCP 7000"])
+    admin(["administrador<br/>HTTP 8800"])
+    tick(["reloj<br/>tic cada 10 ms"])
+    dnsc(["clientes DNS<br/>UDP/TCP 5353"])
+  end
+  subgraph R["Recepción: goroutines de red"]
+    direction LR
+    ps["servidor de pares<br/>→ inbox, 1024 tramas"]
+    hs["servidor HTTP: firma y permisos<br/>→ cola admin, 256 (llena: 429)"]
+    dnss["servidor DNS<br/>UDP + 1 trabajador por CPU<br/>TCP ≤ 150 conexiones"]
+  end
+  loop{{"EL BUCLE · una sola goroutine<br/>ejecuta el núcleo: Raft, máquina de estados, almacén"}}
+  subgraph O["Salidas del bucle"]
+    direction LR
+    out["tramas a los pares<br/>1 cola y 1 emisor por par"]
+    view[("vista inmutable")]
+    snap["instantáneas<br/>codificadas aparte"]
+    disk[("disco<br/>fsync")]
+    ev["eventos JSON"]
+  end
+  peers --> ps
+  admin --> hs
+  dnsc --> dnss
+  ps --> loop
+  hs --> loop
+  tick --> loop
+  loop --> out
+  loop --> view
+  loop --> snap
+  loop --> disk
+  loop --> ev
+  dnss -. "lee sin pasar por el bucle" .-> view
 ```
 
 La tabla enumera las goroutines de un nodo. Cada fila indica cuántas hay, en qué paquete están y qué hacen. Solo el bucle llama al núcleo, y
