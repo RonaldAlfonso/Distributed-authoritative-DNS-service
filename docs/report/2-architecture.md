@@ -1,9 +1,59 @@
 # 2. Arquitectura sin Ray
 
-Esta sección muestra los nodos, sus procesos y sus vías de comunicación, y quién asume cada responsabilidad de Ray. Describe el servicio en Go de `native/` en Docker.
+Esta sección parte de la arquitectura de la Fase 1, construida sobre Ray, y explica qué hacía Ray por nosotros. Después muestra cómo quedó el
+servicio en Go de `native/` al quitarlo: los nodos, sus procesos, sus vías de comunicación y quién asume cada responsabilidad de Ray.
+
+## 2.1 Punto de partida: la arquitectura con Ray
+
+En la Fase 1 el curso pedía construir el prototipo sobre Ray, un marco de Python para programas distribuidos. Ray ejecuta **actores**:
+objetos que viven en su propio proceso y cuyos métodos se llaman desde otros procesos como si fueran locales (`actor.metodo.remote(...)`). Ray
+se encarga de arrancar esos procesos, darles nombre, llevar las llamadas de uno a otro y reiniciarlos si mueren.
+
+En nuestro prototipo, Ray era un comodín que resolvía todo lo que ocurre entre procesos. Cada nodo DNS era un actor de Ray. Un programa
+controlador (`RayCluster`) iniciaba el entorno de Ray en una máquina y creaba cinco actores por nombre, de `p18-n0` a `p18-n4`. El diagrama
+muestra esa arquitectura: los clientes llegaban a los nodos por sockets propios, pero los nodos se hablaban entre sí, y el controlador con
+ellos, a través de Ray.
+
+```mermaid
+flowchart TB
+  driver["controlador RayCluster (pruebas y experimentos)"]
+  clients["clientes DNS y administrador"]
+  subgraph ray["entorno de ejecución de Ray, en una sola máquina"]
+    direction LR
+    a0["actor p18-n0<br/>núcleo: Raft, zonas, almacén"] <-- "tramas como llamadas de Ray<br/>(gRPC interno, pickle)" --> a1["actores p18-n1 a p18-n4<br/>(iguales)"]
+  end
+  driver -- "crea, reinicia y mata actores;<br/>estado, escrituras y fallos sin firmar" --> ray
+  clients -- "DNS y HTTP firmado,<br/>por sockets propios" --> ray
+```
+
+Ray hacía por nosotros seis cosas:
+
+- **Iniciar y reiniciar los procesos.** El controlador creaba cada actor con `.options(name).remote(spec)`, y Ray lo volvía a arrancar si
+  moría (`max_restarts=-1`). Como al reiniciarlo le pasaba los mismos argumentos, el nodo preguntaba a Ray si era un reinicio
+  (`was_current_actor_reconstructed`) para no creerse fundador del grupo otra vez.
+- **Encontrar a los pares.** Un nodo buscaba a otro por su nombre con `ray.get_actor`.
+- **Transportar los mensajes.** Una trama de Raft viajaba como una llamada a un método del par (`peer.deliver.remote(trama)`), por el gRPC
+  interno de Ray y serializada con pickle.
+- **Dar concurrencia dentro del nodo.** Ray atendía hasta 32 llamadas a la vez en hilos del actor.
+- **Ofrecer un canal de control.** El controlador leía el estado, enviaba escrituras e inyectaba fallos con `ray.get`, sin firma.
+- **Proteger el canal entre nodos.** Solo lo protegía el token del entorno de Ray; las tramas iban sin firmar.
+
+Todo lo demás ya era nuestro: el núcleo (Raft, zonas, operaciones), el almacenamiento en disco y los servidores DNS y HTTP, que abrían sus
+propios sockets. Una prueba de la Fase 1 (`tests/test_boundaries.py`) impedía que el núcleo importara Ray, así que Ray quedaba en tres lugares, todos
+adaptadores: el actor del nodo, el controlador y los programas de pruebas.
+
+El comodín también ocultaba problemas. Si se activaban los reintentos automáticos de Ray (`max_task_retries=-1`), una escritura podía
+aplicarse dos veces, y por eso estaban desactivados. Su transporte escondía
+que la primera trama enviada tras reiniciarse un par se perdía en una conexión muerta
+([sección 6.2](6-evolution.md#62-de-ray-a-go)). Y todo el grupo corría dentro del entorno de Ray de una sola máquina.
+
+**Qué cambia en la Fase 2.** Quitar Ray obliga a hacer explícito cada uno de esos servicios. Cada nodo pasa a ser un binario de Go en su propio
+contenedor Docker. Lo arranca un lanzador propio, encuentra a sus pares por direcciones fijas en la configuración y se comunica con ellos por un
+transporte TCP propio con tramas autenticadas; nadie lo reinicia de forma automática. Las secciones 2.2 a 2.4 describen esa arquitectura, y la
+sección 2.5 indica, responsabilidad por responsabilidad, quién asume lo que hacía Ray.
 
 
-## 2.1 Despliegue
+## 2.2 Despliegue
 
 Por defecto hay cinco contenedores (3, 7 o 9 si se pide), con un proceso nodo en cada uno. `python -m p18.adapters.deploy up` los inicia con `docker run` en una red propia,
 sin Compose, orquestador, reinicio ni comprobación de salud ([operación](../operations.md)). Docker solo ejecuta procesos y proporciona la red; el resto lo decide nuestro código.
@@ -50,7 +100,7 @@ de comandos (`--peer n2=172.x.y.11:7000`), sin nombres de Docker. Entre ellos vi
 MAC (código de autenticación de mensajes HMAC-SHA256) calculado con la clave del clúster. Un nodo sabe qué pares están vivos por las tramas que
 recibe de ellos.
 
-## 2.2 Estructura interna de un nodo
+## 2.3 Estructura interna de un nodo
 
 `p18-node` es un binario estático de Go que solo usa la biblioteca estándar; la imagen consiste en ese binario (unos 6 MB). El código se
 organiza en paquetes (los módulos de Go) y se ejecuta en goroutines, los hilos ligeros de Go. El **núcleo** es la lógica del servicio (Raft,
@@ -102,7 +152,7 @@ falla si el núcleo importa `net`, `os`, `time`, `sync` o un adaptador. Por eso 
 
 **La vista aísla al DNS.** La vista lleva las zonas, hasta cuándo está al día el nodo y las zonas divergentes. DNS la lee por un puntero atómico, sin cerrojo.
 
-## 2.3 Canales de comunicación
+## 2.4 Canales de comunicación
 
 Un nodo se comunica por cinco canales. Cada fila de la tabla es un canal, con su origen y destino, el protocolo, la forma de autenticación y
 los límites que lo acotan. Todos los canales tienen límites explícitos; el último solo existe en las pruebas. El **JSON canónico** es una
@@ -124,10 +174,10 @@ operador de la máquina anfitriona y el disco también son de confianza: el serv
 confirma sin escribir (sección 1.6). Así, el plano de consultas (puerto 5353) queda separado del plano administrativo (puerto 8800), y solo este
 último puede modificar el estado.
 
-## 2.4 Sustitución de las responsabilidades de Ray
+## 2.5 Sustitución de las responsabilidades de Ray
 
 En la Fase 1 cada nodo era un actor de Ray. El [mapa de dependencias de Ray](../architecture/ray-dependency-map.md) enumera con evidencia lo que Ray hacía; la tabla indica quién lo hace ahora. Cada fila es una responsabilidad, con la forma en que la resolvía Ray en
-la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre paréntesis (A7, C8, T4…) remiten a los componentes de la sección 2.5.
+la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre paréntesis (A7, C8, T4…) remiten a los componentes de la sección 2.6.
 
 | Responsabilidad que manejaba Ray | Fase 1 (Ray) | Ahora | Cómo |
 |----------------------------|---------------|-----|-----|
@@ -143,11 +193,9 @@ la Fase 1, el elemento que la asume ahora y cómo lo hace. Los códigos entre pa
 | **Reintentar una llamada** | `max_task_retries=0` (con `-1`, escrituras dobles) | ID de operación y deduplicación replicada | Un solo efecto, aun tras cambiar de líder (C4) |
 | **Inyección de fallos** | Solo `SIGKILL` | Envoltorios (T4) y `docker kill` | Particiones, pérdida, retardo, reloj, disco |
 
-**Siempre fue nuestro:** detección de fallos, replicación con Raft, durabilidad y recuperación, DNS, administración y observabilidad. El prototipo ya lo hacía y Go lo conserva.
-
 **No hizo falta:** planificación de tareas, almacén de objetos, ubicación ni autoescalado. Un grupo fijo de réplicas no mueve nada; la ubicación se reduce a un contenedor por nodo.
 
-## 2.5 Componentes y responsables
+## 2.6 Componentes y responsables
 
 La tabla asigna cada componente a una capa, a su paquete de Go y al carril de trabajo que lo construyó (A o B; cada carril es la parte del trabajo que llevó un integrante del equipo). El núcleo (C1 a
 C8) es puro y no hace E/S; los adaptadores (A) lo conectan con la red, el disco y el proceso. Una celda vacía en la columna Capa indica que la
@@ -170,7 +218,7 @@ fila pertenece a la misma capa que la anterior.
 | Solo pruebas | A12 canal de control; T4 envoltorios de fallos | `internal/control`, `internal/faults` | B |
 | Se mantienen en Python | A11 lanzador (`deploy.py`, `livecluster.py`), A13 cliente admin, el arnés de escenarios | `src/p18/adapters` | A13: A |
 
-## 2.6 Verificación de la ausencia de Ray
+## 2.7 Verificación de la ausencia de Ray
 
 - `go.mod` no tiene `require` (`TestOnlyTheStandardLibrary`).
 - La imagen parte de `FROM scratch`: contiene un binario estático y nada en lo que delegar.
