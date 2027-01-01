@@ -217,25 +217,45 @@ stateDiagram-v2
   Líder --> Seguidor: Q sin respuesta de una mayoría, o término mayor
 ```
 
-> **Por qué Raft.** Nuestro caso tiene escrituras administrativas raras, consultas DNS constantes, reglas que cruzan registros (un CNAME va solo,
-> `if_version`) y dos fallos a la vez.
->
-> - **Hace falta consenso.** Una escritura condicional (`if_version`) es un compare-and-set, y eso no se puede construir sin consenso. Quedan fuera
->   LWW (*last writer wins*, gana la última escritura), los CRDT y los quórums sin líder al estilo Dynamo, que solo ofrecen lectura y escritura.
-> - **Mayoría, no copias.** Con 2f+1 = 5 nodos, una escritura confirmada sobrevive a dos caídas. Un número par no añade tolerancia: 4 nodos aguantan una caída, como 3; por eso el grupo es impar. Un primario con copias asíncronas pierde lo
->   aceptado al promover una copia. La replicación en cadena necesita alguien que decida la cadena, y ese alguien ya necesita consenso.
-> - **Su costo no nos afecta.** Toda escritura pasa por el líder, pero las escrituras son raras. Las consultas no pasan por Raft: cada nodo responde
->   desde su copia, según su régimen.
-> - **Raft y no VR (*Viewstamped Replication*) o Multi-Paxos.** Resuelven lo mismo. Raft tiene publicado completo lo que necesitábamos (elección, instantáneas, Pre-Vote) y
->   separa la elección de la replicación, así que el simulador comprobó cada invariante por separado.
-> - **Frente a CAP.** Las escrituras eligen consistencia: sin mayoría no se escribe. Las lecturas eligen disponibilidad con un retraso acotado:
->   Stale durante W, después SERVFAIL.
-> - **Probado antes de comprometernos.** 2000 corridas del prototipo con semilla, con particiones, caídas y deriva de reloj, sin romper un
->   invariante ([ADR 0001](../adr/0001-replication-and-failure-model.md) §8).
+**Por qué elegimos Raft.** Antes de escribir código fijamos qué debía cumplir la replicación
+([ADR 0001](../adr/0001-replication-and-failure-model.md)): un cambio aceptado sobrevive al fallo de cualquier minoría; las consultas siguen
+respondiéndose durante los fallos, con un atraso acotado; un nodo que vuelve sabe cuándo puede responder con autoridad; y las operaciones
+repetidas o concurrentes tienen un resultado definido, incluidas las escrituras condicionales (`if_version`) y las reglas que cruzan registros,
+como que un CNAME no comparte nombre con otros datos. Nuestro caso tiene además escrituras administrativas raras y consultas DNS constantes.
+Con esos criterios evaluamos siete opciones:
+
+- **Primario con copias asíncronas y conmutación manual**, el modelo clásico del DNS. Se descartó porque un cambio aceptado se pierde si se
+  promueve una copia que aún no lo tenía, y porque todas las escrituras dependen de un único nodo.
+- **Primario con elección automática sin regla de mayoría**, por ejemplo, que mande el nodo vivo de identificador más alto. Se descartó porque
+  una partición puede producir dos líderes a la vez.
+- **Multimaestro con LWW (*last writer wins*, gana la última escritura) o CRDT:** cualquier nodo acepta escrituras y las copias convergen
+  después. Se descartó porque, sin coordinación, no puede proteger reglas como la del CNAME ni una escritura condicional, que es un
+  compare-and-set y exige consenso; además, LWW depende de los relojes. Lo mismo vale para los quórums sin líder al estilo Dynamo.
+- **Replicación en cadena.** Necesita a alguien que decida el orden de la cadena y la reconfigure ante fallos, y ese alguien ya necesita
+  consenso.
+- **Un almacén replicado existente** (etcd, Consul, ZooKeeper). Resolvería el consenso, pero el curso pide diseñar y justificar el algoritmo,
+  y la regla del proyecto era construir todo salvo Ray.
+- **Guardar el estado en Ray.** Un actor reiniciado pierde su estado y Ray no ofrece consenso, así que no cumple ningún criterio.
+- **Un registro replicado con líder y confirmación por mayoría**, la familia de Raft, VR (*Viewstamped Replication*) y Multi-Paxos. Es la
+  única que cumple todos los criterios: con 2f+1 = 5 nodos, una escritura confirmada sobrevive a dos caídas, y una mayoría solo puede elegir un
+  líder por término. Un número par no añade tolerancia (4 nodos aguantan una caída, como 3); por eso el grupo es impar.
+
+Dentro de esa familia elegimos Raft. VR resuelve lo mismo con una complejidad parecida, y la descripción publicada de Multi-Paxos deja huecos
+que habríamos tenido que diseñar nosotros. Raft tiene publicado completo lo que necesitábamos (elección, replicación, instantáneas, Pre-Vote y
+un argumento de seguridad) y separa la elección de la replicación, lo que permitió comprobar cada invariante por separado en el simulador. Su
+costo no nos afecta: toda escritura pasa por el líder, pero las escrituras son raras, y las consultas no pasan por Raft, porque cada nodo
+responde desde su copia según su régimen. Frente a CAP, las escrituras eligen consistencia y las lecturas eligen disponibilidad con un atraso
+acotado (sección 1.4).
+
+**Lo validamos antes de comprometernos.** Antes de construir el servicio, implementamos el núcleo de Raft y lo ejecutamos en el simulador:
+2000 corridas con semilla, con 3 y 5 nodos, pérdida de mensajes, particiones, caídas y deriva de reloj de hasta el 2 %, sin romper ningún
+invariante; tras cesar los fallos, una escritura quedaba confirmada en todos los nodos en 2.8 s como máximo. Esa prueba también descubrió que
+faltaba la marca `ready` (sección 6.4). Si hubiera fallado, el plan B era el mismo registro replicado con la elección hecha a mano por un
+operador; no hizo falta.
 
 C5 Raft mantiene un único orden de entradas en todo el grupo: elige un líder, replica las entradas y las confirma cuando una
 mayoría las tiene. Corre en cada nodo, en el bucle. Su seguridad se demuestra caso por caso y tolera la caída de cualquier minoría, por
-las razones del recuadro anterior.
+las razones anteriores.
 
 | Campo | |
 |-------|-|
